@@ -707,7 +707,7 @@ pub const PASS_END_NAMES: [&str; PASS_END_KINDS] = [
 /// Why the batch's open pass ended: the index of [`Timings::pass_ends`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PassEnd {
-    /// A draw to other targets.
+    /// A draw to other targets, or after a compute pass.
     Key,
     /// The batch was submitted.
     Flush,
@@ -2161,13 +2161,27 @@ impl Drop for Drawer {
 
 /// Draws recorded into one command encoder, in one render pass while the
 /// render targets stay the same, and the resolves, resolve clears and EDRAM
-/// transfers between them, each in a pass of its own. Submitted by
-/// [`Drawer::flush`] before anything that reads the targets outside the
-/// batch (write-backs, readbacks) and at the end of a replay.
+/// transfers between them: clears and transfers in a pass of their own,
+/// consecutive dispatches (resolves, their scaled copies, decodes) in one
+/// compute pass. Submitted by [`Drawer::flush`] before anything that reads
+/// the targets outside the batch (write-backs, readbacks) and at the end of
+/// a replay.
 struct Batch {
     /// Dropped (ended) before `enc` is finished.
-    pass: Option<(PassKey, wgpu::RenderPass<'static>, Bound)>,
+    pass: Option<OpenPass>,
     enc: wgpu::CommandEncoder,
+}
+
+/// The pass a batch holds open: wgpu-core sets up every pass with a usage
+/// scope sized to all live textures and buffers, so each pass not begun
+/// saves microseconds of `finish` on a busy frame.
+// One per batch, held in place: boxing would allocate at every pass.
+#[allow(clippy::large_enum_variant)]
+enum OpenPass {
+    /// Draws to these targets, and the state they set.
+    Render(PassKey, wgpu::RenderPass<'static>, Bound),
+    /// Dispatches; wgpu orders their storage writes dispatch by dispatch.
+    Compute(wgpu::ComputePass<'static>),
 }
 
 impl Batch {
@@ -4983,9 +4997,35 @@ impl Drawer {
 
     /// Whether the batch's render pass is open on `key`'s targets.
     fn pass_open(&self, key: &PassKey) -> bool {
-        (self.batch.as_ref())
-            .and_then(|b| b.pass.as_ref())
-            .is_some_and(|p| p.0 == *key)
+        matches!(
+            self.batch.as_ref().and_then(|b| b.pass.as_ref()),
+            Some(OpenPass::Render(k, ..)) if k == key
+        )
+    }
+
+    /// The batch's open compute pass, else one begun after ending the open
+    /// render pass for `why`. Callers stage and make bind groups before
+    /// this: staging may flush the batch, which ends the pass.
+    fn compute_pass(&mut self, why: PassEnd) -> &mut wgpu::ComputePass<'static> {
+        let open = self.batch.as_ref().and_then(|b| b.pass.as_ref());
+        if !matches!(open, Some(OpenPass::Compute(_))) {
+            self.end_pass(why);
+            self.timings.compute_passes += 1;
+            // Timed as a resolve: most dispatches in a batch are resolves.
+            let timestamp_writes = GpuClock::compute(&mut self.gpu_clock, 2);
+            let batch = Batch::of(&mut self.batch, &self.device);
+            let pass = (batch.enc)
+                .begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("batch dispatches"),
+                    timestamp_writes,
+                })
+                .forget_lifetime();
+            batch.pass = Some(OpenPass::Compute(pass));
+        }
+        match self.batch.as_mut().and_then(|b| b.pass.as_mut()) {
+            Some(OpenPass::Compute(pass)) => pass,
+            _ => unreachable!("compute pass begun above"),
+        }
     }
 
     /// The textures of a draw's colour and depth targets, made current
@@ -5061,11 +5101,12 @@ impl Drawer {
                     ..Default::default()
                 })
                 .forget_lifetime();
-            batch.pass = Some((key, pass, Bound::default()));
+            batch.pass = Some(OpenPass::Render(key, pass, Bound::default()));
         }
-        let batch = self.batch.as_mut().expect("pass begun");
-        let (_, pass, bound) = batch.pass.as_mut().expect("pass begun");
-        (pass, bound)
+        match self.batch.as_mut().and_then(|b| b.pass.as_mut()) {
+            Some(OpenPass::Render(_, pass, bound)) => (pass, bound),
+            _ => unreachable!("render pass begun above"),
+        }
     }
 
     fn check_uncaptured(&self) -> Result<(), Error> {
@@ -6542,26 +6583,11 @@ impl Drawer {
         if self.resolve_pending && !self.decode_in_batch {
             self.flush()?;
         }
-        if self.resolve_pending {
-            self.end_pass(PassEnd::Decode);
-        }
-        let mut batch = match self.resolve_pending {
-            true => self.batch.take(),
-            false => None,
-        };
-        let mut pre = match batch {
-            Some(_) => None,
-            None => Some(
-                self.pre
-                    .take()
-                    .unwrap_or_else(|| self.device.create_command_encoder(&Default::default())),
-            ),
-        };
-        let enc = match (&mut batch, &mut pre) {
-            (Some(b), _) => &mut b.enc,
-            (None, Some(e)) => e,
-            (None, None) => unreachable!("one encoder"),
-        };
+        let mut pre = (!self.resolve_pending).then(|| {
+            self.pre
+                .take()
+                .unwrap_or_else(|| self.device.create_command_encoder(&Default::default()))
+        });
         let pipeline = &pipeline;
         for (level, &(lw, lh, lpitch, la)) in levels.iter().enumerate() {
             let (ly0, rows) = if level == 0 { (y0, y1 - y0) } else { (0, lh) };
@@ -6622,13 +6648,26 @@ impl Drawer {
                     bg
                 }
             };
-            {
-                let mut pass = enc.begin_compute_pass(&Default::default());
+            let groups = (lw.div_ceil(8), rows.div_ceil(8));
+            let dispatch = |pass: &mut wgpu::ComputePass<'_>| {
                 pass.set_pipeline(pipeline);
                 pass.set_bind_group(0, &bg, &[]);
-                pass.dispatch_workgroups(lw.div_ceil(8), rows.div_ceil(8), 1);
-            }
-            self.timings.compute_passes += 1;
+                pass.dispatch_workgroups(groups.0, groups.1, 1);
+            };
+            // In the batch the dispatch joins an open compute pass (the
+            // resolve's); the copy after it cannot be in one.
+            let enc = match pre.as_mut() {
+                Some(enc) => {
+                    dispatch(&mut enc.begin_compute_pass(&Default::default()));
+                    self.timings.compute_passes += 1;
+                    enc
+                }
+                None => {
+                    dispatch(self.compute_pass(PassEnd::Decode));
+                    self.end_pass(PassEnd::Copy);
+                    &mut Batch::of(&mut self.batch, &self.device).enc
+                }
+            };
             enc.copy_buffer_to_texture(
                 wgpu::TexelCopyBufferInfo {
                     buffer: &texels,
@@ -6651,9 +6690,8 @@ impl Drawer {
                 },
             );
         }
-        match batch {
-            Some(b) => self.batch = Some(b),
-            None => self.pre = pre,
+        if pre.is_some() {
+            self.pre = pre;
         }
         if let Some(e) = block_on(scope.pop()) {
             return Err(Skip::Fatal(Error::Gpu(e.to_string())));
@@ -8509,19 +8547,12 @@ impl Drawer {
             })
             .clone();
         // Recorded in the batch after its draws, which end their render
-        // pass here; submitted with them.
-        self.end_pass(PassEnd::Resolve);
-        self.timings.compute_passes += 1;
-        let batch = Batch::of(&mut self.batch, &self.device);
-        {
-            let mut pass = batch.enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("resolve"),
-                timestamp_writes: GpuClock::compute(&mut self.gpu_clock, 2),
-            });
-            pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, &bg, &[offset]);
-            pass.dispatch_workgroups(rect.width().div_ceil(8), rect.height().div_ceil(8), 1);
-        }
+        // pass here (a resolve right after another shares its pass);
+        // submitted with them.
+        let pass = self.compute_pass(PassEnd::Resolve);
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &bg, &[offset]);
+        pass.dispatch_workgroups(rect.width().div_ceil(8), rect.height().div_ceil(8), 1);
         self.resolve_pending = true;
         self.timings.resolve_cpu += lap(&mut t);
         let m = &mut self.mirrors[i];
@@ -8636,15 +8667,10 @@ impl Drawer {
         });
         // Staging may have submitted the batch with the resolve: then after
         // it, in the next.
-        self.end_pass(PassEnd::Resolve);
-        self.timings.compute_passes += 1;
-        let batch = Batch::of(&mut self.batch, &self.device);
-        {
-            let mut pass = batch.enc.begin_compute_pass(&Default::default());
-            pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, &bg, &[offset]);
-            pass.dispatch_workgroups(params[2].div_ceil(8), params[3].div_ceil(8), 1);
-        }
+        let pass = self.compute_pass(PassEnd::Resolve);
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &bg, &[offset]);
+        pass.dispatch_workgroups(params[2].div_ceil(8), params[3].div_ceil(8), 1);
         self.scaled_clock += 1;
         self.mirrors[i].scaled.push(Scaled {
             lo,
@@ -8815,15 +8841,12 @@ impl Drawer {
             // At the end of the batch, after this frame's resolves, through
             // the submit thread: the swap does not wait for the queued
             // batches, only for last frame's decode below.
-            self.end_pass(PassEnd::Present);
-            self.timings.compute_passes += 1;
+            let pass = self.compute_pass(PassEnd::Present);
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bg, &[]);
+            pass.dispatch_workgroups(width.div_ceil(8), height.div_ceil(8), 1);
+            self.end_pass(PassEnd::Copy);
             let b = Batch::of(&mut self.batch, &self.device);
-            {
-                let mut pass = b.enc.begin_compute_pass(&Default::default());
-                pass.set_pipeline(&pipeline);
-                pass.set_bind_group(0, &bg, &[]);
-                pass.dispatch_workgroups(width.div_ceil(8), height.div_ceil(8), 1);
-            }
             b.enc.copy_buffer_to_buffer(&rows, 0, &buf, 0, size);
             self.front_rows = Some(rows);
             let mapped = Mapped::default();
@@ -8974,15 +8997,12 @@ impl Drawer {
                 },
             ],
         });
-        self.end_pass(PassEnd::Present);
-        self.timings.compute_passes += 1;
+        let pass = self.compute_pass(PassEnd::Present);
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &bg, &[]);
+        pass.dispatch_workgroups(width.div_ceil(8), height.div_ceil(8), 1);
+        self.end_pass(PassEnd::Copy);
         let b = Batch::of(&mut self.batch, &self.device);
-        {
-            let mut pass = b.enc.begin_compute_pass(&Default::default());
-            pass.set_pipeline(&pipeline);
-            pass.set_bind_group(0, &bg, &[]);
-            pass.dispatch_workgroups(width.div_ceil(8), height.div_ceil(8), 1);
-        }
         b.enc.copy_buffer_to_texture(
             wgpu::TexelCopyBufferInfo {
                 buffer: &rows,
