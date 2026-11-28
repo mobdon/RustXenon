@@ -29,7 +29,9 @@ fn square(mem: &mut xenon_gpu::SliceMemory, addr: u32, (x, y): (f32, f32), size:
 }
 
 /// Draws `scene` with a drawer of each form and returns their reports,
-/// after checking the targets match byte for byte; None without an adapter.
+/// after checking the targets match byte for byte; None without an
+/// adapter, or on one that falls back to the dynamic form (comparing it
+/// with itself would test nothing).
 fn both(scene: impl Fn(&mut Drawer, &mut xenon_gpu::SliceMemory) -> Report) -> Option<[Report; 2]> {
     let mut out = Vec::new();
     for dynamic in [false, true] {
@@ -38,25 +40,19 @@ fn both(scene: impl Fn(&mut Drawer, &mut xenon_gpu::SliceMemory) -> Report) -> O
         } else {
             drawer()?
         };
+        if !dynamic && d.group0_form() != Group0::Record {
+            eprintln!("skipped: this adapter has no record form of group 0");
+            return None;
+        }
         assert!(!dynamic || d.group0_form() == Group0::Dynamic);
         let mut mem = memory();
         let report = scene(&mut d, &mut mem);
         assert!(report.unsupported.is_empty(), "{report:?}");
         let img = d.read_render_target(COLOR_KEY, 0, 0, W, H).unwrap();
-        out.push((report, img, d.group0_form()));
+        out.push((report, img));
     }
     let (b, a) = (out.pop().unwrap(), out.pop().unwrap());
     assert!(a.1 == b.1, "the forms drew different pixels");
-    // The record form binds group 0 once a pass, and again after a clear
-    // (another layout's group) in it.
-    if a.2 == Group0::Record {
-        let t = &a.0.timings;
-        assert!(
-            t.group0_binds <= t.render_passes + a.0.resolves,
-            "{:?}",
-            a.0
-        );
-    }
     Some([a.0, b.0])
 }
 
@@ -105,6 +101,7 @@ fn mixed_draws_in_one_pass_match() {
         return;
     };
     assert_eq!(record.draws, draws, "{record:?}");
+    assert_eq!(record.timings.group0_binds, 1, "{record:?}");
     assert_eq!(dynamic.timings.group0_binds, draws, "{dynamic:?}");
 }
 
