@@ -1473,7 +1473,6 @@ fn module_keys(k: &PipelineKey) -> [ModuleKey; 2] {
     ]
 }
 
-/// Translates shader microcode `words`.
 /// The draw's use of translation `t` of a `vertex` (else pixel) shader:
 /// the translation, or why it failed.
 fn translated(t: &Translation, vertex: bool) -> Result<Option<Arc<Translated>>, Skip> {
@@ -1486,6 +1485,7 @@ fn translated(t: &Translation, vertex: bool) -> Result<Option<Arc<Translated>>, 
     }
 }
 
+/// Translates shader microcode `words`.
 fn translate_words(words: &[u32], vertex: bool, param_gen: Option<ParamGen>) -> Translation {
     let s = if vertex {
         xenon_shader::ShaderStage::Vertex
@@ -2306,20 +2306,19 @@ struct Bound {
     blend: Option<[u32; 4]>,
 }
 
-/// What a [`TransferSetup`] is made from: the source texture, its MSAA
-/// mode, format and pitch, then the destination texture, MSAA mode and
-/// format. Textures, not target keys: a dropped target's texture comes
-/// back from the spares for the same key, about nine times a frame, and
-/// its setup with it.
-type TransferKey = (
-    wgpu::Texture,
-    u32,
-    TargetFormat,
-    u32,
-    wgpu::Texture,
-    u32,
-    TargetFormat,
-);
+/// What a [`TransferSetup`] is made from. Textures, not target keys: a
+/// dropped target's texture comes back from the spares for the same key,
+/// about nine times a frame, and its setup with it.
+#[derive(PartialEq, Eq, Hash)]
+struct TransferKey {
+    src: wgpu::Texture,
+    src_msaa: u32,
+    src_format: TargetFormat,
+    src_pitch: u32,
+    dst: wgpu::Texture,
+    dst_msaa: u32,
+    dst_format: TargetFormat,
+}
 
 /// What [`Drawer::transfer`] records for one pair of targets.
 struct TransferSetup {
@@ -4151,9 +4150,10 @@ impl Drawer {
         let targets = &self.targets;
         let live = |tex: &wgpu::Texture| targets.values().any(|t| t == tex);
         let spares = &self.spare_targets.items;
-        let kept = |tex: &wgpu::Texture| live(tex) || spares.iter().any(|(_, _, t)| t == tex);
-        self.target_views.retain(|t, _| kept(t));
-        self.transfer_setups.retain(|k, _| kept(&k.0) && kept(&k.4));
+        let target_or_spare =
+            |tex: &wgpu::Texture| live(tex) || spares.iter().any(|(_, _, t)| t == tex);
+        self.target_views.retain(|t, _| target_or_spare(t));
+        (self.transfer_setups).retain(|k, _| target_or_spare(&k.src) && target_or_spare(&k.dst));
         for m in &mut self.mirrors {
             m.groups.retain(|(tex, _), _| live(tex));
         }
@@ -5231,32 +5231,6 @@ impl Drawer {
         }
     }
 
-    /// Keeps `key`'s set `group`, valid while `kept`, as the last one bound
-    /// (see [`LastTextureSet`]); the kept key's list is reused.
-    fn remember_texture_set(
-        &mut self,
-        key: &TextureSetKey,
-        group: &wgpu::BindGroup,
-        kept: Arc<AtomicBool>,
-    ) {
-        let (epoch, replay) = (self.texture_memo_epoch, self.replays);
-        let mut last_key = self
-            .last_texture_set
-            .take()
-            .map(|l| l.key)
-            .unwrap_or_default();
-        last_key.0 = key.0;
-        last_key.1.clear();
-        last_key.1.extend_from_slice(&key.1);
-        self.last_texture_set = Some(LastTextureSet {
-            key: last_key,
-            group: group.clone(),
-            epoch,
-            kept,
-            replay,
-        });
-    }
-
     /// `key`'s pipeline when the cache holds it, stamped as used now.
     fn pipeline_hit(&mut self, key: &PipelineKey) -> Option<Cached> {
         let (p, used, g1) = self.pipelines.get_mut(key)?;
@@ -6069,15 +6043,15 @@ impl Drawer {
         dst_tex: &wgpu::Texture,
     ) -> Result<Arc<TransferSetup>, Skip> {
         let src_tex = self.targets[&src].clone();
-        let key = (
-            src_tex.clone(),
+        let key = TransferKey {
+            src: src_tex.clone(),
             src_msaa,
-            src.format,
-            src.pitch,
-            dst_tex.clone(),
+            src_format: src.format,
+            src_pitch: src.pitch,
+            dst: dst_tex.clone(),
             dst_msaa,
-            dst.format,
-        );
+            dst_format: dst.format,
+        };
         if let Some(setup) = self.transfer_setups.get(&key) {
             return Ok(setup.clone());
         }
@@ -6515,6 +6489,32 @@ impl Drawer {
             self.sync(mem, lo, hi)?;
         }
         Ok((parts, lo as u32, rebase, None))
+    }
+
+    /// Keeps `key`'s set `group`, valid while `kept`, as the last one bound
+    /// (see [`LastTextureSet`]); the kept key's list is reused.
+    fn remember_texture_set(
+        &mut self,
+        key: &TextureSetKey,
+        group: &wgpu::BindGroup,
+        kept: Arc<AtomicBool>,
+    ) {
+        let (epoch, replay) = (self.texture_memo_epoch, self.replays);
+        let mut last_key = self
+            .last_texture_set
+            .take()
+            .map(|l| l.key)
+            .unwrap_or_default();
+        last_key.0 = key.0;
+        last_key.1.clear();
+        last_key.1.extend_from_slice(&key.1);
+        self.last_texture_set = Some(LastTextureSet {
+            key: last_key,
+            group: group.clone(),
+            epoch,
+            kept,
+            replay,
+        });
     }
 
     /// The texture bind group of `textures` at the slots of `mask`, from
