@@ -593,15 +593,16 @@ pub struct Timings {
     /// Texture lookups whose memo entry a guest write dropped, found
     /// unchanged by hashing only the written pages of their guest bytes.
     pub textures_restored: u32,
-    /// Render passes begun for draws: each target change or flush ends one.
+    /// Render passes begun for draws and resolve clears: each change to
+    /// targets the open pass does not hold, or a flush, ends one.
     pub render_passes: u32,
     /// Open batch passes ended, by why, in [`PASS_END_NAMES`] order.
     pub pass_ends: [u32; PASS_END_KINDS],
     /// Compute passes begun: resolves, their scaled copies, and texture
     /// and front buffer decodes.
     pub compute_passes: u32,
-    /// Render passes begun for resolve clears and for clearing reused
-    /// targets.
+    /// Render passes begun for resolve clears (also in `render_passes`)
+    /// and for clearing reused targets.
     pub clear_passes: u32,
     /// GPU time measured by timestamps around the batch's draw passes,
     /// clear passes and resolve copies, with
@@ -2181,9 +2182,9 @@ impl Drop for Drawer {
 
 /// Draws recorded into one command encoder, in one render pass while the
 /// render targets stay the same, and the resolves, resolve clears and EDRAM
-/// transfers between them: clears and transfers in a pass of their own,
-/// consecutive dispatches (resolves, their scaled copies, decodes) in one
-/// compute pass. Submitted by [`Drawer::flush`] before anything that reads
+/// transfers between them: resolve clears in the draws' pass when it holds
+/// their target, transfers in a pass of their own, consecutive dispatches
+/// (resolves, their scaled copies, decodes) in one compute pass. Submitted by [`Drawer::flush`] before anything that reads
 /// the targets outside the batch (write-backs, readbacks) and at the end of
 /// a replay.
 struct Batch {
