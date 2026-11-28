@@ -124,6 +124,38 @@ fn resolve_sees_batched_draws() {
     assert_eq!(px(&img, W, 40, 40), GREEN);
 }
 
+/// Each draw pass ends once and counts why: the resolve ends the first, the
+/// replay's flush the second; the clears after the resolve meet no open
+/// pass and count nothing.
+#[test]
+fn pass_ends_count_why_each_draw_pass_ended() {
+    let Some(mut d) = drawer() else { return };
+    let mut mem = memory();
+    let wf = W as f32;
+    rect(&mut mem, VERTS, wf, wf, RED);
+    rect(&mut mem, VERTS + 48, 32.0, 32.0, BLUE);
+    let mut s = Stream::default();
+    s.setup()
+        .shader(false, &vs_color())
+        .shader(true, &ps_interp())
+        .vertex_fetch(0, VERTS, 12)
+        .draw_auto(PRIM_RECT_LIST, 3)
+        .resolve(&mut mem, W, H, true, Some((rgba(GREEN), 0)))
+        .vertex_fetch(0, VERTS + 48, 12)
+        .draw_auto(PRIM_RECT_LIST, 3);
+    let report = run(&mut d, &s, &mut mem);
+    let t = &report.timings;
+    let end = |name: &str| {
+        let i = xenon_draw::PASS_END_NAMES.iter().position(|n| *n == name);
+        t.pass_ends[i.expect("a pass end name")]
+    };
+    assert_eq!(t.pass_ends.iter().sum::<u32>(), t.render_passes, "{t:?}");
+    assert_eq!((end("resolve"), end("flush")), (1, 1), "{t:?}");
+    assert!(t.compute_passes >= 1, "{t:?}");
+    // The colour and the depth clear, a pass each.
+    assert_eq!(t.clear_passes, 2, "{t:?}");
+}
+
 /// A texture read again after a resolve rewrote its guest memory shows the
 /// new texels: the per-replay texture lookup memo is dropped at resolves
 /// that write its bytes.

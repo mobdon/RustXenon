@@ -595,6 +595,14 @@ pub struct Timings {
     pub textures_restored: u32,
     /// Render passes begun for draws: each target change or flush ends one.
     pub render_passes: u32,
+    /// Open batch passes ended, by why, in [`PASS_END_NAMES`] order.
+    pub pass_ends: [u32; PASS_END_KINDS],
+    /// Compute passes begun: resolves, their scaled copies, and texture
+    /// and front buffer decodes.
+    pub compute_passes: u32,
+    /// Render passes begun for resolve clears and for clearing reused
+    /// targets.
+    pub clear_passes: u32,
     /// GPU time measured by timestamps around the batch's draw passes,
     /// clear passes and resolve copies, with
     /// [`Drawer::enable_gpu_timestamps`] on (zero otherwise); and the
@@ -668,11 +676,55 @@ impl std::ops::AddAssign<&Timings> for Timings {
         self.finish_thread += t.finish_thread;
         self.writebacks += t.writebacks;
         self.render_passes += t.render_passes;
+        for (a, b) in self.pass_ends.iter_mut().zip(t.pass_ends) {
+            *a += b;
+        }
+        self.compute_passes += t.compute_passes;
+        self.clear_passes += t.clear_passes;
         for (a, b) in self.gpu_passes.iter_mut().zip(t.gpu_passes) {
             *a += b;
         }
         self.passes_timed += t.passes_timed;
     }
+}
+
+/// Kinds of [`PassEnd`], the length of [`Timings::pass_ends`].
+pub const PASS_END_KINDS: usize = 9;
+
+/// Names of [`Timings::pass_ends`], in its order.
+pub const PASS_END_NAMES: [&str; PASS_END_KINDS] = [
+    "key",
+    "flush",
+    "clear",
+    "transfer",
+    "resolve",
+    "decode",
+    "copy",
+    "present",
+    "target clear",
+];
+
+/// Why the batch's open pass ended: the index of [`Timings::pass_ends`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PassEnd {
+    /// A draw to other targets.
+    Key,
+    /// The batch was submitted.
+    Flush,
+    /// A resolve clear.
+    Clear,
+    /// An EDRAM transfer.
+    Transfer,
+    /// A resolve or its scaled copy.
+    Resolve,
+    /// A texture decode from a kept resolve.
+    Decode,
+    /// A buffer copy, which no pass can hold.
+    Copy,
+    /// A front buffer decode at a swap.
+    Present,
+    /// A reused target texture cleared to zero.
+    TargetClear,
 }
 
 /// Copies queued out of kept resolves: the submission, and per kept
@@ -2116,6 +2168,17 @@ struct Batch {
     /// Dropped (ended) before `enc` is finished.
     pass: Option<(PassKey, wgpu::RenderPass<'static>, Bound)>,
     enc: wgpu::CommandEncoder,
+}
+
+impl Batch {
+    /// The batch in `slot`, begun on a new command encoder when none is
+    /// recorded; a free function, so callers keep other fields borrowed.
+    fn of<'a>(slot: &'a mut Option<Batch>, device: &wgpu::Device) -> &'a mut Batch {
+        slot.get_or_insert_with(|| Batch {
+            pass: None,
+            enc: device.create_command_encoder(&Default::default()),
+        })
+    }
 }
 
 /// The state a render pass has set, so a draw sets only what changed:
@@ -4629,12 +4692,8 @@ impl Drawer {
             // copies over them are in.
             self.queue.write_buffer(&buf, s - a, &bytes);
         }
-        let device = &self.device;
-        let batch = self.batch.get_or_insert_with(|| Batch {
-            pass: None,
-            enc: device.create_command_encoder(&Default::default()),
-        });
-        batch.pass = None;
+        self.end_pass(PassEnd::Copy);
+        let batch = Batch::of(&mut self.batch, &self.device);
         for &(p, src, dst, len) in &copies {
             let old = &self.mirrors[parts[p]].buf;
             batch.enc.copy_buffer_to_buffer(old, src, &buf, dst, len);
@@ -4700,6 +4759,7 @@ impl Drawer {
         }
         self.timings.upload += t.elapsed();
         self.resolve_pending = false;
+        self.end_pass(PassEnd::Flush);
         let (pre, batch) = (self.pre.take(), self.batch.take());
         if pre.is_none() && batch.is_none() && upload.is_none() {
             let e = t.elapsed();
@@ -4718,7 +4778,6 @@ impl Drawer {
         let encs = pre
             .into_iter()
             .chain(batch.map(|mut b| {
-                drop(b.pass.take());
                 if let Some(c) = clock.as_ref().filter(|c| !c.kinds.is_empty()) {
                     let n = c.kinds.len() as u64;
                     b.enc
@@ -4914,6 +4973,14 @@ impl Drawer {
 
     /// The batch's render pass, begun on `key`'s targets unless the current
     /// pass already draws to them.
+    /// Ends the batch's open pass, counting `why` when one was open.
+    fn end_pass(&mut self, why: PassEnd) {
+        if let Some(pass) = self.batch.as_mut().and_then(|b| b.pass.take()) {
+            drop(pass);
+            self.timings.pass_ends[why as usize] += 1;
+        }
+    }
+
     /// Whether the batch's render pass is open on `key`'s targets.
     fn pass_open(&self, key: &PassKey) -> bool {
         (self.batch.as_ref())
@@ -4949,13 +5016,9 @@ impl Drawer {
         color: &[Option<wgpu::Texture>; 4],
         depth: Option<&wgpu::Texture>,
     ) -> (&mut wgpu::RenderPass<'static>, &mut Bound) {
-        let device = &self.device;
-        let batch = self.batch.get_or_insert_with(|| Batch {
-            pass: None,
-            enc: device.create_command_encoder(&Default::default()),
-        });
-        if batch.pass.as_ref().map(|p| &p.0) != Some(&key) {
-            batch.pass = None;
+        if !self.pass_open(&key) {
+            self.end_pass(PassEnd::Key);
+            let batch = Batch::of(&mut self.batch, &self.device);
             fn keep<V>() -> wgpu::Operations<V> {
                 wgpu::Operations {
                     load: wgpu::LoadOp::Load,
@@ -5000,6 +5063,7 @@ impl Drawer {
                 .forget_lifetime();
             batch.pass = Some((key, pass, Bound::default()));
         }
+        let batch = self.batch.as_mut().expect("pass begun");
         let (_, pass, bound) = batch.pass.as_mut().expect("pass begun");
         (pass, bound)
     }
@@ -5368,12 +5432,9 @@ impl Drawer {
                 store: wgpu::StoreOp::Store,
             },
         })];
-        let device = &self.device;
-        let batch = self.batch.get_or_insert_with(|| Batch {
-            pass: None,
-            enc: device.create_command_encoder(&Default::default()),
-        });
-        batch.pass = None;
+        self.end_pass(PassEnd::TargetClear);
+        self.timings.clear_passes += 1;
+        let batch = Batch::of(&mut self.batch, &self.device);
         let depth = f.is_depth_stencil_format();
         batch.enc.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("clear reused target"),
@@ -5623,12 +5684,8 @@ impl Drawer {
             load: wgpu::LoadOp::Load,
             store: wgpu::StoreOp::Store,
         };
-        let device = &self.device;
-        let batch = self.batch.get_or_insert_with(|| Batch {
-            pass: None,
-            enc: device.create_command_encoder(&Default::default()),
-        });
-        batch.pass = None;
+        self.end_pass(PassEnd::Transfer);
+        let batch = Batch::of(&mut self.batch, &self.device);
         {
             let mut pass = batch.enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("transfer"),
@@ -6485,15 +6542,15 @@ impl Drawer {
         if self.resolve_pending && !self.decode_in_batch {
             self.flush()?;
         }
+        if self.resolve_pending {
+            self.end_pass(PassEnd::Decode);
+        }
         let mut batch = match self.resolve_pending {
             true => self.batch.take(),
             false => None,
         };
         let mut pre = match batch {
-            Some(ref mut b) => {
-                b.pass = None;
-                None
-            }
+            Some(_) => None,
             None => Some(
                 self.pre
                     .take()
@@ -6571,6 +6628,7 @@ impl Drawer {
                 pass.set_bind_group(0, &bg, &[]);
                 pass.dispatch_workgroups(lw.div_ceil(8), rows.div_ceil(8), 1);
             }
+            self.timings.compute_passes += 1;
             enc.copy_buffer_to_texture(
                 wgpu::TexelCopyBufferInfo {
                     buffer: &texels,
@@ -6961,6 +7019,7 @@ impl Drawer {
                         pass.set_bind_group(0, &bg, &[]);
                         pass.dispatch_workgroups(cols.div_ceil(8), rows.div_ceil(8), 1);
                     }
+                    self.timings.compute_passes += 1;
                     let layout = wgpu::TexelCopyBufferLayout {
                         offset: 0,
                         bytes_per_row: Some(row_words * 4),
@@ -8046,12 +8105,9 @@ impl Drawer {
         // submitted ahead of: the clear ends the batch's render pass, so it
         // lands after the draws before it and under those after it, and
         // anything else that reads the target flushes the batch first.
-        let device = &self.device;
-        let batch = self.batch.get_or_insert_with(|| Batch {
-            pass: None,
-            enc: device.create_command_encoder(&Default::default()),
-        });
-        batch.pass = None;
+        self.end_pass(PassEnd::Clear);
+        self.timings.clear_passes += 1;
+        let batch = Batch::of(&mut self.batch, &self.device);
         {
             let mut pass = batch.enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("clear"),
@@ -8454,12 +8510,9 @@ impl Drawer {
             .clone();
         // Recorded in the batch after its draws, which end their render
         // pass here; submitted with them.
-        let device = &self.device;
-        let batch = self.batch.get_or_insert_with(|| Batch {
-            pass: None,
-            enc: device.create_command_encoder(&Default::default()),
-        });
-        batch.pass = None;
+        self.end_pass(PassEnd::Resolve);
+        self.timings.compute_passes += 1;
+        let batch = Batch::of(&mut self.batch, &self.device);
         {
             let mut pass = batch.enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("resolve"),
@@ -8583,12 +8636,9 @@ impl Drawer {
         });
         // Staging may have submitted the batch with the resolve: then after
         // it, in the next.
-        let device = &self.device;
-        let batch = self.batch.get_or_insert_with(|| Batch {
-            pass: None,
-            enc: device.create_command_encoder(&Default::default()),
-        });
-        batch.pass = None;
+        self.end_pass(PassEnd::Resolve);
+        self.timings.compute_passes += 1;
+        let batch = Batch::of(&mut self.batch, &self.device);
         {
             let mut pass = batch.enc.begin_compute_pass(&Default::default());
             pass.set_pipeline(pipeline);
@@ -8765,12 +8815,9 @@ impl Drawer {
             // At the end of the batch, after this frame's resolves, through
             // the submit thread: the swap does not wait for the queued
             // batches, only for last frame's decode below.
-            let device = &self.device;
-            let b = self.batch.get_or_insert_with(|| Batch {
-                pass: None,
-                enc: device.create_command_encoder(&Default::default()),
-            });
-            b.pass = None;
+            self.end_pass(PassEnd::Present);
+            self.timings.compute_passes += 1;
+            let b = Batch::of(&mut self.batch, &self.device);
             {
                 let mut pass = b.enc.begin_compute_pass(&Default::default());
                 pass.set_pipeline(&pipeline);
@@ -8927,12 +8974,9 @@ impl Drawer {
                 },
             ],
         });
-        let device = &self.device;
-        let b = self.batch.get_or_insert_with(|| Batch {
-            pass: None,
-            enc: device.create_command_encoder(&Default::default()),
-        });
-        b.pass = None;
+        self.end_pass(PassEnd::Present);
+        self.timings.compute_passes += 1;
+        let b = Batch::of(&mut self.batch, &self.device);
         {
             let mut pass = b.enc.begin_compute_pass(&Default::default());
             pass.set_pipeline(&pipeline);
@@ -9768,6 +9812,46 @@ mod tests {
         fn deref_mut(&mut self) -> &mut Drawer {
             &mut self.drawer
         }
+    }
+
+    /// Ending a pass counts its reason only when a pass was open.
+    #[test]
+    fn end_pass_counts_only_an_open_pass() {
+        let Some(mut d) = gpu() else { return };
+        d.end_pass(PassEnd::Clear);
+        assert_eq!(d.timings.pass_ends, [0; PASS_END_KINDS]);
+        let tex = d.device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let key = RenderTargetKey {
+            base_tiles: 0,
+            pitch: 4,
+            format: TargetFormat::Rgba8,
+        };
+        let color = [Some(tex), None, None, None];
+        d.pass(([Some(key), None, None, None], None), &color, None);
+        d.end_pass(PassEnd::Clear);
+        d.end_pass(PassEnd::Flush);
+        let mut want = [0; PASS_END_KINDS];
+        want[PassEnd::Clear as usize] = 1;
+        assert_eq!(d.timings.pass_ends, want);
+        assert_eq!(PASS_END_NAMES[PassEnd::Clear as usize], "clear");
+        assert_eq!(
+            PASS_END_NAMES[PassEnd::TargetClear as usize],
+            "target clear"
+        );
+        d.batch = None;
     }
 
     /// transfer.wgsl's `word_depth` makes exactly the depth the depth clear

@@ -366,7 +366,7 @@ impl DrawStats {
              guest data {:.0}, textures {:.0}, submit {:.0} (groups {:.1}, pass {:.1}, record {:.1}, queue {:.0}, upload {:.0}; finish {:.0} and submit {:.0} on the submit thread alongside), gpu wait {:.0}, readback {:.0}, \
              resolve cpu {:.0}, clears {:.0}, swap {:.0} (transfers {:.0}), commands {:.1}, edges {:.1}, other {:.1}; of those, creating \
              pipelines {:.0} (and {:.0} on worker threads); per {per}: {} draws ({} more skipped waiting for pipelines, {} consts reused, {} indices reused, {} texture sets reused = {:.0}%), {} shader loads, \
-             {} resolves, {} submits ({} resolve, {} transfer, {} decode, {} flush/other), {} transfers ({} passes, {} set up), {} render passes, {} write-backs, readback {:.1} MB, \
+             {} resolves, {} submits ({} resolve, {} transfer, {} decode, {} flush/other), {} transfers ({} passes, {} set up), {} render passes (ended by: {}), {} compute passes, {} clear passes, {} write-backs, readback {:.1} MB, \
              hashed {:.1} MB (kept resolves {:.1} MB), {} textures uploaded ({:.1} MB, {} evicted before, {:.1} decoded on the gpu), \
              {} evicted, {} from kept resolves, {} pipelines created; guest data {:.1} MB ({} windows reused, {:.1} MB); \
              uploads by format: rgba8 {}, bc {}, f16 {}, f32 {}, other {}; \
@@ -420,6 +420,12 @@ impl DrawStats {
             t.transfer_passes / n,
             t.transfer_setups / n,
             t.render_passes / n,
+            (xenon_draw::PASS_END_NAMES.iter().zip(t.pass_ends))
+                .map(|(name, ends)| format!("{name} {}", ends / n))
+                .collect::<Vec<_>>()
+                .join(", "),
+            t.compute_passes / n,
+            t.clear_passes / n,
             t.writebacks / n,
             mb(t.readback_bytes),
             mb(t.hashed_bytes),
@@ -1110,6 +1116,9 @@ mod tests {
         s.t.submit_thread = ms(50);
         s.t.writebacks = 14;
         s.t.render_passes = 500;
+        s.t.pass_ends = [300, 8, 0, 40, 100, 50, 2, 0, 0];
+        s.t.compute_passes = 180;
+        s.t.clear_passes = 90;
         s.t.transfers = 12;
         s.t.transfer_passes = 60;
         s.t.readback_bytes = 80_000_000;
@@ -1159,7 +1168,7 @@ mod tests {
             // 20 edges, per frame.
             "commands 20.0, edges 10.0, other 740.0;",
             "1380 draws (0 more skipped waiting for pipelines, 300 consts reused, 0 indices reused, 345 texture sets reused = 25%), 5 shader loads,",
-            "6 transfers (30 passes, 0 set up), 250 render passes, 7 write-backs,",
+            "6 transfers (30 passes, 0 set up), 250 render passes (ended by: key 150, flush 4, clear 0, transfer 20, resolve 50, decode 25, copy 1, present 0, target clear 0), 90 compute passes, 45 clear passes, 7 write-backs,",
             "readback 40.0 MB",
             "140 submits (44 resolve, 19 transfer, 17 decode, 60 flush/other)",
             "guest data 4.5 MB (450 windows reused, 1.5 MB)",
