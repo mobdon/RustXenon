@@ -44,10 +44,10 @@ pub struct Image {
 pub struct Config {
     pub width: u32,
     pub height: u32,
-    /// Exclusive full screen at width x height and `refresh` Hz when the
-    /// monitor has that mode, else borderless full screen.
+    /// Borderless full screen on the primary monitor, never exclusive: an
+    /// exclusive window stays above every app, screen capture (streaming)
+    /// cannot see it, and it changes the monitor's refresh rate.
     pub fullscreen: bool,
-    pub refresh: u32,
 }
 
 impl Default for Config {
@@ -56,7 +56,6 @@ impl Default for Config {
             width: 1280,
             height: 720,
             fullscreen: false,
-            refresh: 60,
         }
     }
 }
@@ -411,16 +410,10 @@ impl ApplicationHandler for App {
         }
         let c = self.cfg;
         let fullscreen = c.fullscreen.then(|| {
-            let mon = ev
-                .primary_monitor()
-                .or_else(|| ev.available_monitors().next());
-            let mode = mon.as_ref().and_then(|m| {
-                m.video_modes().find(|v| {
-                    v.size() == winit::dpi::PhysicalSize::new(c.width, c.height)
-                        && (v.refresh_rate_millihertz() + 500) / 1000 == c.refresh
-                })
-            });
-            mode.map_or(Fullscreen::Borderless(mon), Fullscreen::Exclusive)
+            Fullscreen::Borderless(
+                ev.primary_monitor()
+                    .or_else(|| ev.available_monitors().next()),
+            )
         });
         let attrs = with_icon(Window::default_attributes())
             .with_title(self.title.clone())

@@ -571,7 +571,7 @@ closed (Esc, B or Back). --home is the player's folder (default: the folder
 above games\\<sha256>\\ when this program is game.exe there, else its own
 folder). Its settings.toml, then this game's run.toml (beside this program,
 else <home>\\games\\<sha256>\\run.toml), give [window] width, height,
-fullscreen and refresh, and [draw] aniso, force_linear and scale
+fullscreen (borderless) and refresh (frame rate, only 60 for now), and [draw] aniso, force_linear and scale
 (XENON_ANISO, XENON_FORCE_LINEAR and XENON_SCALE when set win); run.toml
 also gives exe, game, update and data when the options do not.";
 
@@ -649,6 +649,7 @@ pub fn run(sha256: &str, regs: &[fn(&mut Runtime)]) -> ExitCode {
     let home = settings::home(opt(&args, "--home").as_deref(), &me);
     let mut warn = Vec::new();
     let conf = settings::load(&home, &me_dir, sha256, &mut warn);
+    warn.extend(conf.layer.frame_rate().1);
     for w in &warn {
         log(w);
     }
