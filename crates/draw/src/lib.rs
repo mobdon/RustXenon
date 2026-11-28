@@ -2053,6 +2053,11 @@ pub struct Drawer {
     /// frame waits for a driver compile. Off, each is made on the spot.
     /// The host turns it on unless `XENON_ASYNC_PIPELINES` is `0`.
     pub async_pipelines: bool,
+    /// Record a draw in the open render pass when that pass holds all its
+    /// targets and more, through a pipeline that neither writes nor tests
+    /// the others, once that pipeline is made (until then the draw ends the
+    /// pass as before). `XENON_SUPERSET_PASSES=0` turns it off.
+    pub superset_passes: bool,
     compiler: Option<Compiler>,
     /// Pipelines the workers failed to make, and why.
     pipeline_errors: HashMap<PipelineKey, String>,
@@ -2254,6 +2259,14 @@ type PassKey = ([Option<RenderTargetKey>; 4], Option<RenderTargetKey>);
 /// Whether a pass on `key`'s targets draws to `target`.
 fn holds(key: &PassKey, target: RenderTargetKey) -> bool {
     key.0.contains(&Some(target)) || key.1 == Some(target)
+}
+
+/// Whether a pass on `open`'s targets holds every target of `draw` in the
+/// same slot: the draw can be recorded in it through a pipeline that leaves
+/// the pass's other targets alone.
+fn covers(open: &PassKey, draw: &PassKey) -> bool {
+    let colors = (open.0.iter().zip(&draw.0)).all(|(o, d)| d.is_none() || o == d);
+    colors && (draw.1.is_none() || open.1 == draw.1)
 }
 
 /// The attachment of its pass a clear pipeline writes.
@@ -3388,6 +3401,7 @@ impl Drawer {
             decode_pipelines: [None, None, None],
             decode_scratch: None,
             async_pipelines: false,
+            superset_passes: std::env::var("XENON_SUPERSET_PASSES").as_deref() != Ok("0"),
             compiler: None,
             pipeline_errors: HashMap::default(),
             skip_resolve_writeback: std::env::var("XENON_RESOLVE_WRITEBACK").as_deref() == Ok("skip"),
@@ -3704,7 +3718,7 @@ impl Drawer {
             .map(|t| t.wgsl.len())
             .collect();
         format!(
-            "draw: textures {} MB in {}, targets {} MB in {}, {} dropped, {} made, {} reused, {} spare ({} MB), kept resolves {} MB in {}, arena {} MB, staged {} MB, pipelines {} ({} vs/ps pairs, {} dropped), shaders {}, translated {} ({} KB WGSL)",
+            "draw: textures {} MB in {}, targets {} MB in {}, {} dropped, {} made, {} reused, {} spare ({} MB), kept resolves {} MB in {}, arena {} MB, staged {} MB, pipelines {} ({} vs/ps pairs, {} widened, {} dropped), shaders {}, translated {} ({} KB WGSL)",
             self.texture_cache_bytes >> 20,
             self.texture_cache.len(),
             rt >> 20,
@@ -3720,6 +3734,11 @@ impl Drawer {
             self.staged.capacity() >> 20,
             self.pipelines.len() + self.clear_pipelines.len(),
             pairs.len(),
+            // Widened for a superset pass: only those have a colour slot
+            // with no channel written (a draw's own slots each write some).
+            (self.pipelines.keys())
+                .filter(|k| k.color.iter().flatten().any(|c| c.2.is_empty()))
+                .count(),
             self.pipeline_drops,
             self.modules.len(),
             wgsl.len(),
@@ -5033,12 +5052,101 @@ impl Drawer {
         }
     }
 
+    /// The targets of the batch's open render pass.
+    fn open_render_key(&self) -> Option<PassKey> {
+        match self.batch.as_ref()?.pass.as_ref()? {
+            OpenPass::Render(k, ..) => Some(*k),
+            OpenPass::Compute(_) => None,
+        }
+    }
+
     /// Whether the batch's render pass is open on `key`'s targets.
     fn pass_open(&self, key: &PassKey) -> bool {
-        matches!(
-            self.batch.as_ref().and_then(|b| b.pass.as_ref()),
-            Some(OpenPass::Render(k, ..)) if k == key
-        )
+        self.open_render_key() == Some(*key)
+    }
+
+    /// The open render pass's targets and the pipeline that records `key`'s
+    /// draw in it, when that pass covers the draw's targets `own` and more
+    /// ([`covers`]) and that pipeline is made: it writes none of the
+    /// pass's other colour targets and leaves its depth untested. Not made
+    /// yet, it is queued on the workers (made here without
+    /// [`Drawer::async_pipelines`]) and the draw goes on as before.
+    fn superset_pass(
+        &mut self,
+        key: &PipelineKey,
+        own: PassKey,
+        vs_t: &Arc<Translated>,
+        ps_t: &Arc<Translated>,
+    ) -> Result<Option<(wgpu::RenderPipeline, PassKey)>, Skip> {
+        let open = self.open_render_key();
+        let Some(open) = open.filter(|o| self.superset_passes && *o != own && covers(o, &own))
+        else {
+            return Ok(None);
+        };
+        let mut wide = key.clone();
+        for rt in 0..4 {
+            if let (None, Some(k)) = (own.0[rt], open.0[rt]) {
+                wide.color[rt] = Some((k.format.wgpu(), None, wgpu::ColorWrites::empty()));
+            }
+        }
+        if let (None, Some(k)) = (own.1, open.1) {
+            let format = self.host_format(k.format);
+            wide.depth = Some((format, false, wgpu::CompareFunction::Always, None));
+        }
+        self.pipeline_uses += 1;
+        if self.async_pipelines && !self.pipelines.contains_key(&wide) {
+            self.take_made();
+        }
+        if let Some((p, used, _)) = self.pipelines.get_mut(&wide) {
+            *used = self.pipeline_uses;
+            return Ok(Some((p.clone(), open)));
+        }
+        if self.pipeline_errors.contains_key(&wide) {
+            return Ok(None);
+        }
+        if self.async_pipelines {
+            self.queue_pipeline(wide, vs_t.clone(), ps_t.clone());
+            return Ok(None);
+        }
+        match self.make_pipeline(wide.clone(), vs_t, ps_t) {
+            Ok((p, _)) => Ok(Some((p, open))),
+            Err(Skip::Unsupported(why)) => {
+                // Drawn in a pass of its own, as before; not tried again.
+                self.pipeline_errors.insert(wide, why);
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Makes `key`'s draw pipeline here from its translated shaders and
+    /// keeps it, with the texture bind group layout of its slots.
+    fn make_pipeline(
+        &mut self,
+        key: PipelineKey,
+        vs_t: &Translated,
+        ps_t: &Translated,
+    ) -> Result<(wgpu::RenderPipeline, wgpu::BindGroupLayout), Skip> {
+        let vs_mod = self.module(key.vs, true, key.vs_extra, key.vs_variant, None, vs_t)?;
+        let ps_mod = self.module(
+            key.ps,
+            false,
+            key.ps_extra,
+            key.ps_variant,
+            key.ps_param_gen,
+            ps_t,
+        )?;
+        let (g1_layout, layout) = self.texture_layout(key.textures);
+        let (scale, cache) = (self.scale, self.pipeline_cache());
+        let t0 = Instant::now();
+        let p = draw_pipeline(&self.device, &key, &layout, &vs_mod, &ps_mod, scale, cache)
+            .map_err(Skip::Unsupported)?;
+        self.pipeline_made(t0);
+        let entry = (p.clone(), self.pipeline_uses, g1_layout.clone());
+        self.pipelines.insert(key, entry);
+        self.timings.pipelines_created += 1;
+        self.drop_pipelines();
+        Ok((p, g1_layout))
     }
 
     /// The batch's open compute pass, else one begun after ending the open
@@ -7498,7 +7606,9 @@ impl Drawer {
         // textures, so the lookups and handle copies are skipped (most draws
         // follow one to the same targets).
         let pass_key = (color, depth_key);
-        let current = self.pass_open(&pass_key)
+        let open = self.open_render_key();
+        let current = open
+            .is_some_and(|o| o == pass_key || (self.superset_passes && covers(&o, &pass_key)))
             && (color.iter().flatten().chain(&depth_key))
                 .all(|k| self.written.get(k).is_some_and(|w| w.stamp == self.clock));
         let mut color_tex: [Option<wgpu::Texture>; 4] = Default::default();
@@ -7592,22 +7702,9 @@ impl Drawer {
                 self.timings.draws_waiting += 1;
                 return Ok(false);
             }
-            None => {
-                let vs_mod = self.module(vs.hash, true, extra, vs_variant, None, &vs_t)?;
-                let ps_mod = self.module(ps.hash, false, ps_extra, ps_variant, param_gen, &ps_t)?;
-                let (g1_layout, layout) = self.texture_layout(tex_mask);
-                let (scale, cache) = (self.scale, self.pipeline_cache());
-                let t0 = Instant::now();
-                let p = draw_pipeline(&self.device, &key, &layout, &vs_mod, &ps_mod, scale, cache)
-                    .map_err(Skip::Unsupported)?;
-                self.pipeline_made(t0);
-                let entry = (p.clone(), self.pipeline_uses, g1_layout.clone());
-                self.pipelines.insert(key, entry);
-                self.timings.pipelines_created += 1;
-                self.drop_pipelines();
-                (p, g1_layout)
-            }
+            None => self.make_pipeline(key.clone(), &vs_t, &ps_t)?,
         };
+        let wide = self.superset_pass(&key, pass_key, &vs_t, &ps_t)?;
         let t0 = t;
         self.timings.shaders += lap(&mut t);
         let slow = slow0.is_some_and(|s| s != self.slow_work());
@@ -7964,13 +8061,20 @@ impl Drawer {
             g
         };
         let t_groups = stamp();
-        // Staging may have flushed the batch, ending the pass: then it
-        // begins again and needs the textures.
-        if current && !self.pass_open(&pass_key) {
+        // The open pass on more targets, unless staging flushed the batch
+        // and ended it.
+        let (pipeline, use_key) = match wide {
+            Some((p, open)) if self.pass_open(&open) => (p, open),
+            _ => (pipeline, pass_key),
+        };
+        // Staging may have flushed the batch, ending the pass (or the open
+        // pass holds more targets than the draw, with no pipeline for
+        // that): then a pass begins on the draw's targets and needs them.
+        if current && !self.pass_open(&use_key) {
             (color_tex, depth_tex) = self.targets_of(pass_key, rows, msaa, report)?;
         }
         let s = self.scale;
-        let (pass, bound) = self.pass(pass_key, &color_tex, depth_tex.as_ref(), 0);
+        let (pass, bound) = self.pass(use_key, &color_tex, depth_tex.as_ref(), 0);
         let t_pass = stamp();
         if bound.pipeline.as_ref() != Some(&pipeline) {
             pass.set_pipeline(&pipeline);
@@ -8185,12 +8289,7 @@ impl Drawer {
         // submitted ahead of: it lands after the draws before it and under
         // those after it, and anything else that reads the target flushes
         // the batch first.
-        let open = (self.batch.as_ref())
-            .and_then(|b| match &b.pass {
-                Some(OpenPass::Render(k, ..)) => Some(*k),
-                _ => None,
-            })
-            .filter(|k| holds(k, key));
+        let open = self.open_render_key().filter(|k| holds(k, key));
         let pass_key = open.unwrap_or(with);
         let (mut color_tex, mut depth_tex) = Default::default();
         if open.is_none() {
@@ -9903,6 +10002,38 @@ mod tests {
         fn deref_mut(&mut self) -> &mut Drawer {
             &mut self.drawer
         }
+    }
+
+    fn target(base_tiles: u32, format: TargetFormat) -> Option<RenderTargetKey> {
+        Some(RenderTargetKey {
+            base_tiles,
+            pitch: 64,
+            format,
+        })
+    }
+
+    #[test]
+    fn covers_takes_the_same_targets_in_the_same_slots_and_more() {
+        let (c0, c1) = (
+            target(0, TargetFormat::Rgba8),
+            target(100, TargetFormat::Rgba8),
+        );
+        let d = target(200, TargetFormat::D24S8);
+        let open: PassKey = ([c0, c1, None, None], d);
+        assert!(covers(&open, &open), "equal");
+        assert!(covers(&open, &([c0, None, None, None], d)), "colour subset");
+        assert!(covers(&open, &([c0, c1, None, None], None)), "no depth");
+        assert!(covers(&open, &([None; 4], d)), "depth only");
+        assert!(covers(&open, &([None; 4], None)), "empty");
+        assert!(!covers(&open, &([c1, None, None, None], d)), "other slot");
+        let e = target(300, TargetFormat::Rgba8);
+        assert!(!covers(&open, &([e, None, None, None], None)), "disjoint");
+        let other_depth = target(400, TargetFormat::D24S8);
+        assert!(
+            !covers(&open, &([c0, None, None, None], other_depth)),
+            "depth"
+        );
+        assert!(!covers(&([c0, None, None, None], None), &open), "superset");
     }
 
     /// Ending a pass counts its reason only when a pass was open.
