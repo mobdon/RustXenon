@@ -1618,6 +1618,98 @@ fn bool_constant_bit_order() {
     }
 }
 
+/// Draws a full triangle with pixel constants c0 red and c1 green and a
+/// loop constant of 255 passes, and returns the colour at the centre.
+fn draw_with_ps(d: &mut xenon_draw::Drawer, ps: &[u32]) -> [u8; 4] {
+    let mut mem = memory();
+    mem.write_words(VERTS, &full_triangle(WHITE, 0.0));
+    let mut s = Stream::default();
+    s.setup()
+        .resolve(&mut mem, W, H, false, Some((rgba(CLEAR), 0)))
+        .shader(false, &vs_color())
+        .shader(true, ps)
+        .vertex_fetch(0, VERTS, 12)
+        .regs(
+            SHADER_CONSTANT_FLOAT + 256 * 4,
+            &[
+                f(1.0),
+                f(0.0),
+                f(0.0),
+                f(1.0),
+                f(0.0),
+                f(1.0),
+                f(0.0),
+                f(1.0),
+            ],
+        )
+        .regs(SHADER_CONSTANT_LOOP, &[255])
+        .draw_auto(PRIM_TRI_LIST, 3);
+    let report = run(d, &s, &mut mem);
+    assert_eq!(report.draws, 1, "{report:?}");
+    let img = d.read_render_target(COLOR_KEY, 0, 0, W, H).unwrap();
+    px(&img, W, 10, 10)
+}
+
+/// A full 255-pass loop with a 20-instruction body takes more steps than
+/// the watchdog floor and still reaches the export after it.
+#[test]
+fn a_long_legal_loop_runs_to_its_end() {
+    use xenon_shader::asm::*;
+    use xenon_shader::ucode::*;
+    let Some(mut d) = drawer() else { return };
+    // oC0 = c0; loop 255 { 20 nops }; oC0 = c1.
+    let mut cf = vec![
+        exec(0, 1, false),
+        CfInstr::LoopStart {
+            address: 23,
+            repeat: false,
+            loop_id: 0,
+        },
+    ];
+    cf.extend([CfInstr::Nop; 20]);
+    cf.push(CfInstr::LoopEnd {
+        address: 2,
+        loop_id: 0,
+        predicated_break: None,
+    });
+    cf.push(exec(1, 1, true));
+    let ps = assemble(
+        &cf,
+        &[
+            export(0, AluSrc::constant(0, SWZ_XYZW)),
+            export(0, AluSrc::constant(1, SWZ_XYZW)),
+        ],
+    );
+    assert_eq!(draw_with_ps(&mut d, &ps), GREEN);
+}
+
+/// A backward jump that is always taken is cut by the watchdog: the draw
+/// ends and keeps the colour exported before the jump.
+#[test]
+fn a_runaway_backward_jump_ends_the_draw() {
+    use xenon_shader::asm::*;
+    use xenon_shader::ucode::*;
+    let Some(mut d) = drawer() else { return };
+    // oC0 = c1; jump back to 0; (never) oC0 = c0.
+    let cf = [
+        exec(0, 1, false),
+        CfInstr::CondJmp {
+            address: 0,
+            cond: BranchCond::Always,
+            direction: true,
+        },
+        exec(1, 1, true),
+    ];
+    let ps = assemble(
+        &cf,
+        &[
+            export(0, AluSrc::constant(1, SWZ_XYZW)),
+            export(0, AluSrc::constant(0, SWZ_XYZW)),
+        ],
+    );
+    assert_eq!(draw_with_ps(&mut d, &ps), GREEN);
+}
+
 /// MEM_WRITE stores each value byte-swapped by the address's endian field.
 #[test]
 fn mem_write_applies_endian() {
