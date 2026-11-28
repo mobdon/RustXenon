@@ -1995,7 +1995,7 @@ pub struct Drawer {
     /// skip visiting them all.
     index_memo_span: (u64, u64),
     /// See [`Drawer::transfer_setup`].
-    transfer_setups: HashMap<(RenderTargetKey, u32, RenderTargetKey, u32), Arc<TransferSetup>>,
+    transfer_setups: HashMap<TransferKey, Arc<TransferSetup>>,
     /// The last `Consts` block staged in the arena, as prefix and suffix,
     /// and its (offset, size), bound again by a draw with the same bytes.
     /// Cleared with `window_memo` when the arena wraps or grows.
@@ -2263,6 +2263,21 @@ struct Bound {
     stencil: Option<u32>,
     blend: Option<[u32; 4]>,
 }
+
+/// What a [`TransferSetup`] is made from: the source texture, its MSAA
+/// mode, format and pitch, then the destination texture, MSAA mode and
+/// format. Textures, not target keys: a dropped target's texture comes
+/// back from the spares for the same key, about nine times a frame, and
+/// its setup with it.
+type TransferKey = (
+    wgpu::Texture,
+    u32,
+    TargetFormat,
+    u32,
+    wgpu::Texture,
+    u32,
+    TargetFormat,
+);
 
 /// What [`Drawer::transfer`] records for one pair of targets.
 struct TransferSetup {
@@ -4087,11 +4102,15 @@ impl Drawer {
         kept?;
         let t = Instant::now();
         self.drop_targets(&mut report);
-        // Views and resolve groups hold their textures and buffers: only
-        // those of kept targets and kept resolves stay.
+        // Views, transfer setups and resolve groups hold their textures and
+        // buffers: only those of kept targets and kept resolves stay, and
+        // views and setups of spares, which come back as targets.
         let targets = &self.targets;
         let live = |tex: &wgpu::Texture| targets.values().any(|t| t == tex);
-        self.target_views.retain(|t, _| live(t));
+        let spares = &self.spare_targets.items;
+        let kept = |tex: &wgpu::Texture| live(tex) || spares.iter().any(|(_, _, t)| t == tex);
+        self.target_views.retain(|t, _| kept(t));
+        self.transfer_setups.retain(|k, _| kept(&k.0) && kept(&k.4));
         for m in &mut self.mirrors {
             m.groups.retain(|(tex, _), _| live(tex));
         }
@@ -5743,7 +5762,6 @@ impl Drawer {
             if let Some(t) = self.targets.remove(&k) {
                 self.spare_targets.put(spare_key(&t), texture_bytes(&t), t);
             }
-            self.transfer_setups.retain(|t, _| t.0 != k && t.2 != k);
             self.target_drops += 1;
         }
         let mut total: u64 = self.targets.values().map(texture_bytes).sum();
@@ -5766,7 +5784,6 @@ impl Drawer {
                 break;
             }
             total -= self.targets.remove(&k).as_ref().map_or(0, texture_bytes);
-            self.transfer_setups.retain(|t, _| t.0 != k && t.2 != k);
             self.target_drops += 1;
             if self.written.remove(&k).is_some() {
                 report.warn(
@@ -5962,19 +5979,28 @@ impl Drawer {
     }
 
     /// The pipelines, bind groups and `dst` view of a transfer from `src`
-    /// to `dst`, made once per pair of targets and kept until a target is
-    /// dropped (their textures go with it).
+    /// to `dst`, made once per pair of textures (see [`TransferKey`]) and
+    /// kept while both textures are targets or spares (the setup holds
+    /// views of them; see [`Drawer::replay`]).
     fn transfer_setup(
         &mut self,
         (src, src_msaa): (RenderTargetKey, u32),
         (dst, dst_msaa): (RenderTargetKey, u32),
         dst_tex: &wgpu::Texture,
     ) -> Result<Arc<TransferSetup>, Skip> {
-        let key = (src, src_msaa, dst, dst_msaa);
+        let src_tex = self.targets[&src].clone();
+        let key = (
+            src_tex.clone(),
+            src_msaa,
+            src.format,
+            src.pitch,
+            dst_tex.clone(),
+            dst_msaa,
+            dst.format,
+        );
         if let Some(setup) = self.transfer_setups.get(&key) {
             return Ok(setup.clone());
         }
-        let src_tex = self.targets[&src].clone();
         let (sf, df) = (self.host_format(src.format), self.host_format(dst.format));
         let to_depth = df.is_depth_stencil_format();
         // Without a source stencil the depth pass's stencil 0 is the word's.
