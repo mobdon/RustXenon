@@ -23,6 +23,12 @@ jobs:
         env:
           XENON_REQUIRE_GPU: "1"
           XENON_SCALE: "2"
+      # Lavapipe draws with group 0 in the record form; run the drawer
+      # suites again in the dynamic form that GL and smaller devices use.
+      - run: cargo test -p xenon-draw --test draw --test kept --test formats --test edram
+        env:
+          XENON_REQUIRE_GPU: "1"
+          XENON_G0: "dynamic"
       # Game builds use target-cpu=native, which compiles in the FMA and
       # pshufb VMX paths; a fixed level that has them tests those paths here.
       - run: cargo test -p xenon-rt -p xenon-cpu-tests
