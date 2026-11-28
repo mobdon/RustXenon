@@ -253,6 +253,10 @@ impl GuestMemory {
             // The common case (`lvx`): one bounds check, two aligned loads.
             // An aligned quadword never crosses a view.
             let p = self.at(addr, 16);
+            #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+            // SAFETY: in bounds and aligned (the base is 16-byte aligned).
+            return unsafe { simd::load(p) };
+            #[allow(unreachable_code)]
             // SAFETY: in bounds and aligned (the base is 16-byte aligned).
             let (hi, lo) = unsafe {
                 (
@@ -277,6 +281,10 @@ impl GuestMemory {
     pub fn write_v128(&self, addr: u32, v: crate::V128) {
         if addr % 16 == 0 {
             let p = self.at(addr, 16);
+            #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+            // SAFETY: in bounds and aligned.
+            return unsafe { simd::store(p, v) };
+            #[allow(unreachable_code)]
             let hi = (v[0] as u64) << 32 | v[1] as u64;
             let lo = (v[2] as u64) << 32 | v[3] as u64;
             // SAFETY: in bounds and aligned.
@@ -434,9 +442,79 @@ fn out_of_range(addr: u32, n: usize, len: usize) -> ! {
     panic!("guest access of {n} bytes at {addr:#010x} is outside the {len}-byte guest memory");
 }
 
+/// Aligned quadword access as one 16-byte move plus a byte shuffle. Two
+/// 8-byte loads assembled into a vector went through the stack and missed
+/// store-to-load forwarding on every `lvx` (2.5x slower on a VMX loop).
+/// The move is inline assembly, not a volatile or plain load: guest memory
+/// is accessed atomically elsewhere, and assembly stays outside Rust's
+/// data-race rules while being one aligned access on x86, as the two
+/// relaxed 8-byte atomics it replaces were.
+#[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+mod simd {
+    use core::arch::asm;
+    use core::arch::x86_64::*;
+
+    /// Reverses the bytes of each 32-bit lane (guest big-endian words).
+    #[inline(always)]
+    fn swap(x: __m128i) -> __m128i {
+        // SAFETY: SSSE3 is enabled for this build (the cfg above).
+        unsafe {
+            _mm_shuffle_epi8(
+                x,
+                _mm_set_epi8(12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3),
+            )
+        }
+    }
+
+    /// SAFETY: `p` is 16-byte aligned and 16 bytes of it are in bounds.
+    #[inline(always)]
+    pub(super) unsafe fn load(p: *mut u8) -> crate::V128 {
+        let x: __m128i;
+        // SAFETY: the caller's contract.
+        unsafe {
+            asm!("movdqa {x}, [{p}]", p = in(reg) p, x = out(xmm_reg) x,
+                options(nostack, preserves_flags, readonly));
+            core::mem::transmute::<__m128i, crate::V128>(swap(x))
+        }
+    }
+
+    /// SAFETY: as for [`load`].
+    #[inline(always)]
+    pub(super) unsafe fn store(p: *mut u8, v: crate::V128) {
+        // SAFETY: the caller's contract; V128 and __m128i are both 16 bytes.
+        unsafe {
+            let x = swap(core::mem::transmute::<crate::V128, __m128i>(v));
+            asm!("movdqa [{p}], {x}", p = in(reg) p, x = in(xmm_reg) x,
+                options(nostack, preserves_flags));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Aligned vectors (the SIMD path on x86 with SSSE3) keep guest byte
+    /// order, round-trip, and see writes through the 0xC0000000 view.
+    #[test]
+    fn aligned_vectors_keep_byte_order() {
+        let m = GuestMemory::new(0xC000_0000);
+        let v = [0x0011_2233, 0x4455_6677, 0x8899_AABB, 0xCCDD_EEFF];
+        m.write_v128(0x1000, v);
+        assert_eq!(m.read_v128(0x1000), v);
+        let mut b = [0u8; 16];
+        m.read_bytes(0x1000, &mut b);
+        assert_eq!(b, crate::vmx::bytes(v));
+        m.write_bytes(0x2010, &crate::vmx::bytes(v));
+        assert_eq!(m.read_v128(0x2010), v);
+        assert_eq!(m.read_u32(0x2014), 0x4455_6677);
+        // The upper views fold onto the 0xA0000000 one.
+        let w = [1, 2, 3, 4];
+        m.write_v128(0xC000_3000, w);
+        assert_eq!(m.read_v128(0xA000_3000), w);
+        assert_eq!(m.read_v128(0xE000_2000), w);
+        assert_eq!(m.read_v128(0x1008), m.read_v128_any(0x1008));
+    }
 
     #[test]
     fn written_pages_merge_into_ranges() {
