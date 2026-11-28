@@ -2899,8 +2899,11 @@ fn arena_align(limits: &wgpu::Limits) -> u64 {
 /// `dynamic`. Elsewhere (GL draws by first instance through emulation, not
 /// tested) the per-draw dynamic offsets.
 fn group0_mode(backend: wgpu::Backend, limits: &wgpu::Limits, env: Option<&str>) -> Group0 {
+    // Location RECORD_LOCATION must fit beside 16 interpolators after
+    // wgpu takes one variable off for a point list's point size, or for a
+    // pixel shader's front_facing.
     let record = backend == wgpu::Backend::Vulkan
-        && limits.max_inter_stage_shader_variables > xenon_shader::RECORD_LOCATION
+        && limits.max_inter_stage_shader_variables > xenon_shader::RECORD_LOCATION + 1
         && limits.max_storage_buffer_binding_size >= ARENA_MIN
         && env.map(str::trim) != Some("dynamic");
     if record {
@@ -11111,7 +11114,7 @@ mod tests {
     #[test]
     fn group0_record_needs_vulkan_its_limits_and_no_switch() {
         let limits = wgpu::Limits {
-            max_inter_stage_shader_variables: 17,
+            max_inter_stage_shader_variables: 18,
             max_storage_buffer_binding_size: ARENA_MIN,
             ..Default::default()
         };
@@ -11124,7 +11127,7 @@ mod tests {
             Group0::Dynamic
         );
         let few = wgpu::Limits {
-            max_inter_stage_shader_variables: 16,
+            max_inter_stage_shader_variables: 17,
             ..limits.clone()
         };
         assert_eq!(group0_mode(vk, &few, None), Group0::Dynamic);
