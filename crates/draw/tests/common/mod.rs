@@ -64,17 +64,29 @@ pub fn drawer() -> Option<TestDrawer> {
     test_drawer(gpu)
 }
 
-/// A drawer made with `XENON_GPU_TIMESTAMPS=1`, set only while the GPU
-/// lock keeps other tests from making theirs.
+/// A drawer made with `XENON_GPU_TIMESTAMPS=1`.
 #[allow(dead_code)]
 pub fn drawer_with_gpu_timestamps() -> Option<TestDrawer> {
+    drawer_with_env("XENON_GPU_TIMESTAMPS", "1")
+}
+
+/// A drawer whose draws bind group 0 at dynamic offsets
+/// (`XENON_G0=dynamic`), the form the record replaces.
+#[allow(dead_code)]
+pub fn drawer_with_dynamic_group0() -> Option<TestDrawer> {
+    drawer_with_env("XENON_G0", "dynamic")
+}
+
+/// A drawer made with `name=value`, set only while the GPU lock keeps
+/// other tests from making theirs.
+fn drawer_with_env(name: &str, value: &str) -> Option<TestDrawer> {
     let gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
-    let before = std::env::var_os("XENON_GPU_TIMESTAMPS");
-    std::env::set_var("XENON_GPU_TIMESTAMPS", "1");
+    let before = std::env::var_os(name);
+    std::env::set_var(name, value);
     let d = test_drawer(gpu);
     match before {
-        Some(v) => std::env::set_var("XENON_GPU_TIMESTAMPS", v),
-        None => std::env::remove_var("XENON_GPU_TIMESTAMPS"),
+        Some(v) => std::env::set_var(name, v),
+        None => std::env::remove_var(name),
     }
     d
 }
