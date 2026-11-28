@@ -3826,10 +3826,11 @@ impl Drawer {
             return Ok(None);
         };
         std::fs::create_dir_all(dir)?;
-        // The forms' shaders differ: one file each, so neither fills the
-        // other's up to PIPELINE_CACHE_MAX with pipelines it never loads.
+        // The forms' shaders differ, and both differ from those of builds
+        // before the forms: one file each, so none fills another's up to
+        // PIPELINE_CACHE_MAX with pipelines it never loads.
         let path = match self.group0_mode {
-            Group0::Dynamic => dir.join(key),
+            Group0::Dynamic => dir.join(format!("{key}-dynamic")),
             Group0::Record => dir.join(format!("{key}-record")),
         };
         let too_big = std::fs::metadata(&path).is_ok_and(|m| m.len() > PIPELINE_CACHE_MAX);
