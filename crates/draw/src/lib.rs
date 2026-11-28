@@ -10137,18 +10137,16 @@ mod tests {
         }
         r.set(regs::VGT_INDX_OFFSET, 77);
         r.set(regs::RB_ALPHA_REF, 0x3F00_0000);
+        // Dithered alpha to mask offsets 3,1,0,2 in the top byte; the
+        // low bits must not reach the word.
+        r.set(regs::RB_COLORCONTROL, 0x8700_0015);
         let r = &r;
         let block = |base: u32, n: u32| (0..n).map(move |i| r.get(base + i));
         let mut want: Vec<u32> = block(regs::SHADER_CONSTANT_FETCH, 192)
             .chain(block(regs::SHADER_CONSTANT_BOOL, 8))
             .chain(block(regs::SHADER_CONSTANT_LOOP, 32))
             .collect();
-        want.extend([
-            0x1234_5678,
-            77,
-            0x3F00_0000,
-            r.get(regs::RB_COLORCONTROL) >> 24,
-        ]);
+        want.extend([0x1234_5678, 77, 0x3F00_0000, 0x87]);
         let rebase = std::array::from_fn(|k| k as i32 - 3);
         want.extend(rebase.map(|w: i32| w as u32));
         let mut got = to_bytes(&consts_prefix(r));
