@@ -27,29 +27,16 @@ static LAST: AtomicU8 = AtomicU8::new(0);
 static PLAYER_CHAR: OnceLock<GuestFn> = OnceLock::new();
 static IN_VEHICLE: OnceLock<GuestFn> = OnceLock::new();
 
-/// The two roles' addresses in the hook file `text`, when it has both.
-fn roles(text: &str, sha256: &str) -> Option<(u32, u32)> {
-    let h = xenon_recomp::hooks::Hooks::parse(text, sha256).ok()?;
-    Some((
-        *h.hooks.get("script_player_char")?,
-        *h.hooks.get("script_in_vehicle")?,
-    ))
-}
-
 /// Wraps the game's natives, when its hook file names them. Call before
 /// [`Runtime::share`], after the game's functions are registered.
 pub fn install(rt: &mut Runtime, sha256: &str) {
-    let Some((player, vehicle)) = crate::hook_file(sha256).and_then(|t| roles(t, sha256)) else {
-        return;
-    };
-    let (Some(p), Some(v)) = (rt.function(player), rt.function(vehicle)) else {
-        crate::log("vehicle keys: the hook file names functions this build lacks");
-        return;
-    };
-    let _ = PLAYER_CHAR.set(p);
-    let _ = IN_VEHICLE.set(v);
-    rt.set_override(player, player_char);
-    rt.set_override(vehicle, in_vehicle);
+    crate::hook_roles::wrap_roles(
+        rt,
+        sha256,
+        ["script_player_char", "script_in_vehicle"],
+        [(&PLAYER_CHAR, player_char), (&IN_VEHICLE, in_vehicle)],
+        "vehicle keys",
+    );
 }
 
 /// The record's argument `i`.
@@ -86,21 +73,6 @@ fn in_vehicle(rt: &Runtime, c: &mut Context) {
 mod tests {
     use super::*;
     use xenon_rt::GuestMemory;
-
-    const SHA: &str = "00000000000000000000000000000000000000000000000000000000000000aa";
-
-    #[test]
-    fn reads_both_roles_or_none() {
-        let both = format!(
-            "sha256 = \"{SHA}\"\n[hooks]\nscript_player_char = 0x82000100\n\
-             script_in_vehicle = 0x82000200\nframe_present = 0x82000300\n"
-        );
-        assert_eq!(roles(&both, SHA), Some((0x8200_0100, 0x8200_0200)));
-        let one = "[hooks]\nscript_in_vehicle = 0x82000200\n";
-        assert_eq!(roles(one, SHA), None);
-        assert_eq!(roles(&both, &SHA.replace("aa", "bb")), None); // another game's file
-        assert_eq!(roles("not toml [", SHA), None);
-    }
 
     /// Stand-ins for the game's natives: the player is character 7 and
     /// sits in a vehicle; everyone else is on foot.
