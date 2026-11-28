@@ -1276,6 +1276,10 @@ mod sse {
     // denormal times a large number is a normal; a denormal addend can tip
     // a rounding tie), so they check their inputs for denormals and their
     // result for a denormal or NaN.
+    //
+    // The flushing fallback stays inline: as a cold out-of-line call it
+    // made a 4 vmaddfp + 4 vaddfp loop 15% slower (40% with operands by
+    // reference), since the call clobbers the vector registers around it.
     const SUM_EXACT: u32 = 0x0D80_0000; // 2^-100
 
     #[inline(always)]
