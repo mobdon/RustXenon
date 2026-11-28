@@ -1340,7 +1340,7 @@ fn watchdog_keeps_a_runaway_full_screen_pass_under_the_gpu_timeout() {
         runaway <= RUNAWAY_DRAW_STEP_BUDGET,
         "{runaway} steps per runaway full-screen pass"
     );
-    assert!(WATCHDOG_STEPS > LONGEST_REAL_LOOP_STEPS);
+    const { assert!(WATCHDOG_STEPS > LONGEST_REAL_LOOP_STEPS) };
 }
 
 #[test]
