@@ -572,6 +572,9 @@ pub struct Timings {
     /// Draws whose constants block equals the last one staged in the same
     /// batch, bound from there instead of staged again.
     pub consts_reused: u32,
+    /// Draws that bound group 0 (the arena's slices) again: each costs a
+    /// bind on the draw thread and its validation at submit.
+    pub group0_binds: u32,
     /// Draws that bound indices staged earlier (by another draw of the same
     /// index buffer, in any replay since the arena last wrapped).
     pub indices_reused: u32,
@@ -665,6 +668,7 @@ impl std::ops::AddAssign<&Timings> for Timings {
         self.windows_reused += t.windows_reused;
         self.reused_bytes += t.reused_bytes;
         self.consts_reused += t.consts_reused;
+        self.group0_binds += t.group0_binds;
         self.indices_reused += t.indices_reused;
         self.texture_groups_reused += t.texture_groups_reused;
         self.texture_sets_reused += t.texture_sets_reused;
@@ -8279,11 +8283,8 @@ impl Drawer {
             pass.set_pipeline(&pipeline);
             bound.pipeline = Some(pipeline);
         }
-        if bound
-            .g0
-            .as_ref()
-            .is_none_or(|(g, o)| *g != g0 || *o != offsets)
-        {
+        let bind_g0 = (bound.g0.as_ref()).is_none_or(|(g, o)| *g != g0 || *o != offsets);
+        if bind_g0 {
             pass.set_bind_group(0, &g0, &offsets);
             bound.g0 = Some((g0, offsets));
         }
@@ -8329,6 +8330,7 @@ impl Drawer {
         // targets flushes the batch first, so stamps follow submit order.
         // The targets of one draw share its stamp: none is newer than
         // another, and the next draw to any of them finds no newer target.
+        self.timings.group0_binds += u32::from(bind_g0);
         self.clock += 1;
         for k in color.into_iter().flatten() {
             self.stamp_written(k, rows, msaa);
