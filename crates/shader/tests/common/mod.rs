@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-use xenon_shader::{translate, ShaderStage, Translated};
+use xenon_shader::{translate, translate_with, Group0, ShaderStage, Translated};
 
 /// Parses and validates WGSL with naga, panicking with the source on error.
 pub fn validate(wgsl: &str) {
@@ -21,10 +21,24 @@ pub fn validate(wgsl: &str) {
     }
 }
 
-/// Translates, validates and returns the result.
+/// Translates, validates and returns the result; the record form of group 0
+/// must validate too, read the same shader info and declare no binding of
+/// the dynamic form.
 pub fn ok(words: &[u32], stage: ShaderStage) -> Translated {
     let t = translate(words, stage).unwrap_or_else(|e| panic!("translate failed: {e}"));
     validate(&t.wgsl);
+    let r = translate_with(words, stage, None, Group0::Record)
+        .unwrap_or_else(|e| panic!("record translate failed: {e}"));
+    validate(&r.wgsl);
+    assert_eq!(format!("{:?}", r.info), format!("{:?}", t.info));
+    for name in ["var<uniform>", "> guest:", "fc["] {
+        assert!(
+            !r.wgsl.contains(name),
+            "{name} in record form:
+{}",
+            r.wgsl
+        );
+    }
     t
 }
 

@@ -171,6 +171,44 @@ pub const VERTEX_FLOAT_CONSTS_BINDING: u32 = 4;
 /// `@group(0)` binding of the pixel stage's float constants.
 pub const PIXEL_FLOAT_CONSTS_BINDING: u32 = 5;
 
+/// How a module reads its draw's data in `@group(0)` (see the crate docs).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Group0 {
+    /// Each part (window, constants, float constants) at its own binding,
+    /// which the drawer sets at dynamic offsets for every draw.
+    #[default]
+    Dynamic,
+    /// Two read-only views of the whole draw arena, bound once: the draw's
+    /// record, found by instance index, says where its parts are.
+    Record,
+}
+
+/// Quad of a draw record (in [`Group0::Record`]) where its two quads of
+/// part addresses begin; the drawer's epilogue comes before them.
+pub const RECORD_ADDRESS_QUAD: u32 = 3;
+
+/// Inter-stage location of the record's quad, passed flat from the vertex
+/// to the pixel stage in [`Group0::Record`]: above the 16 interpolators.
+pub const RECORD_LOCATION: u32 = 16;
+
+/// The vertex entry point's first line in [`Group0::Dynamic`].
+pub const DYNAMIC_VS_ENTRY: &str =
+    "@vertex\nfn vs_main(@builtin(vertex_index) vertex_index: u32) -> VsOut {\n";
+
+/// The vertex entry point's first lines in [`Group0::Record`]: the record's
+/// quad is the instance index.
+pub const RECORD_VS_ENTRY: &str = "@vertex
+fn vs_main(@builtin(vertex_index) vertex_index: u32, @builtin(instance_index) xe_instance: u32) -> VsOut {
+    xe_rec_load(xe_instance);
+";
+
+/// Quad of `Consts` (see the crate docs) where each member begins, so
+/// [`Group0::Record`] reads it from the arena as quads.
+const BOOL_CONSTS_QUAD: u32 = 48;
+const LOOP_CONSTS_QUAD: u32 = 50;
+const SCALARS_QUAD: u32 = 58;
+const VF_REBASE_QUAD: u32 = 59;
+
 /// Number of the first pixel-shader float constant among the 512 float
 /// constant registers (the vertex shader's come first).
 /// The console's D3D runtime sets SQ_VS_CONST to base 0 and SQ_PS_CONST to
@@ -202,8 +240,6 @@ const PRELUDE: &str = "struct Consts {
     _pad1: u32,
     vf_rebase: array<vec4<i32>, 24>,
 }
-
-@group(0) @binding(1) var<uniform> consts: Consts;
 
 var<private> r: array<vec4<f32>, 64>;
 var<private> a0: i32;
@@ -286,9 +322,112 @@ fn zero_inf(v: f32) -> f32 {
 }
 ";
 
-const GUEST_PRELUDE: &str = "
+// The accessors of `Consts` (see `record_consts_wgsl` for the record's).
+const DYNAMIC_CONSTS: &str = "
+@group(0) @binding(1) var<uniform> consts: Consts;
+
+fn xe_fetch(q: u32) -> vec4<u32> {
+    return consts.fetch[q];
+}
+
+fn xe_bool(q: u32) -> vec4<u32> {
+    return consts.bool_consts[q];
+}
+
+fn xe_loop(q: u32) -> vec4<u32> {
+    return consts.loop_consts[q];
+}
+
+fn xe_window_base() -> u32 {
+    return consts.window_base;
+}
+
+fn xe_vertex_base() -> u32 {
+    return consts.vertex_base;
+}
+
+fn xe_alpha_ref() -> f32 {
+    return consts.alpha_ref;
+}
+
+fn xe_rebase(q: u32) -> vec4<i32> {
+    return consts.vf_rebase[q];
+}
+";
+
+/// The record's bindings, its addresses and the accessors of `Consts` over
+/// them. `xe_rec` is set once on entry, so each read is one load.
+fn record_consts_wgsl() -> String {
+    let (a, b) = (RECORD_ADDRESS_QUAD, RECORD_ADDRESS_QUAD + 1);
+    format!(
+        "
+@group(0) @binding(0) var<storage, read> xe_words: array<u32>;
+@group(0) @binding(1) var<storage, read> xe_quads: array<vec4<u32>>;
+
+// The draw record's addresses: (window word, window words, constants quad,
+// rectangle indices word) and (vertex float constants quad, pixel float
+// constants quad, 0, the record's own quad).
+var<private> xe_rec: array<vec4<u32>, 2>;
+
+fn xe_rec_load(at: u32) {{
+    xe_rec = array<vec4<u32>, 2>(xe_quads[at + {a}u], xe_quads[at + {b}u]);
+    xe_rec[1].w = at;
+}}
+
+fn xe_fetch(q: u32) -> vec4<u32> {{
+    return xe_quads[xe_rec[0].z + q];
+}}
+
+fn xe_bool(q: u32) -> vec4<u32> {{
+    return xe_quads[xe_rec[0].z + {BOOL_CONSTS_QUAD}u + q];
+}}
+
+fn xe_loop(q: u32) -> vec4<u32> {{
+    return xe_quads[xe_rec[0].z + {LOOP_CONSTS_QUAD}u + q];
+}}
+
+fn xe_window_base() -> u32 {{
+    return xe_quads[xe_rec[0].z + {SCALARS_QUAD}u].x;
+}}
+
+fn xe_vertex_base() -> u32 {{
+    return xe_quads[xe_rec[0].z + {SCALARS_QUAD}u].y;
+}}
+
+fn xe_alpha_ref() -> f32 {{
+    return bitcast<f32>(xe_quads[xe_rec[0].z + {SCALARS_QUAD}u].z);
+}}
+
+fn xe_rebase(q: u32) -> vec4<i32> {{
+    return bitcast<vec4<i32>>(xe_quads[xe_rec[0].z + {VF_REBASE_QUAD}u + q]);
+}}
+"
+    )
+}
+
+const DYNAMIC_GUEST: &str = "
 @group(0) @binding(0) var<storage, read> guest: array<u32>;
 
+fn xe_window_len() -> u32 {
+    return arrayLength(&guest);
+}
+
+fn xe_guest(i: u32) -> u32 {
+    return guest[i];
+}
+";
+
+const RECORD_GUEST: &str = "
+fn xe_window_len() -> u32 {
+    return xe_rec[0].y;
+}
+
+fn xe_guest(i: u32) -> u32 {
+    return xe_words[xe_rec[0].x + i];
+}
+";
+
+const GUEST_PRELUDE: &str = "
 // Xenos endian modes: 0 none, 1 8in16, 2 8in32, 3 16in32.
 fn swap32(v: u32, e: u32) -> u32 {
     var x = v;
@@ -315,11 +454,11 @@ fn half(h: u32) -> f32 {
 
 // Word at guest dword address `addr`, or 0 outside the uploaded window.
 fn vword(addr: i32, e: u32) -> u32 {
-    let i = addr - i32(consts.window_base >> 2u);
-    if (i < 0 || u32(i) >= arrayLength(&guest)) {
+    let i = addr - i32(xe_window_base() >> 2u);
+    if (i < 0 || u32(i) >= xe_window_len()) {
         return 0u;
     }
-    return swap32(guest[u32(i)], e);
+    return swap32(xe_guest(u32(i)), e);
 }
 ";
 
@@ -381,16 +520,17 @@ fn xe_tfetch_size(w2: u32, w5: u32) -> vec2<f32> {
 /// Translates one vertex or pixel program to a WGSL module with entry point
 /// `vs_main` or `ps_main`.
 pub fn translate(words: &[u32], stage: ShaderStage) -> Result<Translated, Error> {
-    translate_with(words, stage, None)
+    translate_with(words, stage, None, Group0::Dynamic)
 }
 
 /// [`translate`] with pixel parameter generation (ignored for the vertex
-/// stage). The generated register is not an input: its bit is left out of
-/// [`ShaderInfo::interpolators_read`].
+/// stage), reading group 0 as `group0` says. The generated register is not
+/// an input: its bit is left out of [`ShaderInfo::interpolators_read`].
 pub fn translate_with(
     words: &[u32],
     stage: ShaderStage,
     param_gen: Option<ParamGen>,
+    group0: Group0,
 ) -> Result<Translated, Error> {
     let prog = Program::parse(words)?;
     let param_gen = param_gen.filter(|p| stage == ShaderStage::Pixel && p.register < 16);
@@ -406,6 +546,7 @@ pub fn translate_with(
         has_mini: false,
         float_min_max: None,
         param_gen,
+        group0,
     };
     g.info.interpolators_read = prog.interpolators_read(stage);
     if let Some(p) = param_gen {
@@ -600,6 +741,7 @@ struct Gen {
     nonlinear: bool,
     float_min_max: Option<(u32, u32)>,
     param_gen: Option<ParamGen>,
+    group0: Group0,
 }
 
 fn comp(c: u32) -> char {
@@ -612,7 +754,7 @@ fn flit(v: f32) -> String {
 
 fn bool_const(index: u32) -> String {
     format!(
-        "(((consts.bool_consts[{}u][{}u] >> {}u) & 1u) != 0u)",
+        "(((xe_bool({}u)[{}u] >> {}u) & 1u) != 0u)",
         index >> 7,
         (index >> 5) & 3,
         index & 31
@@ -620,11 +762,11 @@ fn bool_const(index: u32) -> String {
 }
 
 fn loop_const(id: u32) -> String {
-    format!("consts.loop_consts[{}u][{}u]", id >> 2, id & 3)
+    format!("xe_loop({}u)[{}u]", id >> 2, id & 3)
 }
 
 fn fetch_dword(n: u32) -> String {
-    format!("consts.fetch[{}u][{}u]", n / 4, n % 4)
+    format!("xe_fetch({}u)[{}u]", n / 4, n % 4)
 }
 
 fn temp_ref(reg: u32, rel: bool) -> String {
@@ -775,7 +917,7 @@ impl Gen {
             format!("cnst({idx} + {off})")
         } else {
             self.note_float_const(idx);
-            format!("fc[FC{idx}]")
+            format!("xe_fc(FC{idx})")
         }
     }
 
@@ -1225,7 +1367,7 @@ impl Gen {
                 ));
                 let _ = write!(addr, " + idx * {}", f.stride);
             }
-            let rebase = format!("consts.vf_rebase[{}u][{}u]", fc / 4, fc % 4);
+            let rebase = format!("xe_rebase({}u)[{}u]", fc / 4, fc % 4);
             self.line(&format!("vf_addr = {addr} + {rebase};"));
         }
         self.line(&format!("let e = {} & 3u;", fetch_dword(fc * 2 + 1)));
@@ -1390,19 +1532,45 @@ impl Gen {
         }
         let _ = writeln!(s, "const FLT_MAX: f32 = {FLT_MAX};\n");
         s.push_str(PRELUDE);
+        let record = self.group0 == Group0::Record;
+        if record {
+            s.push_str(&record_consts_wgsl());
+        } else {
+            s.push_str(DYNAMIC_CONSTS);
+        }
         if let Some(bound) = self.info.float_consts_bound() {
             let binding = match self.stage {
                 ShaderStage::Vertex => VERTEX_FLOAT_CONSTS_BINDING,
                 ShaderStage::Pixel => PIXEL_FLOAT_CONSTS_BINDING,
             };
             let count: u32 = bound.iter().map(|w| w.count_ones()).sum();
-            let _ = write!(
-                s,
-                "
+            if record {
+                let base = match self.stage {
+                    ShaderStage::Vertex => 'x',
+                    ShaderStage::Pixel => 'y',
+                };
+                let _ = write!(
+                    s,
+                    "
+// The {count} float constants the stage reads, in ascending order.
+fn xe_fc(i: u32) -> vec4<f32> {{
+    return bitcast<vec4<f32>>(xe_quads[xe_rec[1].{base} + i]);
+}}
+"
+                );
+            } else {
+                let _ = write!(
+                    s,
+                    "
 // The float constants the stage reads, in ascending order.
 @group(0) @binding({binding}) var<uniform> fc: array<vec4<f32>, {count}>;
+
+fn xe_fc(i: u32) -> vec4<f32> {{
+    return fc[i];
+}}
 "
-            );
+                );
+            }
             // Where each constant read by an absolute index is in `fc`.
             let is = |m: &[u64; 4], i: u32| m[(i / 64) as usize] >> (i % 64) & 1 != 0;
             let bound_ones = (0..256u32).filter(|&i| is(&bound, i));
@@ -1420,12 +1588,13 @@ fn cnst(i: i32) -> vec4<f32> {
     if (i < 0 || i > 255) {
         return vec4<f32>(0.0);
     }
-    return fc[u32(i)];
+    return xe_fc(u32(i));
 }
 ",
             );
         }
         if self.info.uses_vertex_fetch {
+            s.push_str(if record { RECORD_GUEST } else { DYNAMIC_GUEST });
             s.push_str(GUEST_PRELUDE);
         }
         if self.info.textures_used != 0 {
@@ -1446,6 +1615,12 @@ fn cnst(i: i32) -> vec4<f32> {
             ShaderStage::Vertex => {
                 s.push_str("var<private> o_pos: vec4<f32>;\nvar<private> o_interp: array<vec4<f32>, 16>;\n\n");
                 s.push_str("struct VsOut {\n    @builtin(position) pos: vec4<f32>,\n");
+                if record {
+                    let _ = writeln!(
+                        s,
+                        "    @location({RECORD_LOCATION}) @interpolate(flat) xe_rec_at: u32,"
+                    );
+                }
                 for i in 0..16 {
                     if self.info.interpolators_written & (1 << i) != 0 {
                         let _ = writeln!(s, "    @location({i}) o{i}: vec4<f32>,");
@@ -1458,10 +1633,18 @@ fn cnst(i: i32) -> vec4<f32> {
                         let _ = writeln!(ret, "    out.o{i} = o_interp[{i}];");
                     }
                 }
+                if record {
+                    ret.push_str("    out.xe_rec_at = xe_rec[1].w;\n");
+                }
                 ret.push_str("    return out;\n");
-                let entry = "@vertex\nfn vs_main(@builtin(vertex_index) vertex_index: u32) -> VsOut {\n    \
-                     r[0].x = f32((vertex_index + consts.vertex_base) & 0xFFFFFFu);\n"
-                    .to_string();
+                let mut entry = if record {
+                    RECORD_VS_ENTRY
+                } else {
+                    DYNAMIC_VS_ENTRY
+                }
+                .to_string();
+                entry
+                    .push_str("    r[0].x = f32((vertex_index + xe_vertex_base()) & 0xFFFFFFu);\n");
                 (entry, ret)
             }
             ShaderStage::Pixel => {
@@ -1472,7 +1655,7 @@ fn cnst(i: i32) -> vec4<f32> {
                 s.push('\n');
                 let reads = self.info.interpolators_read;
                 let pg = self.param_gen;
-                let has_input = reads != 0 || pg.is_some();
+                let has_input = reads != 0 || pg.is_some() || record;
                 if pg.is_some() {
                     s.push_str(
                         "// Host pixels per guest pixel on each axis; 1 draws at guest resolution.\noverride xe_scale: f32 = 1.0;\n\n",
@@ -1480,6 +1663,12 @@ fn cnst(i: i32) -> vec4<f32> {
                 }
                 if has_input {
                     s.push_str("struct PsIn {\n");
+                    if record {
+                        let _ = writeln!(
+                            s,
+                            "    @location({RECORD_LOCATION}) @interpolate(flat) xe_rec_at: u32,"
+                        );
+                    }
                     for i in 0..16 {
                         if reads & (1 << i) != 0 {
                             let _ = writeln!(s, "    @location({i}) i{i}: vec4<f32>,");
@@ -1520,6 +1709,9 @@ fn cnst(i: i32) -> vec4<f32> {
                     if has_input { "input: PsIn" } else { "" },
                     if has_output { " -> PsOut" } else { "" }
                 );
+                if record {
+                    entry.push_str("    xe_rec_load(input.xe_rec_at);\n");
+                }
                 for i in 0..16 {
                     if reads & (1 << i) != 0 {
                         let _ = writeln!(entry, "    r[{i}] = input.i{i};");

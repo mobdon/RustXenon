@@ -7,7 +7,8 @@ use common::{has, ok, Lcg};
 use xenon_shader::asm::*;
 use xenon_shader::ucode::*;
 use xenon_shader::{
-    translate, translate_with, Error, ParamGen, ParamGenPrimitive, ShaderStage, VertexFetchReach,
+    translate, translate_with, Error, Group0, ParamGen, ParamGenPrimitive, ShaderStage,
+    VertexFetchReach,
 };
 
 use ShaderStage::{Pixel, Vertex};
@@ -70,7 +71,7 @@ fn passthrough_vertex_shader() {
     );
     has(
         &t,
-        "r[0].x = f32((vertex_index + consts.vertex_base) & 0xFFFFFFu);",
+        "r[0].x = f32((vertex_index + xe_vertex_base()) & 0xFFFFFFu);",
     );
     has(
         &t,
@@ -79,9 +80,9 @@ fn passthrough_vertex_shader() {
     has(&t, "let idx = i32(floor(r[0].x));");
     has(
         &t,
-        "vf_addr = i32((consts.fetch[0u][0u] >> 2u) & 0x07FFFFFFu) + idx * 4 + consts.vf_rebase[0u][0u];",
+        "vf_addr = i32((xe_fetch(0u)[0u] >> 2u) & 0x07FFFFFFu) + idx * 4 + xe_rebase(0u)[0u];",
     );
-    has(&t, "let e = consts.fetch[0u][1u] & 3u;");
+    has(&t, "let e = xe_fetch(0u)[1u] & 3u;");
     has(&t, "r[1].w = 1.0;");
     has(&t, "let w0 = vword(vf_addr + 3, e);");
     has(&t, "f32(extractBits(w0, 24u, 8u)) * 0.003921569f");
@@ -100,9 +101,9 @@ fn vertex_fetch_constant_layout() {
         ],
     );
     let t = ok(&words, Vertex);
-    has(&t, "consts.fetch[3u][2u] >> 2u");
-    has(&t, "consts.fetch[3u][3u] & 3u");
-    has(&t, "+ consts.vf_rebase[1u][3u];");
+    has(&t, "xe_fetch(3u)[2u] >> 2u");
+    has(&t, "xe_fetch(3u)[3u] & 3u");
+    has(&t, "+ xe_rebase(1u)[3u];");
     assert_eq!(t.info.vertex_fetch_consts, 1 << 7);
 }
 
@@ -141,6 +142,7 @@ fn pixel_param_gen() {
                 register: 1,
                 primitive,
             }),
+            Group0::Dynamic,
         )
         .unwrap();
         common::validate(&t.wgsl);
@@ -177,11 +179,13 @@ fn pixel_param_gen() {
             primitive: ParamGenPrimitive::Polygon,
         })
     };
-    let t = translate_with(&words, Pixel, pg(16)).unwrap();
+    let t = translate_with(&words, Pixel, pg(16), Group0::Dynamic).unwrap();
     assert_eq!(t.wgsl, plain.wgsl);
     let v = assemble(&[exec(0, 1, true)], &[alu(export(62, r(0)))]);
     assert_eq!(
-        translate_with(&v, Vertex, pg(0)).unwrap().wgsl,
+        translate_with(&v, Vertex, pg(0), Group0::Dynamic)
+            .unwrap()
+            .wgsl,
         translate(&v, Vertex).unwrap().wgsl
     );
 }
@@ -225,13 +229,13 @@ fn pixel_shader_texture_fetch() {
     // Slot 5's dwords 2 and 5 are fetch dwords 32 and 35.
     has(
         &t,
-        "let size = xe_tfetch_size(consts.fetch[8u][0u], consts.fetch[8u][3u]);",
+        "let size = xe_tfetch_size(xe_fetch(8u)[0u], xe_fetch(8u)[3u]);",
     );
     has(&t, "let uv = r[0].yx + vec2<f32>(0.5f, -1.0f) / size;");
     // Slot 5's dword 4 is fetch dword 34: fetch[8][2].
     has(
         &t,
-        "let lod = f32(extractBits(bitcast<i32>(consts.fetch[8u][2u]), 12u, 10u)) / 32.0 + 0.5f;",
+        "let lod = f32(extractBits(bitcast<i32>(xe_fetch(8u)[2u]), 12u, 10u)) / 32.0 + 0.5f;",
     );
     has(&t, "textureSampleBias(tex5, samp5, uv, lod)");
     has(&t, "@location(1) c1: vec4<f32>,");
@@ -251,7 +255,7 @@ fn texture_fetch_variants() {
     // texture's.
     has(
         &t,
-        "let size = xe_tfetch_size(consts.fetch[0u][2u], consts.fetch[1u][1u]);",
+        "let size = xe_tfetch_size(xe_fetch(0u)[2u], xe_fetch(1u)[1u]);",
     );
     assert!(!t.wgsl.contains("textureDimensions"));
     has(&t, "let uv = (r[3].xy) / size;");
@@ -308,7 +312,7 @@ fn set_lod_feeds_register_lod_fetch() {
     has(&t, "tf_lod = r[2].z;");
     has(
         &t,
-        "let lod = f32(extractBits(bitcast<i32>(consts.fetch[5u][2u]), 12u, 10u)) / 32.0 + tf_lod + -0.5f;",
+        "let lod = f32(extractBits(bitcast<i32>(xe_fetch(5u)[2u]), 12u, 10u)) / 32.0 + tf_lod + -0.5f;",
     );
     has(&t, "textureSampleLevel(tex3, samp3, uv, lod)");
     // setTexLOD has no result and samples nothing.
@@ -435,10 +439,10 @@ fn float_constants() {
     mul.const0_relative = true;
     let words = assemble(&[exec(0, 2, true)], &[alu(add), alu(mul)]);
     let t = ok(&words, Vertex);
-    has(&t, "let v0 = fc[FC3];");
+    has(&t, "let v0 = xe_fc(FC3);");
     has(&t, "let v1 = cnst(5 + a0);");
     has(&t, "let v1 = cnst(2 + al()).wzyx;");
-    has(&t, "return fc[u32(i)];");
+    has(&t, "return xe_fc(u32(i));");
     assert_eq!(t.info.float_consts_used, Some((3, 3)));
     assert!(t.info.float_consts_dynamic);
     // A dynamic index may read any of the stage's 256: all are bound.
@@ -455,7 +459,7 @@ fn float_constants() {
     a.abs_constants = true;
     let words = assemble(&[exec(0, 1, true)], &[alu(a)]);
     let t = ok(&words, Pixel);
-    has(&t, "abs(fc[FC7])");
+    has(&t, "abs(xe_fc(FC7))");
     assert_eq!(t.info.float_consts_bound(), Some([1 << 7, 0, 0, 0]));
     has(&t, "const FC7: u32 = 0u;");
     has(
@@ -569,12 +573,12 @@ fn loop_with_loop_constant_and_relative_registers() {
     ];
     let words = assemble(&cf, &[alu(body), alu(export(62, r(4)))]);
     let t = ok(&words, Vertex);
-    has(&t, "let lc = consts.loop_consts[0u][3u];");
+    has(&t, "let lc = xe_loop(0u)[3u];");
     has(&t, "let start = i32((lc >> 8u) & 0xFFu);");
     has(&t, "if (loop_count[d] != 0u && p0 != true) {");
     has(
         &t,
-        "loop_al[d] += extractBits(bitcast<i32>(consts.loop_consts[0u][3u]), 16u, 8u);",
+        "loop_al[d] += extractBits(bitcast<i32>(xe_loop(0u)[3u]), 16u, 8u);",
     );
     has(&t, "r[u32(4 + al()) & 63u].x = vr.x;");
     has(&t, "steps >= 65536u");
@@ -596,7 +600,7 @@ fn loop_with_loop_constant_and_relative_registers() {
     let words = assemble(&cf, &[alu(body), alu(export(62, r(4)))]);
     let t = ok(&words, Vertex);
     has(&t, "let start = al();");
-    has(&t, "consts.loop_consts[2u][1u]");
+    has(&t, "xe_loop(2u)[1u]");
 }
 
 #[test]
@@ -642,10 +646,7 @@ fn conditional_jump_call_and_return() {
     );
     let t = ok(&words, Pixel);
     // b37 is bit 5 of word 1: bool_consts[0][1].
-    has(
-        &t,
-        "if ((((consts.bool_consts[0u][1u] >> 5u) & 1u) != 0u) == false) {",
-    );
+    has(&t, "if ((((xe_bool(0u)[1u] >> 5u) & 1u) != 0u) == false) {");
     has(&t, "if (true && call_depth < 4u) {");
     has(&t, "if ((p0 == false) && call_depth < 4u) {");
     has(&t, "call_ret[call_depth] = 2u;");
@@ -670,14 +671,8 @@ fn conditional_execs_on_bool_constants() {
     let words = assemble(&cf, &[alu(export(0, r(0))), alu(export(0, r(1)))]);
     let t = ok(&words, Pixel);
     // b200: word 6 -> bool_consts[1][2], bit 8.
-    has(
-        &t,
-        "if ((((consts.bool_consts[1u][2u] >> 8u) & 1u) != 0u) == true) {",
-    );
-    has(
-        &t,
-        "if ((((consts.bool_consts[1u][2u] >> 8u) & 1u) != 0u) == false) {",
-    );
+    has(&t, "if ((((xe_bool(1u)[2u] >> 8u) & 1u) != 0u) == true) {");
+    has(&t, "if ((((xe_bool(1u)[2u] >> 8u) & 1u) != 0u) == false) {");
 }
 
 fn stage_for_vector(op: VectorOp) -> ShaderStage {
@@ -825,7 +820,7 @@ fn every_scalar_opcode() {
                 // Constant `a` from c9.w, temporary `b` from the register
                 // number packed into the opcode and swizzle bits.
                 let reg = (op as u32 & 1) | (swz("xyzw") & 0x3C);
-                has(&t, "let sa = fc[FC9].w;");
+                has(&t, "let sa = xe_fc(FC9).w;");
                 has(&t, &format!("let sb = r[{reg}].x;"));
             }
             _ => {}
@@ -923,7 +918,7 @@ fn every_vertex_format() {
     assert!(!t.wgsl.contains("let idx"));
     has(
         &t,
-        "vf_addr = i32((consts.fetch[0u][0u] >> 2u) & 0x07FFFFFFu) + consts.vf_rebase[0u][0u];",
+        "vf_addr = i32((xe_fetch(0u)[0u] >> 2u) & 0x07FFFFFFu) + xe_rebase(0u)[0u];",
     );
 }
 
@@ -1317,4 +1312,31 @@ fn vertex_fetch_reach_mini_after_a_skippable_full() {
         t.info.vertex_fetch_reach,
         [reach(1, 4, true, 0, 1), reach(2, 4, true, 0, 4)]
     );
+}
+
+#[test]
+fn record_group0_takes_the_record_on_entry() {
+    let v = assemble(&[exec(0, 1, true)], &[alu(export(62, r(0)))]);
+    let vs = translate_with(&v, Vertex, None, Group0::Record).unwrap();
+    common::validate(&vs.wgsl);
+    has(&vs, xenon_shader::RECORD_VS_ENTRY);
+    has(&vs, "@location(16) @interpolate(flat) xe_rec_at: u32,");
+    has(&vs, "out.xe_rec_at = xe_rec[1].w;");
+    assert_eq!(vs.wgsl.matches("instance_index").count(), 1);
+    assert!(!translate(&v, Vertex)
+        .unwrap()
+        .wgsl
+        .contains("instance_index"));
+    // A pixel shader with no interpolators still takes the record.
+    let p = assemble(
+        &[exec(0, 1, true)],
+        &[alu(export(0, AluSrc::constant(3, SWZ_XYZW)))],
+    );
+    let ps = translate_with(&p, Pixel, None, Group0::Record).unwrap();
+    common::validate(&ps.wgsl);
+    assert_eq!(ps.info.interpolators_read, 0);
+    has(&ps, "fn ps_main(input: PsIn)");
+    has(&ps, "    xe_rec_load(input.xe_rec_at);\n");
+    has(&ps, "xe_quads[xe_rec[1].y + i]");
+    has(&ps, "xe_fc(FC3)");
 }

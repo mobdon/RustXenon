@@ -84,6 +84,22 @@
 //!   guest pixel, which divides the host position before it is rounded
 //!   down; the drawer can set it per pipeline.
 //!
+//! Instruction code reads these through accessor functions (`xe_fetch`,
+//! `xe_bool`, `xe_loop`, `xe_window_base`, `xe_vertex_base`, `xe_alpha_ref`,
+//! `xe_rebase`, `xe_fc`, `xe_guest`, `xe_window_len`), so one body serves
+//! both forms of group 0 ([`Group0`]). The layout above is
+//! [`Group0::Dynamic`]. In [`Group0::Record`] group 0 is instead
+//! `@binding(0) var<storage, read> xe_words: array<u32>` and
+//! `@binding(1) var<storage, read> xe_quads: array<vec4<u32>>`, both over the
+//! drawer's whole arena. The vertex entry also takes
+//! `@builtin(instance_index)`, the arena quad of the draw's record
+//! ([`RECORD_VS_ENTRY`]), and passes it to the pixel stage flat at
+//! `@location(RECORD_LOCATION)`. Record quads [`RECORD_ADDRESS_QUAD`] and the
+//! one after hold the part addresses, in arena words for the window and
+//! rectangle indices and in quads for the rest: (window, window length,
+//! `Consts`, rectangle indices) and (vertex float constants, pixel float
+//! constants, 0, 0). `Consts` is then read as quads in the layout above.
+//!
 //! Memory export fails with [`Error::Unsupported`]; the
 //! point size / kill-vertex export is dropped and reported in
 //! [`ShaderInfo::point_size_export_ignored`].
@@ -109,7 +125,8 @@ pub mod ucode;
 mod wgsl;
 
 pub use wgsl::{
-    translate, translate_with, Error, ParamGen, ParamGenPrimitive, ShaderInfo, ShaderStage,
-    Translated, VertexFetchReach, DEPTH_MEMBER, DEPTH_STORE, PIXEL_FLOAT_CONSTS_BINDING,
-    PIXEL_FLOAT_CONST_BASE, TEMP_REGISTERS, VERTEX_FLOAT_CONSTS_BINDING, WATCHDOG_STEPS,
+    translate, translate_with, Error, Group0, ParamGen, ParamGenPrimitive, ShaderInfo, ShaderStage,
+    Translated, VertexFetchReach, DEPTH_MEMBER, DEPTH_STORE, DYNAMIC_VS_ENTRY,
+    PIXEL_FLOAT_CONSTS_BINDING, PIXEL_FLOAT_CONST_BASE, RECORD_ADDRESS_QUAD, RECORD_LOCATION,
+    RECORD_VS_ENTRY, TEMP_REGISTERS, VERTEX_FLOAT_CONSTS_BINDING, WATCHDOG_STEPS,
 };
