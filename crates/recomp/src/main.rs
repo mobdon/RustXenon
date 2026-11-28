@@ -196,6 +196,10 @@ fn build(exe: &str, args: &[String]) -> Result<(), String> {
         st.crates, st.functions, st.split, st.instructions
     );
     println!(
+        "promoted    {} functions, {} instructions (registers in locals)",
+        st.promoted, st.promoted_instructions
+    );
+    println!(
         "files       {} written, {} unchanged; {} jobs",
         st.written, st.unchanged, o.jobs
     );
