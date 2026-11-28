@@ -454,6 +454,22 @@ mod simd {
     use core::arch::asm;
     use core::arch::x86_64::*;
 
+    // The VEX form where the rest of the build uses AVX: a legacy SSE move
+    // among AVX code paid a state-transition penalty on every access (a VMX
+    // loop ran 18x slower).
+    #[cfg(target_feature = "avx")]
+    macro_rules! MOV {
+        () => {
+            "vmovdqa"
+        };
+    }
+    #[cfg(not(target_feature = "avx"))]
+    macro_rules! MOV {
+        () => {
+            "movdqa"
+        };
+    }
+
     /// Reverses the bytes of each 32-bit lane (guest big-endian words).
     #[inline(always)]
     fn swap(x: __m128i) -> __m128i {
@@ -472,7 +488,7 @@ mod simd {
         let x: __m128i;
         // SAFETY: the caller's contract.
         unsafe {
-            asm!("movdqa {x}, [{p}]", p = in(reg) p, x = out(xmm_reg) x,
+            asm!(concat!(MOV!(), " {x}, [{p}]"), p = in(reg) p, x = out(xmm_reg) x,
                 options(nostack, preserves_flags, readonly));
             core::mem::transmute::<__m128i, crate::V128>(swap(x))
         }
@@ -484,7 +500,7 @@ mod simd {
         // SAFETY: the caller's contract; V128 and __m128i are both 16 bytes.
         unsafe {
             let x = swap(core::mem::transmute::<crate::V128, __m128i>(v));
-            asm!("movdqa [{p}], {x}", p = in(reg) p, x = in(xmm_reg) x,
+            asm!(concat!(MOV!(), " [{p}], {x}"), p = in(reg) p, x = in(xmm_reg) x,
                 options(nostack, preserves_flags));
         }
     }
