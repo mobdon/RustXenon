@@ -214,10 +214,27 @@ pub fn set_runtime(rt: Arc<Runtime>) {
 }
 
 /// The call hook the host installs: recent calls, per-thread activity and
-/// import counts.
+/// import counts. Install the kernel first: by default the hook sees only
+/// import calls (the thunk range), so the recent calls and the stack
+/// pointer in crash and hang reports are those of the last imports.
+/// `XENON_TRACE_CALLS` (or a debug hook that needs every call) traces all.
 pub fn install_trace(rt: &mut Runtime) {
     rt.trace = Some(trace);
     let on = |v| std::env::var_os(v).is_some();
+    let every = [
+        "XENON_TRACE_CALLS",
+        "XENON_CALL_PROFILE",
+        "XENON_WATCH",
+        "XENON_MEMWATCH",
+    ];
+    rt.trace_imports = if every.into_iter().any(on) {
+        None
+    } else {
+        Some((
+            THUNKS.0.load(Ordering::Relaxed),
+            THUNKS.1.load(Ordering::Relaxed),
+        ))
+    };
     DEBUG_HOOKS.store(
         on("XENON_CALL_PROFILE") || on("XENON_WATCH"),
         Ordering::Relaxed,
@@ -756,7 +773,6 @@ pub fn run(sha256: &str, regs: &[fn(&mut Runtime)]) -> ExitCode {
     for r in regs {
         r(&mut rt);
     }
-    install_trace(&mut rt);
     kernel::install(
         &mut rt,
         &kernel::Setup {
@@ -769,6 +785,8 @@ pub fn run(sha256: &str, regs: &[fn(&mut Runtime)]) -> ExitCode {
             net: kernel::net::NetMode::Offline,
         },
     );
+    // After the kernel: the hook needs the thunk range.
+    install_trace(&mut rt);
     vehicle::install(&mut rt, sha256);
     let rt = rt.share();
     set_runtime(rt.clone());
@@ -1142,6 +1160,8 @@ mod tests {
         rt.register(0x8200_0000, entry);
         rt.register(0x8200_0010, leaf);
         super::install_trace(&mut rt);
+        // Every call, as with XENON_TRACE_CALLS: the cost being measured.
+        rt.trace_imports = None;
         let rt = rt.share();
         let id = rt.spawn(0x8200_0000, Context::new(), false);
         assert_eq!(rt.join(id), N);
