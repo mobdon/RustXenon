@@ -131,7 +131,7 @@ impl Presenter {
             stale: false,
             modes,
         };
-        p.follow_refresh(0, false);
+        p.follow_refresh(0);
         eprintln!(
             "window: frames presented on the GPU ({:?}, {:?})",
             p.config.format, p.config.present_mode
@@ -140,22 +140,18 @@ impl Presenter {
     }
 
     /// Picks the present mode for a monitor refreshing at `mhz` millihertz
-    /// (0 for not known). At about 60 Hz the host raises the guest's
-    /// vertical blank on the display's own (see `xenon_window::vsync`), so
-    /// a frame comes each refresh and Fifo shows each once, in order. At
-    /// other rates the guest keeps its own 60 Hz clock, and Mailbox shows
-    /// the newest frame each refresh without a present ever waiting (Fifo
-    /// there blocked the window to about 42 of 60 frames a second).
+    /// (0 for not known; logged only). Mailbox at every rate: it shows the
+    /// newest frame each refresh and a present never waits. Fifo, even
+    /// with the guest's vertical blank on the display's at 60 Hz, blocked
+    /// the window often enough that its two-frame queue dropped 13% of the
+    /// title's frames, seen as hitching while turning.
     /// XENON_PRESENT=fifo, mailbox or immediate picks one; an unsupported
     /// choice falls back.
-    pub fn follow_refresh(&mut self, mhz: u32, locked: bool) {
+    pub fn follow_refresh(&mut self, mhz: u32) {
         let want = match std::env::var("XENON_PRESENT").as_deref() {
             Ok("fifo") => wgpu::PresentMode::Fifo,
             Ok("immediate") => wgpu::PresentMode::Immediate,
             Ok("mailbox") => wgpu::PresentMode::Mailbox,
-            // Fifo against a title on a clock of its own blocked the
-            // window to about 42 of 60 frames a second.
-            _ if locked && crate::pace::near_sixty_hz(mhz) => wgpu::PresentMode::Fifo,
             _ => wgpu::PresentMode::Mailbox,
         };
         let mode = [want, wgpu::PresentMode::Mailbox, wgpu::PresentMode::Fifo]
