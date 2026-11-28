@@ -2788,9 +2788,14 @@ const CONSTS_REGS: [std::ops::Range<u32>; 3] = [
 ];
 
 /// Words of a `Consts` block's suffix: the window base, the index offset,
-/// RB_ALPHA_REF (the alpha test reference, f32 bits), one word of padding
-/// and the 96 rebase words.
+/// RB_ALPHA_REF (the alpha test reference, f32 bits), RB_COLORCONTROL's
+/// alpha to mask offsets (see [`ALPHA_TO_MASK_OFFSETS_SHIFT`]) and the 96
+/// rebase words.
 const CONSTS_SUFFIX: usize = 4 + 96;
+
+/// RB_COLORCONTROL's alpha to mask offsets (ALPHA_TO_MASK_OFFSET0..3, two
+/// bits each) start at this bit.
+const ALPHA_TO_MASK_OFFSETS_SHIFT: u32 = 24;
 
 /// Bytes of a `Consts` block: its prefix (see [`consts_prefix`]) and suffix.
 const CONSTS_BYTES: usize = 4 * CONSTS_PREFIX + 4 * CONSTS_SUFFIX;
@@ -2812,17 +2817,19 @@ fn consts_prefix(r: &regs::RegisterFile) -> ConstsBlock {
 }
 
 /// The rest of a `Consts` block, which each draw's window sets: the window
-/// base, the index offset, the alpha test reference and the 96 vertex fetch constants' rebase words.
+/// base, the index offset, the alpha test reference, the alpha to mask
+/// offsets and the 96 vertex fetch constants' rebase words.
 fn consts_suffix(
     r: &regs::RegisterFile,
     window_base: u32,
     rebase: &[i32; 96],
 ) -> [u32; CONSTS_SUFFIX] {
     let mut s = [0; CONSTS_SUFFIX];
-    s[..3].copy_from_slice(&[
+    s[..4].copy_from_slice(&[
         window_base,
         r.get(regs::VGT_INDX_OFFSET),
         r.get(regs::RB_ALPHA_REF),
+        r.get(regs::RB_COLORCONTROL) >> ALPHA_TO_MASK_OFFSETS_SHIFT,
     ]);
     for (o, &w) in s[4..].iter_mut().zip(rebase) {
         *o = w as u32;
@@ -3009,6 +3016,9 @@ fn alpha_test_wgsl(ps: &str, extra: u16) -> Result<String, String> {
     if !ps.contains(STORE) {
         return Err("pixel shader colour output 0 not recognised".into());
     }
+    if extra & (1 << 5) != 0 && !ps.contains(PS_ENTRY) {
+        return Err("pixel shader entry point not recognised".into());
+    }
     let mut test = String::new();
     if extra & 2 != 0 {
         let pass = match (extra >> 2) & 7 {
@@ -3025,15 +3035,44 @@ fn alpha_test_wgsl(ps: &str, extra: u16) -> Result<String, String> {
 "
         );
     }
+    let mut ps = ps.to_string();
     if extra & (1 << 5) != 0 {
-        // shortcut: alpha to mask on a single-sampled target covers the
-        // pixel from alpha 0.5, without the guest's 2x2 dither offsets
-        // (RB_COLORCONTROL bits 24..32); add them if cut-outs look jagged.
-        test += "    if !(o_col[0].w >= 0.5) { discard; }
-";
+        // As Xenia's single-sample alpha to mask: each pixel of a 2x2 quad
+        // (Y the low bit of the index, X the high one) picks a 2-bit offset
+        // from RB_COLORCONTROL bits 24..32 and covers from alpha
+        // 1 - offset / 4, an ordered dither in place of the console's
+        // MSAA coverage. Without the dither every cut-out edge (foliage,
+        // hair, fences) is a hard step at one threshold.
+        // shortcut: the single-sample thresholds also for 2x and 4x guest
+        // surfaces, which the drawer draws single-sampled; use Xenia's
+        // per-sample ones if the drawer gets host MSAA.
+        let pos = if ps.contains(FRAG_COORD_MEMBER) {
+            "input.xe_frag_coord"
+        } else {
+            ps = ps.replacen(PS_ENTRY, &format!("{PS_ENTRY}{A2M_POS_PARAM}, "), 1);
+            "xe_a2m_pos"
+        };
+        test += &format!(
+            "    let xe_a2m_px = vec2<u32>({pos}.xy) & vec2<u32>(1u);
+    let xe_a2m_offset = extractBits(consts.alpha_to_mask, xe_a2m_px.x * 4u + xe_a2m_px.y * 2u, 2u);
+    if !(o_col[0].w >= 1.0 - f32(xe_a2m_offset) * 0.25) {{ discard; }}
+"
+        );
     }
     Ok(ps.replacen(STORE, &(test + STORE), 1))
 }
+
+/// The translated pixel shader's entry point, up to its parameters.
+const PS_ENTRY: &str = "fn ps_main(";
+
+/// The pixel position input of a translated pixel shader with parameter
+/// generation, which alpha to mask reads instead of adding its own.
+const FRAG_COORD_MEMBER: &str = "@builtin(position) xe_frag_coord: vec4<f32>,";
+
+/// The pixel position parameter alpha to mask adds to a pixel shader
+/// without one (WGSL allows the trailing comma it leaves when the entry
+/// point had no parameters).
+const A2M_POS_PARAM: &str = "@builtin(position) xe_a2m_pos: vec4<f32>";
 
 /// A translated pixel shader without its oDepth output, for a pass with no
 /// depth target (wgpu refuses a `frag_depth` output there).
@@ -10111,7 +10150,12 @@ mod tests {
             .chain(block(regs::SHADER_CONSTANT_BOOL, 8))
             .chain(block(regs::SHADER_CONSTANT_LOOP, 32))
             .collect();
-        want.extend([0x1234_5678, 77, 0x3F00_0000, 0]);
+        want.extend([
+            0x1234_5678,
+            77,
+            0x3F00_0000,
+            r.get(regs::RB_COLORCONTROL) >> 24,
+        ]);
         let rebase = std::array::from_fn(|k| k as i32 - 3);
         want.extend(rebase.map(|w: i32| w as u32));
         let mut got = to_bytes(&consts_prefix(r));
@@ -10996,11 +11040,39 @@ mod tests {
     out.c0 = o_col[0];
 "
         );
-        let ps = alpha_test_wgsl(store, alpha_extra(0x08 | 0x10, true)).unwrap();
-        assert!(ps.starts_with(
+        // Alpha to mask adds a pixel position parameter to an entry point
+        // with none or with an input struct, and reads parameter
+        // generation's position when the shader has it.
+        let entry = |params: &str| {
+            format!(
+                "fn ps_main({params}) -> PsOut {{
+{store}"
+            )
+        };
+        let mask = alpha_extra(0x08 | 0x10, true);
+        let ps = alpha_test_wgsl(&entry(""), mask).unwrap();
+        assert!(ps.starts_with(&format!(
+            "fn ps_main({A2M_POS_PARAM}, ) -> PsOut {{
+"
+        )));
+        assert!(ps.contains(
             "    if !(false) { discard; }
-    if !(o_col[0].w >= 0.5)"
+    let xe_a2m_px = vec2<u32>(xe_a2m_pos.xy) & vec2<u32>(1u);"
         ));
+        assert!(ps.contains("1.0 - f32(xe_a2m_offset) * 0.25"));
+        let ps = alpha_test_wgsl(&entry("input: PsIn"), mask).unwrap();
+        assert!(ps.starts_with(&format!("fn ps_main({A2M_POS_PARAM}, input: PsIn)")));
+        let with_coord = format!(
+            "struct PsIn {{
+    {FRAG_COORD_MEMBER}
+}}
+{}",
+            entry("input: PsIn")
+        );
+        let ps = alpha_test_wgsl(&with_coord, mask).unwrap();
+        assert!(!ps.contains("xe_a2m_pos"), "{ps}");
+        assert!(ps.contains("vec2<u32>(input.xe_frag_coord.xy)"));
+        assert!(alpha_test_wgsl(store, mask).is_err(), "no entry point");
         assert!(alpha_test_wgsl(
             "    out.c1 = o_col[1];
 ",
