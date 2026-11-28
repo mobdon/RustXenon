@@ -360,3 +360,22 @@ fn panic_in_a_guest_thread_reaches_the_joiner() {
     let id = rt.spawn(WORKER, Context::new(), false);
     rt.join(id);
 }
+
+/// The same guest loops with registers in locals (emit::promote): the
+/// reservation stays in the context, so nothing is lost under contention.
+#[test]
+fn promoted_atomics_lose_no_updates() {
+    let rt = runtime(|rt| {
+        rt.register(ADD32, atomic_add32_promoted);
+        rt.register(ADD64, atomic_add64_promoted);
+        rt.register(SPIN, spin_lock_count_promoted);
+    });
+    run(&rt, THREADS, ADD32, 0x100, 20_000);
+    assert_eq!(rt.mem.read_u32(0x100), (THREADS * 20_000) as u32);
+    rt.mem.write_u64(0x200, 0xFFFF_F000);
+    run(&rt, THREADS, ADD64, 0x200, 20_000);
+    assert_eq!(rt.mem.read_u64(0x200), 0xFFFF_F000 + THREADS * 20_000);
+    run(&rt, THREADS, SPIN, 0x300, 5_000);
+    assert_eq!(rt.mem.read_u32(0x300), 0, "lock left held");
+    assert_eq!(rt.mem.read_u32(0x304), (THREADS * 5_000) as u32);
+}

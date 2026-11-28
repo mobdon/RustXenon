@@ -52,6 +52,10 @@ pub struct Stats {
     pub crates: usize,
     pub functions: usize,
     pub split: usize,
+    /// Functions with registers kept in locals ([`emit::promote`]), and
+    /// their instructions.
+    pub promoted: usize,
+    pub promoted_instructions: usize,
     pub instructions: usize,
     pub written: usize,
     pub unchanged: usize,
@@ -110,6 +114,10 @@ pub fn write(img: &Image, a: &Analysis, out: &Path, o: &Options) -> io::Result<S
         );
         if code.contains("_p1(") {
             st.split += 1;
+        }
+        if code.contains(emit::PROMOTED) {
+            st.promoted += 1;
+            st.promoted_instructions += words.len();
         }
         src.push_str(&code);
         fns.push(f.start);
