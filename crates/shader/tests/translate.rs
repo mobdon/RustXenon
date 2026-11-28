@@ -7,8 +7,8 @@ use common::{has, ok, Lcg};
 use xenon_shader::asm::*;
 use xenon_shader::ucode::*;
 use xenon_shader::{
-    translate, translate_with, Error, ParamGen, ParamGenPrimitive, ShaderStage, VertexFetchReach,
-    WATCHDOG_STEPS,
+    translate, translate_with, watchdog_steps, Error, ParamGen, ParamGenPrimitive, ShaderStage,
+    VertexFetchReach, WATCHDOG_STEPS,
 };
 
 use ShaderStage::{Pixel, Vertex};
@@ -578,7 +578,7 @@ fn loop_with_loop_constant_and_relative_registers() {
         "loop_al[d] += extractBits(bitcast<i32>(consts.loop_consts[0u][3u]), 16u, 8u);",
     );
     has(&t, "r[u32(4 + al()) & 63u].x = vr.x;");
-    has(&t, &format!("steps >= {WATCHDOG_STEPS}u"));
+    has(&t, &format!("steps >= {}u", watchdog_steps(&cf)));
     // A repeat loop keeps the enclosing aL.
     let cf = [
         CfInstr::LoopStart {
@@ -1320,27 +1320,109 @@ fn vertex_fetch_reach_mini_after_a_skippable_full() {
     );
 }
 
-/// Steps a runaway loop may take over one draw before Windows' 2 s GPU
-/// timeout is at risk: about 2^34 control-flow steps, well under what a
-/// current GPU runs in 2 s even with a texture fetch per step.
+/// Steps a runaway program may take over one draw before Windows' 2 s GPU
+/// timeout is at risk: about 2^34 control-flow steps.
 const RUNAWAY_DRAW_STEP_BUDGET: u64 = 1 << 34;
 
 /// Pixels of a full-screen pass at 1280x720 and drawing scale 2.
 const FULL_SCREEN_PIXELS_AT_SCALE_2: u64 = 2560 * 1440;
 
-/// Longest real loop: an 8-bit count of 255 passes, a dozen steps each.
-const LONGEST_REAL_LOOP_STEPS: u32 = 255 * 12;
-
 #[test]
 fn watchdog_keeps_a_runaway_full_screen_pass_under_the_gpu_timeout() {
     // A long drive hit a GPU reset; at 65536 steps one runaway full-screen
-    // pass was 2.4e11 steps, over the budget.
+    // pass at scale 2 was 2.4e11 steps, over the budget. At 4096 it is
+    // 1.5e10, a margin of only about 1.1x: a bigger scale needs a lower limit.
     let runaway = u64::from(WATCHDOG_STEPS) * FULL_SCREEN_PIXELS_AT_SCALE_2;
     assert!(
         runaway <= RUNAWAY_DRAW_STEP_BUDGET,
         "{runaway} steps per runaway full-screen pass"
     );
-    const { assert!(WATCHDOG_STEPS > LONGEST_REAL_LOOP_STEPS) };
+}
+
+/// `n` no-op control-flow instructions, to pad a loop body.
+fn nops(n: usize) -> Vec<CfInstr> {
+    vec![CfInstr::Nop; n]
+}
+
+fn loop_start(address: u32) -> CfInstr {
+    CfInstr::LoopStart {
+        address,
+        repeat: false,
+        loop_id: 0,
+    }
+}
+
+fn loop_end(address: u32) -> CfInstr {
+    CfInstr::LoopEnd {
+        address,
+        loop_id: 0,
+        predicated_break: None,
+    }
+}
+
+#[test]
+fn a_program_without_loops_or_calls_gets_the_floor() {
+    assert_eq!(watchdog_steps(&[exec(0, 1, true)]), WATCHDOG_STEPS);
+    assert_eq!(watchdog_steps(&[]), WATCHDOG_STEPS);
+    assert_eq!(watchdog_steps(&nops(5000)), 5000);
+}
+
+#[test]
+fn a_full_loop_with_a_long_body_fits_its_limit() {
+    // 255 passes of 20 body steps plus LoopEnd: over the 4096 floor.
+    let mut cf = vec![loop_start(22)];
+    cf.extend(nops(20));
+    cf.push(loop_end(1));
+    cf.push(exec(0, 1, true));
+    let needed = 1 + 255 * 21 + 1;
+    assert!(watchdog_steps(&cf) >= needed, "{}", watchdog_steps(&cf));
+}
+
+#[test]
+fn nested_full_loops_fit_their_limit() {
+    // loop { loop { 3 steps } }: 255 * (1 + 255 * 4 + 1) steps and more.
+    let cf = [
+        loop_start(6),
+        loop_start(5),
+        CfInstr::Nop,
+        CfInstr::Nop,
+        CfInstr::Nop,
+        loop_end(2),
+        loop_end(1),
+        exec(0, 1, true),
+    ];
+    let needed = 1 + 255 * (1 + 255 * 4 + 1) + 1;
+    assert!(watchdog_steps(&cf) >= needed, "{}", watchdog_steps(&cf));
+}
+
+#[test]
+fn a_call_counts_every_loop_level() {
+    // One LoopStart in a subroutine that calls itself nests 4 loops deep.
+    let call = CfInstr::CondCall {
+        address: 1,
+        cond: BranchCond::Always,
+    };
+    let cf = [exec(0, 1, true), loop_start(4), call, CfInstr::Return];
+    assert_eq!(watchdog_steps(&cf), u32::MAX);
+}
+
+#[test]
+fn the_limit_saturates_instead_of_overflowing() {
+    let mut cf = vec![loop_start(1); 8];
+    cf.extend(nops(100));
+    assert_eq!(watchdog_steps(&cf), u32::MAX);
+}
+
+#[test]
+fn a_looping_program_is_translated_with_its_own_limit() {
+    let mut cf = vec![loop_start(22)];
+    cf.extend(nops(20));
+    cf.push(loop_end(1));
+    cf.push(exec(0, 1, true));
+    // Control flow is assembled in pairs; an even count keeps it as is.
+    cf.push(CfInstr::Nop);
+    let t = ok(&assemble(&cf, &[alu(export(0, r(1)))]), Pixel);
+    has(&t, &format!("steps >= {}u", watchdog_steps(&cf)));
 }
 
 #[test]
