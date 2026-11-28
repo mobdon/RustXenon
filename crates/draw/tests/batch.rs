@@ -114,8 +114,10 @@ fn resolve_sees_batched_draws() {
     assert_eq!(t.submits_by_site.iter().sum::<u32>(), t.submits, "{t:?}");
     // The copy and clears go into the batch with the draws.
     assert_eq!(t.submits_by_site[..3], [0, 0, 0], "{t:?}");
-    // The resolve's flush ends the first draw's pass.
-    assert_eq!(t.render_passes, 2, "{t:?}");
+    // The resolve ends the first draw's pass; its clears share a pass on
+    // the colour and depth targets, and the draw after them (no depth)
+    // begins another.
+    assert_eq!(t.render_passes, 3, "{t:?}");
     assert!(t.queue <= t.submit, "{t:?}");
     let copy = detiled(&mem, DEST, W, H, W, 4);
     assert_eq!(px(&copy, W, 40, 40), RED);
@@ -125,8 +127,8 @@ fn resolve_sees_batched_draws() {
 }
 
 /// Each batch pass ends once and counts why: the resolve ends the first
-/// draw pass, the colour clear the resolve's compute pass, the replay's
-/// flush the second draw pass; the depth clear meets no open pass.
+/// draw pass, the clears the resolve's compute pass, the draw after them
+/// (to fewer targets) the clears' pass, the replay's flush the last.
 #[test]
 fn pass_ends_count_why_each_draw_pass_ended() {
     let Some(mut d) = drawer() else { return };
@@ -152,13 +154,112 @@ fn pass_ends_count_why_each_draw_pass_ended() {
     let passes = t.render_passes + t.compute_passes;
     assert_eq!(t.pass_ends.iter().sum::<u32>(), passes, "{t:?}");
     assert_eq!(
-        (end("resolve"), end("clear"), end("flush")),
-        (1, 1, 1),
+        (end("resolve"), end("clear"), end("key"), end("flush")),
+        (1, 1, 1, 1),
         "{t:?}"
     );
     assert_eq!(t.compute_passes, 1, "{t:?}");
-    // The colour and the depth clear, a pass each.
-    assert_eq!(t.clear_passes, 2, "{t:?}");
+    // The colour and the depth clear share one.
+    assert_eq!(t.clear_passes, 1, "{t:?}");
+}
+
+/// A resolve's colour clear of part of the target joins the open draw pass:
+/// the draws before it stay under it and those after it land on top, all
+/// in one render pass.
+#[test]
+fn clear_inside_open_pass_keeps_draws_before_and_after() {
+    let Some(mut d) = drawer() else { return };
+    let mut mem = memory();
+    let wf = W as f32;
+    rect(&mut mem, VERTS, wf, wf, RED);
+    rect(&mut mem, VERTS + 48, 16.0, 16.0, BLUE);
+    let mut s = Stream::default();
+    s.setup()
+        .shader(false, &vs_color())
+        .shader(true, &ps_interp())
+        .vertex_fetch(0, VERTS, 12)
+        .draw_auto(PRIM_RECT_LIST, 3)
+        .resolve_with(
+            &mut mem,
+            (32, 32),
+            COPY_NULL | CLEAR_COLOR,
+            (DEST, W | (H << 16), dest_info(6, 0, false)),
+            [0, rgba(GREEN), 0],
+        )
+        .vertex_fetch(0, VERTS + 48, 12)
+        .draw_auto(PRIM_RECT_LIST, 3);
+    let report = run(&mut d, &s, &mut mem);
+    assert_eq!((report.draws, report.resolves), (2, 1), "{report:?}");
+    assert!(report.unsupported.is_empty(), "{report:?}");
+    let t = &report.timings;
+    assert_eq!((t.render_passes, t.clear_passes), (1, 0), "{t:?}");
+    let img = d.read_render_target(COLOR_KEY, 0, 0, W, H).unwrap();
+    assert_eq!(px(&img, W, 8, 8), BLUE);
+    assert_eq!(px(&img, W, 24, 24), GREEN);
+    assert_eq!(px(&img, W, 40, 40), RED);
+    assert_eq!(px(&img, W, 8, 40), RED);
+}
+
+/// A resolve's colour and depth clears share one pass on both targets,
+/// which the depth-tested draws after them continue: they see the cleared
+/// depth (0, so z 0.1 fails LESS where the first draw's 0.25 would pass)
+/// and stencil (5, where a stencil-equal draw then shows), on `depth_info`.
+fn clears_share_one_pass(depth_info: u32) {
+    const PRIM_TRI_LIST: u32 = 4;
+    const WHITE: [u8; 4] = [255, 255, 255, 255];
+    let Some(mut d) = drawer() else { return };
+    let mut mem = memory();
+    let tri = |x1: f32, y1: f32, z: f32, c| [(0.0, 0.0, z, c), (x1, 0.0, z, c), (0.0, y1, z, c)];
+    let verts: Vec<_> = [
+        tri(128.0, 128.0, 0.25, RED),
+        tri(128.0, 128.0, 0.1, BLUE),
+        tri(128.0, 16.0, 0.9, WHITE),
+    ]
+    .concat();
+    mem.write_words(VERTS, &color_verts(&verts));
+    let always_write = 2 | 4 | (7 << 4);
+    let depth_less = 2 | (1 << 4);
+    let stencil_equal = 1 | (2 << 8);
+    let stencil = d.float_stencil() || depth_info & (1 << 16) == 0;
+    let mut s = Stream::default();
+    s.setup()
+        .regs(RB_DEPTH_INFO, &[depth_info])
+        .shader(false, &vs_color())
+        .shader(true, &ps_interp())
+        .regs(RB_DEPTHCONTROL, &[always_write])
+        .vertex_fetch(0, VERTS, 12)
+        .draw_auto(PRIM_TRI_LIST, 3)
+        .resolve(&mut mem, W, H, true, Some((rgba(GREEN), 5)))
+        .regs(RB_DEPTHCONTROL, &[depth_less])
+        .vertex_fetch(0, VERTS + 48, 12)
+        .draw_auto(PRIM_TRI_LIST, 3);
+    if stencil {
+        s.regs(RB_STENCILREFMASK, &[5 | (0xFF << 8) | (0xFF << 16)])
+            .regs(RB_DEPTHCONTROL, &[stencil_equal])
+            .vertex_fetch(0, VERTS + 96, 12)
+            .draw_auto(PRIM_TRI_LIST, 3);
+    }
+    let report = run(&mut d, &s, &mut mem);
+    assert!(report.unsupported.is_empty(), "{report:?}");
+    let t = &report.timings;
+    // The first draw's pass, then the clears' pass the later draws join.
+    assert_eq!((t.render_passes, t.clear_passes), (2, 1), "{t:?}");
+    assert_eq!(px(&detiled(&mem, DEST, W, H, W, 4), W, 40, 40), RED);
+    let img = d.read_render_target(COLOR_KEY, 0, 0, W, H).unwrap();
+    assert_eq!(px(&img, W, 40, 40), GREEN);
+    if stencil {
+        assert_eq!(px(&img, W, 4, 4), WHITE);
+    }
+}
+
+#[test]
+fn colour_and_depth_clears_share_one_pass_d24s8() {
+    clears_share_one_pass(DEPTH_BASE);
+}
+
+#[test]
+fn colour_and_depth_clears_share_one_pass_d24fs8() {
+    clears_share_one_pass(DEPTH_BASE | (1 << 16));
 }
 
 /// A texture read again after a resolve rewrote its guest memory shows the
