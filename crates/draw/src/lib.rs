@@ -2992,6 +2992,9 @@ fn output_pixel_wgsl(
     ))
 }
 
+/// The [`alpha_extra`] bit that turns on alpha to mask.
+const ALPHA_TO_MASK_EXTRA: u16 = 1 << 5;
+
 /// The pixel module extra bits of RB_COLORCONTROL's alpha test and alpha to
 /// mask, as Xenia applies them: only to a shader that writes oC0, on its
 /// alpha before the exponent bias. Bit 1: alpha test on, bits 2..5: its
@@ -3004,7 +3007,7 @@ fn alpha_extra(colorcontrol: u32, writes_c0: bool) -> u16 {
     let func = colorcontrol & 7;
     let test = colorcontrol & 8 != 0 && func != 7;
     let mask = colorcontrol & 0x10 != 0;
-    (if test { 2 | (func as u16) << 2 } else { 0 }) | if mask { 1 << 5 } else { 0 }
+    (if test { 2 | (func as u16) << 2 } else { 0 }) | if mask { ALPHA_TO_MASK_EXTRA } else { 0 }
 }
 
 /// A translated pixel shader that discards the pixels failing the alpha
@@ -3016,7 +3019,7 @@ fn alpha_test_wgsl(ps: &str, extra: u16) -> Result<String, String> {
     if !ps.contains(STORE) {
         return Err("pixel shader colour output 0 not recognised".into());
     }
-    if extra & (1 << 5) != 0 && !ps.contains(PS_ENTRY) {
+    if extra & ALPHA_TO_MASK_EXTRA != 0 && !ps.contains(PS_ENTRY) {
         return Err("pixel shader entry point not recognised".into());
     }
     let mut test = String::new();
@@ -3036,7 +3039,7 @@ fn alpha_test_wgsl(ps: &str, extra: u16) -> Result<String, String> {
         );
     }
     let mut ps = ps.to_string();
-    if extra & (1 << 5) != 0 {
+    if extra & ALPHA_TO_MASK_EXTRA != 0 {
         // As Xenia's single-sample alpha to mask: each pixel of a 2x2 quad
         // (Y the low bit of the index, X the high one) picks a 2-bit offset
         // from RB_COLORCONTROL bits 24..32 and covers from alpha
