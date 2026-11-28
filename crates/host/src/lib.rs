@@ -11,19 +11,10 @@
 pub mod cpu_profile;
 pub mod frame_wait;
 pub mod heap;
+mod hook_roles;
 pub mod kernel;
 pub mod settings;
 pub mod vehicle;
-
-include!(concat!(env!("OUT_DIR"), "/games.rs"));
-
-/// The text of the hook file baked in for the executable `sha256`, if any.
-fn hook_file(sha256: &str) -> Option<&'static str> {
-    GAMES
-        .iter()
-        .find(|g| g.0.eq_ignore_ascii_case(sha256))
-        .map(|g| g.1)
-}
 
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;

@@ -44,30 +44,16 @@ thread_local! {
     static LAST: Cell<Option<Answer>> = const { Cell::new(None) };
 }
 
-/// The two roles' addresses (wait, query) in the hook file `text`, when it
-/// has both.
-fn roles(text: &str, sha256: &str) -> Option<(u32, u32)> {
-    let h = xenon_recomp::hooks::Hooks::parse(text, sha256).ok()?;
-    Some((
-        *h.hooks.get("frames_in_flight_wait")?,
-        *h.hooks.get("frame_counts")?,
-    ))
-}
-
 /// Wraps the game's wait and query, when its hook file names them. Call
 /// before [`Runtime::share`], after the game's functions are registered.
 pub fn install(rt: &mut Runtime, sha256: &str) {
-    let Some((wait, query)) = crate::hook_file(sha256).and_then(|t| roles(t, sha256)) else {
-        return;
-    };
-    let (Some(w), Some(q)) = (rt.function(wait), rt.function(query)) else {
-        crate::log("frame wait: the hook file names functions this build lacks");
-        return;
-    };
-    let _ = WAIT.set(w);
-    let _ = QUERY.set(q);
-    rt.set_override(wait, frames_in_flight_wait);
-    rt.set_override(query, frame_counts);
+    crate::hook_roles::wrap_roles(
+        rt,
+        sha256,
+        ["frames_in_flight_wait", "frame_counts"],
+        [(&WAIT, frames_in_flight_wait), (&QUERY, frame_counts)],
+        "frame wait",
+    );
 }
 
 fn frames_in_flight_wait(rt: &Runtime, c: &mut Context) {
@@ -103,7 +89,6 @@ mod tests {
     use xenon_rt::sync::signal_any;
     use xenon_rt::GuestMemory;
 
-    const SHA: &str = "00000000000000000000000000000000000000000000000000000000000000aa";
     const WAIT_AT: u32 = 0x8200_0100;
     const QUERY_AT: u32 = 0x8200_0200;
     /// Stand-in device counters: frames submitted, frames retired.
@@ -117,19 +102,6 @@ mod tests {
     thread_local! {
         /// Query calls the stand-in game made on this thread.
         static QUERIES: Cell<u32> = const { Cell::new(0) };
-    }
-
-    #[test]
-    fn reads_both_roles_or_none() {
-        let both = format!(
-            "sha256 = \"{SHA}\"\n[hooks]\nframes_in_flight_wait = 0x82000100\n\
-             frame_counts = 0x82000200\nframe_present = 0x82000300\n"
-        );
-        assert_eq!(roles(&both, SHA), Some((WAIT_AT, QUERY_AT)));
-        let one = "[hooks]\nframes_in_flight_wait = 0x82000100\n";
-        assert_eq!(roles(one, SHA), None);
-        assert_eq!(roles(&both, &SHA.replace("aa", "bb")), None); // another game's file
-        assert_eq!(roles("not toml [", SHA), None);
     }
 
     /// Stand-in for the game's query: (0, submitted, submitted - retired),
@@ -270,20 +242,6 @@ mod tests {
         rt.call(&mut c, WAIT_AT); // ends with one in flight
         let t = Instant::now();
         rt.call(&mut c, WAIT_AT); // same answer, but a new wait
-        assert!(t.elapsed() < PATIENCE / 2, "{:?}", t.elapsed());
-    }
-
-    #[test]
-    fn a_game_without_the_roles_installs_nothing() {
-        let mut rt = Runtime::new(GuestMemory::new(1 << 16));
-        rt.register(QUERY_AT, game_query);
-        install(&mut rt, SHA); // no hook file for this hash
-        let mut c = Context::new();
-        rt.mem.write_u32(SUBMITTED, 4);
-        rt.mem.write_u32(RETIRED, 2);
-        let t = Instant::now();
-        query(&rt, &mut c);
-        query(&rt, &mut c);
         assert!(t.elapsed() < PATIENCE / 2, "{:?}", t.elapsed());
     }
 }
