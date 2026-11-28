@@ -346,7 +346,7 @@ pub fn promote(f: &str) -> String {
         .collect();
     let mut out = f[..open].replacen(
         "#[allow(unused_mut,",
-        "#[allow(unused_assignments, unused_mut,",
+        "#[allow(dead_code, unused_assignments, unused_mut,",
         1,
     );
     out.push_str(PROMOTED);
