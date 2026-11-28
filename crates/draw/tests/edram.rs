@@ -687,6 +687,25 @@ fn dropped_and_recreated_targets_do_not_leak() {
     assert!(m.contains(&drops), "{m}");
 }
 
+/// The colour target dropped at the end of every replay comes back from the
+/// spares with its texture, so its transfers (colour to depth from the
+/// first replay on, depth to colour from the second) reuse the setups made
+/// once instead of making them again each replay.
+#[test]
+fn dropped_target_keeps_its_transfer_setup() {
+    let Some(mut d) = drawer() else { return };
+    let mut mem = memory();
+    let s = restore_then_draw_depth(&mut mem);
+    let mut counts = Vec::new();
+    for _ in 0..5 {
+        let r = run(&mut d, &s, &mut mem);
+        assert!(r.warnings.is_empty(), "{r:?}");
+        counts.push((r.timings.transfers, r.timings.transfer_setups));
+    }
+    assert_eq!(counts[..2], [(1, 1), (2, 1)], "{counts:?}");
+    assert_eq!(counts[2..], [(2, 0); 3], "{counts:?}");
+}
+
 /// A colour restore of the depth words at tile 0, a depth-only draw over
 /// its left half and a raw depth resolve to DEST2: the colour target is
 /// dropped at the end of the replay and recreated by the next.
