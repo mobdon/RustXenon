@@ -140,7 +140,7 @@
 //! # Draws
 //!
 //! The vertex shader's position goes through a WGSL epilogue the drawer
-//! appends ([`state::EPILOGUE_WGSL`]): PA_CL_VTE_CNTL's W/XY/Z formats, the
+//! appends ([`state::epilogue_wgsl`]): PA_CL_VTE_CNTL's W/XY/Z formats, the
 //! PA_CL_VPORT scale and offset (scale 1 and offset 0 when disabled, so the
 //! position is then in window pixels), the window offset and the Direct3D 9
 //! half-pixel centre, then conversion to the host's NDC for a viewport that
@@ -195,6 +195,7 @@ use xenon_gpu::{
     Command, CopyCommand, Draw, FetchConstantType, GuestRead, RegisterFile, Resolve, ShaderStage,
     SliceMemory, PHYSICAL_MASK,
 };
+use xenon_shader::Group0;
 use xenon_shader::{
     ParamGen, ParamGenPrimitive, ShaderInfo, Translated, VertexFetchReach, DEPTH_MEMBER,
     DEPTH_STORE,
@@ -1491,13 +1492,18 @@ fn translated(t: &Translation, vertex: bool) -> Result<Option<Arc<Translated>>, 
 }
 
 /// Translates shader microcode `words`.
-fn translate_words(words: &[u32], vertex: bool, param_gen: Option<ParamGen>) -> Translation {
+fn translate_words(
+    words: &[u32],
+    vertex: bool,
+    param_gen: Option<ParamGen>,
+    group0: Group0,
+) -> Translation {
     let s = if vertex {
         xenon_shader::ShaderStage::Vertex
     } else {
         xenon_shader::ShaderStage::Pixel
     };
-    xenon_shader::translate_with(words, s, param_gen, xenon_shader::Group0::Dynamic)
+    xenon_shader::translate_with(words, s, param_gen, group0)
         .map(Arc::new)
         .map_err(|e| e.to_string())
 }
@@ -1602,11 +1608,12 @@ fn module_source(
     extra: u16,
     variant: Variant,
     t: &Translated,
+    group0: Group0,
 ) -> Result<String, String> {
     match (vertex, variant) {
-        (true, Variant::RectList) => patch_vertex_wgsl(&t.wgsl, extra)
-            .and_then(|vs| rect_list_wgsl(&vs, t.info.interpolators_written | extra)),
-        (true, _) => patch_vertex_wgsl(&t.wgsl, extra),
+        (true, Variant::RectList) => patch_vertex_wgsl(&t.wgsl, extra, group0)
+            .and_then(|vs| rect_list_wgsl(&vs, t.info.interpolators_written | extra, group0)),
+        (true, _) => patch_vertex_wgsl(&t.wgsl, extra, group0),
         (false, _) if extra & 1 != 0 => drop_depth_wgsl(&t.wgsl),
         (false, _) => Ok(t.wgsl.clone()),
     }
@@ -1998,6 +2005,11 @@ pub struct Drawer {
     /// Group 0 bind groups over `arena`, by the sizes of the four slices
     /// they bind (at dynamic offsets). Cleared when the arena is replaced.
     arena_groups: HashMap<[u64; 6], wgpu::BindGroup>,
+    /// How draws read group 0; fixed for the device.
+    group0_mode: Group0,
+    /// Group 0 over the whole arena in [`Group0::Record`], made once an
+    /// arena.
+    record_group: Option<wgpu::BindGroup>,
     /// The clear bind group over `arena`, its value at a dynamic offset.
     /// Dropped when the arena is replaced.
     clear_group: Option<wgpu::BindGroup>,
@@ -2842,8 +2854,58 @@ fn consts_suffix(
     s
 }
 
+/// Words of a draw record: the epilogue, then its parts' addresses (see
+/// [`Group0::Record`]).
+const RECORD_WORDS: usize = state::EPILOGUE_WORDS + 8;
+
+const _: () = assert!(state::EPILOGUE_WORDS == 4 * xenon_shader::RECORD_ADDRESS_QUAD as usize);
+
+/// The draw record of epilogue `epi` and the parts staged at the arena
+/// slices given, (offset, size) in bytes: words for the window and
+/// indices, quads for the rest. Offsets fit: the record form's arena is
+/// at most [`Drawer::arena_cap`] (the dynamic form reads none of them).
+fn record_words(
+    epi: &[u32; state::EPILOGUE_WORDS],
+    window: (u64, u64),
+    consts: (u64, u64),
+    index: (u64, u64),
+    floats: [(u64, u64); 2],
+) -> [u32; RECORD_WORDS] {
+    let (word, quad) = (|o: u64| (o / 4) as u32, |o: u64| (o / 16) as u32);
+    let mut r = [0; RECORD_WORDS];
+    r[..epi.len()].copy_from_slice(epi);
+    r[epi.len()..].copy_from_slice(&[
+        word(window.0),
+        word(window.1),
+        quad(consts.0),
+        word(index.0),
+        quad(floats[0].0),
+        quad(floats[1].0),
+        0,
+        0,
+    ]);
+    r
+}
+
+/// The form of group 0 a device's draws read ([`Group0`]): the record,
+/// bound once a pass, on Vulkan when the limits allow its whole-arena
+/// binding and flat record varying, unless `env` (`XENON_G0`) is
+/// `dynamic`. Elsewhere (GL draws by first instance through emulation, not
+/// tested) the per-draw dynamic offsets.
+fn group0_mode(backend: wgpu::Backend, limits: &wgpu::Limits, env: Option<&str>) -> Group0 {
+    let record = backend == wgpu::Backend::Vulkan
+        && limits.max_inter_stage_shader_variables > xenon_shader::RECORD_LOCATION
+        && limits.max_storage_buffer_binding_size >= ARENA_MIN
+        && env.map(str::trim) != Some("dynamic");
+    if record {
+        Group0::Record
+    } else {
+        Group0::Dynamic
+    }
+}
+
 /// Adds the epilogue and the extra outputs to a translated vertex shader.
-fn patch_vertex_wgsl(wgsl: &str, extra: u16) -> Result<String, String> {
+fn patch_vertex_wgsl(wgsl: &str, extra: u16, group0: Group0) -> Result<String, String> {
     const POS_FIELD: &str = "    @builtin(position) pos: vec4<f32>,\n";
     const POS_STORE: &str = "    out.pos = o_pos;\n";
     if !wgsl.contains(POS_FIELD) || !wgsl.contains(POS_STORE) {
@@ -2860,13 +2922,13 @@ fn patch_vertex_wgsl(wgsl: &str, extra: u16) -> Result<String, String> {
     Ok(wgsl
         .replacen(POS_FIELD, &fields, 1)
         .replacen(POS_STORE, &stores, 1)
-        + state::EPILOGUE_WGSL)
+        + &state::epilogue_wgsl(group0))
 }
 
 /// Turns a vertex shader already patched by [`patch_vertex_wgsl`] into a
 /// rectangle list shader. Host vertex `6r + k` belongs to rectangle `r`,
-/// whose three guest indices are `xe_rect_indices[3r..3r + 3]`
-/// (`@group(0) @binding(3)`). Corners 0..2 are the guest vertices in their
+/// whose three guest indices are `xe_rect(3r..3r + 3)` (`@group(0)
+/// @binding(3)`, or from the record's address in [`Group0::Record`]). Corners 0..2 are the guest vertices in their
 /// order (the first triangle). The translated body runs for all three
 /// guest vertices at every host vertex; the corner opposite the longest edge
 /// (squared clip-space XY lengths, ties as Xenia's geometry shader) is the
@@ -2879,11 +2941,25 @@ fn patch_vertex_wgsl(wgsl: &str, extra: u16) -> Result<String, String> {
 ///
 /// The translated `vs_main` becomes `xe_vs_body`, which first resets every
 /// module-scope private variable to its zero value, so each call starts
-/// like a fresh invocation.
-fn rect_list_wgsl(vs: &str, outputs: u16) -> Result<String, String> {
-    const ENTRY: &str =
-        "@vertex\nfn vs_main(@builtin(vertex_index) vertex_index: u32) -> VsOut {\n";
-    if !vs.contains(ENTRY) {
+/// like a fresh invocation; but the record's addresses (`xe_rec`), which
+/// the wrapper loads once.
+fn rect_list_wgsl(vs: &str, outputs: u16, group0: Group0) -> Result<String, String> {
+    let (entry, wrapper, rect) = match group0 {
+        Group0::Dynamic => (
+            xenon_shader::DYNAMIC_VS_ENTRY,
+            "fn vs_main(@builtin(vertex_index) host_index: u32) -> VsOut {\n",
+            "@group(0) @binding(3) var<storage, read> xe_rect_indices: array<u32>;\n\n\
+             fn xe_rect(i: u32) -> u32 {\n    return xe_rect_indices[i];\n}\n",
+        ),
+        Group0::Record => (
+            xenon_shader::RECORD_VS_ENTRY,
+            "fn vs_main(@builtin(vertex_index) host_index: u32, \
+             @builtin(instance_index) xe_instance: u32) -> VsOut {\n    \
+             xe_rec_load(xe_instance);\n",
+            "fn xe_rect(i: u32) -> u32 {\n    return xe_words[xe_rec[0].w + i];\n}\n",
+        ),
+    };
+    if !vs.contains(entry) {
         return Err("vertex shader entry point not recognised".into());
     }
     let mut body = "fn xe_vs_body(vertex_index: u32) -> VsOut {\n".to_string();
@@ -2895,33 +2971,36 @@ fn rect_list_wgsl(vs: &str, outputs: u16) -> Result<String, String> {
             if ty.contains('=') {
                 return Err(format!("initialised private variable: {line}"));
             }
-            body.push_str(&format!("    {name} = {ty}();\n"));
+            if name != "xe_rec" {
+                body.push_str(&format!("    {name} = {ty}();\n"));
+            }
         }
     }
     let mut fourth = "    o.pos = (b.pos - a.pos) + c.pos;\n".to_string();
     for i in (0..16).filter(|i| outputs & (1 << i) != 0) {
         fourth.push_str(&format!("    o.o{i} = (b.o{i} - a.o{i}) + c.o{i};\n"));
     }
-    Ok(vs.replacen(ENTRY, &body, 1)
+    if group0 == Group0::Record {
+        fourth.push_str("    o.xe_rec_at = a.xe_rec_at;\n");
+    }
+    Ok(vs.replacen(entry, &body, 1)
         + &format!(
             "
-@group(0) @binding(3) var<storage, read> xe_rect_indices: array<u32>;
-
+{rect}
 fn xe_len2(v: vec2<f32>) -> f32 {{
     return v.x * v.x + v.y * v.y;
 }}
 
 @vertex
-fn vs_main(@builtin(vertex_index) host_index: u32) -> VsOut {{
-    let first = (host_index / 6u) * 3u;
+{wrapper}    let first = (host_index / 6u) * 3u;
     let corner = host_index % 6u;
     // Every host vertex runs the body for all three guest vertices, so the
     // shared diagonal's two corners are bit-identical in both triangles
     // (no crack from the compiler optimising two call sites differently).
     var v = array<VsOut, 3>(
-        xe_vs_body(xe_rect_indices[first]),
-        xe_vs_body(xe_rect_indices[first + 1u]),
-        xe_vs_body(xe_rect_indices[first + 2u]),
+        xe_vs_body(xe_rect(first)),
+        xe_vs_body(xe_rect(first + 1u)),
+        xe_vs_body(xe_rect(first + 2u)),
     );
     // Squared edge lengths: 12, 20, 01.
     let l12 = xe_len2(v[2].pos.xy - v[1].pos.xy);
@@ -3335,24 +3414,45 @@ impl Drawer {
             dynamic(wgpu::BufferBindingType::Storage { read_only: true }),
             dynamic(wgpu::BufferBindingType::Uniform),
         );
-        let group0 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("guest window, constants, epilogue, rectangle indices, float constants"),
-            entries: &[
-                entry(0, vf, dyn_storage),
-                entry(1, vf, dyn_uniform),
-                entry(2, wgpu::ShaderStages::VERTEX, dyn_uniform),
-                entry(3, wgpu::ShaderStages::VERTEX, dyn_storage),
-                entry(
-                    xenon_shader::VERTEX_FLOAT_CONSTS_BINDING,
-                    wgpu::ShaderStages::VERTEX,
-                    dyn_uniform,
+        let group0_mode = group0_mode(
+            info.backend,
+            &limits,
+            std::env::var("XENON_G0").ok().as_deref(),
+        );
+        let whole = wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Storage { read_only: true },
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        };
+        let record_entries = [entry(0, vf, whole), entry(1, vf, whole)];
+        let dynamic_entries = [
+            entry(0, vf, dyn_storage),
+            entry(1, vf, dyn_uniform),
+            entry(2, wgpu::ShaderStages::VERTEX, dyn_uniform),
+            entry(3, wgpu::ShaderStages::VERTEX, dyn_storage),
+            entry(
+                xenon_shader::VERTEX_FLOAT_CONSTS_BINDING,
+                wgpu::ShaderStages::VERTEX,
+                dyn_uniform,
+            ),
+            entry(
+                xenon_shader::PIXEL_FLOAT_CONSTS_BINDING,
+                wgpu::ShaderStages::FRAGMENT,
+                dyn_uniform,
+            ),
+        ];
+        let group0 = device.create_bind_group_layout(&match group0_mode {
+            // Words and quads of the whole arena (see xenon_shader::Group0).
+            Group0::Record => wgpu::BindGroupLayoutDescriptor {
+                label: Some("draw arena words and quads"),
+                entries: &record_entries,
+            },
+            Group0::Dynamic => wgpu::BindGroupLayoutDescriptor {
+                label: Some(
+                    "guest window, constants, epilogue, rectangle indices, float constants",
                 ),
-                entry(
-                    xenon_shader::PIXEL_FLOAT_CONSTS_BINDING,
-                    wgpu::ShaderStages::FRAGMENT,
-                    dyn_uniform,
-                ),
-            ],
+                entries: &dynamic_entries,
+            },
         });
         // Clear values and resolve parameters are staged in the arena too.
         let clear_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -3493,6 +3593,8 @@ impl Drawer {
             last_texture_set: None,
             texture_memo_epoch: 0,
             arena_groups: HashMap::default(),
+            group0_mode,
+            record_group: None,
             clear_group: None,
             target_views: HashMap::default(),
             staged: Vec::new(),
@@ -3707,7 +3809,12 @@ impl Drawer {
             return Ok(None);
         };
         std::fs::create_dir_all(dir)?;
-        let path = dir.join(key);
+        // The forms' shaders differ: one file each, so neither fills the
+        // other's up to PIPELINE_CACHE_MAX with pipelines it never loads.
+        let path = match self.group0_mode {
+            Group0::Dynamic => dir.join(key),
+            Group0::Record => dir.join(format!("{key}-record")),
+        };
         let too_big = std::fs::metadata(&path).is_ok_and(|m| m.len() > PIPELINE_CACHE_MAX);
         let data = match std::fs::read(&path) {
             _ if too_big => None,
@@ -5112,8 +5219,9 @@ impl Drawer {
             self.flush()?;
             self.wrap();
             // A watched replay grows an arena made before it to keep windows.
-            if need > have || (self.watching && have < ARENA_WATCHED.min(self.max_buffer)) {
-                if need > self.max_buffer {
+            let cap = self.arena_cap();
+            if need > have || (self.watching && have < ARENA_WATCHED.min(cap)) {
+                if need > cap {
                     return unsupported(format!("{need} bytes of draw data"));
                 }
                 let min = if self.watching {
@@ -5121,12 +5229,13 @@ impl Drawer {
                 } else {
                     ARENA_MIN
                 };
-                let size = need.max(min).next_power_of_two().min(self.max_buffer);
+                let size = need.max(min).next_power_of_two().min(cap);
                 // Flushed, so empty: the batch never stages more than the
                 // arena holds, so it never grows past this (a Vec doubling
                 // from an odd size would).
                 self.staged = Vec::with_capacity(size.min(STAGED_RESERVE) as usize);
                 self.arena_groups.clear();
+                self.record_group = None;
                 self.clear_group = None;
                 self.mirrors.iter_mut().for_each(|m| m.groups.clear());
                 self.arena = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -5141,6 +5250,16 @@ impl Drawer {
             }
         }
         Ok(())
+    }
+
+    /// The largest arena: in [`Group0::Record`] one storage binding views
+    /// all of it, so it stays within that binding's limit (a power of two,
+    /// as arenas are, so the quad view covers it whole).
+    fn arena_cap(&self) -> u64 {
+        match self.group0_mode {
+            Group0::Dynamic => self.max_buffer,
+            Group0::Record => 1 << self.max_buffer.min(self.max_storage).ilog2(),
+        }
     }
 
     /// Appends a part of `len` bytes, which `fill` writes over zeros, to
@@ -6232,6 +6351,7 @@ impl Drawer {
         if self.async_pipelines {
             self.take_made();
             if !self.translated.contains_key(&key) {
+                let group0 = self.group0_mode;
                 let c = self.compiler();
                 if !c.translating.contains(&key) && !c.full() {
                     c.translating.insert(key);
@@ -6240,7 +6360,7 @@ impl Drawer {
                         // A panic becomes an error, so the key is not left
                         // queued forever and its draws are reported.
                         let t = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            translate_words(&words, vertex, param_gen)
+                            translate_words(&words, vertex, param_gen, group0)
                         }))
                         .unwrap_or_else(|_| Err("shader translation panicked".into()));
                         let _ = made.send(Made::Translation(key, t));
@@ -6251,7 +6371,7 @@ impl Drawer {
         }
         let t = (self.translated)
             .entry(key)
-            .or_insert_with(|| translate_words(&p.words, vertex, param_gen));
+            .or_insert_with(|| translate_words(&p.words, vertex, param_gen, self.group0_mode));
         translated(t, vertex)
     }
 
@@ -6305,7 +6425,7 @@ impl Drawer {
         let keys = module_keys(&key);
         let have = keys.map(|k| self.modules.get(&k).cloned());
         let (g1, layout) = self.texture_layout(key.textures);
-        let (dev, scale) = (self.device.clone(), self.scale);
+        let (dev, scale, group0) = (self.device.clone(), self.scale, self.group0_mode);
         let cache = self.pipeline_cache().cloned();
         let c = self.compiler();
         c.building.insert(key.clone());
@@ -6320,7 +6440,7 @@ impl Drawer {
                     .map(|((m, t), k)| match m {
                         Some(m) => Ok(m.clone()),
                         None => {
-                            let m = module_source(k.1, k.2, k.3, t)
+                            let m = module_source(k.1, k.2, k.3, t, group0)
                                 .and_then(|src| create_module(&dev, k.1, src))?;
                             new.push((k, m.clone()));
                             Ok(m)
@@ -6335,6 +6455,12 @@ impl Drawer {
             .unwrap_or_else(|_| Err("pipeline creation panicked".into()));
             let _ = made.send(Made::Pipeline(Box::new((key, r))));
         });
+    }
+
+    /// How this device's draws read group 0; tests compare the forms.
+    #[doc(hidden)]
+    pub fn group0_form(&self) -> Group0 {
+        self.group0_mode
     }
 
     /// Waits until the pipeline workers have finished everything queued
@@ -6370,7 +6496,7 @@ impl Drawer {
         if let Some(m) = self.modules.get(&key) {
             return Ok(m.clone());
         }
-        let m = module_source(vertex, extra, variant, t)
+        let m = module_source(vertex, extra, variant, t, self.group0_mode)
             .and_then(|src| create_module(&self.device, vertex, src))
             .map_err(Skip::Unsupported)?;
         self.modules.insert(key, m.clone());
@@ -7958,7 +8084,8 @@ impl Drawer {
         });
         // The arena bytes of each part, staged in this order: the window
         // (its parts, the kept window read again, or one empty part for no
-        // window), constants, float constants, epilogue and indices.
+        // window), constants, float constants, indices and the record
+        // (the epilogue, then where the others are).
         let window_need = match staged {
             Some(((lo, hi, _), _)) => self.staged_size(hi - lo),
             None if read.is_empty() => self.staged_size(0),
@@ -7968,7 +8095,7 @@ impl Drawer {
         };
         let consts_need = self.staged_size(CONSTS_BYTES as u64);
         let float_need = float_len.map(|n| n.map_or(0, |n| self.staged_size(n as u64)));
-        let epi_need = self.staged_size(4 * epi.len() as u64);
+        let epi_need = self.staged_size(4 * RECORD_WORDS as u64);
         let index_need = self.staged_size(idx.bytes.len() as u64);
         // Of the parts, those staged (not kept).
         let need = |window: bool, consts: bool, floats: [bool; 2], index: bool| {
@@ -8085,11 +8212,6 @@ impl Drawer {
                 }
             };
         }
-        let epilogue_slice = (self.push(4 * epi.len(), |b| {
-            words_into(&epi, b);
-            true
-        }))
-        .expect("epilogue staged");
         let index_slice = match kept_index {
             Some(s) => {
                 self.timings.indices_reused += 1;
@@ -8101,6 +8223,12 @@ impl Drawer {
                 s
             }
         };
+        let record = record_words(&epi, window_slice, consts_slice, index_slice, float_slices);
+        let epilogue_slice = (self.push(4 * record.len(), |b| {
+            words_into(&record, b);
+            true
+        }))
+        .expect("epilogue staged");
         // Binding 3 is unused but for rectangle lists: then the indices.
         let rect_slice = if rect_list {
             index_slice
@@ -8177,41 +8305,59 @@ impl Drawer {
             *o = u32::try_from(offset)
                 .map_err(|_| Skip::Unsupported("draw data past 4 GiB of the arena".into()))?;
         }
-        let mut sizes = slices.map(|s| s.1);
-        // The float constant bindings at a power of two of at least their
-        // size (the shader declares its count; the words past it go
-        // unread), so draws of different shaders share a bind group: exact
-        // sizes made thousands, past the cap that drops them all.
-        for i in [4, 5] {
-            let up = sizes[i].max(16).next_power_of_two();
-            if slices[i].0 + up <= arena.size() {
-                sizes[i] = up;
-            }
-        }
-        // Window sizes vary without end over a long run; start over past a
-        // cap rather than keep every one.
-        if self.arena_groups.len() >= ARENA_GROUP_CAP {
-            self.arena_groups.clear();
-        }
-        let (device, group0) = (&self.device, &self.group0);
-        let g0 = self
-            .arena_groups
-            .entry(sizes)
-            .or_insert_with(|| {
+        let record_form = self.group0_mode == Group0::Record;
+        let g0 = if record_form {
+            // One group for every draw: their records say where their parts
+            // are.
+            offsets = [0; 6];
+            let (device, group0) = (&self.device, &self.group0);
+            (self.record_group.get_or_insert_with(|| {
                 device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("draw group 0"),
+                    label: Some("draw group 0 (record)"),
                     layout: group0,
-                    entries: &[0, 1, 2, 3, 4, 5].map(|i| wgpu::BindGroupEntry {
-                        binding: i,
-                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: &arena,
-                            offset: 0,
-                            size: wgpu::BufferSize::new(sizes[i as usize]),
-                        }),
+                    entries: &[0, 1].map(|binding| wgpu::BindGroupEntry {
+                        binding,
+                        resource: arena.as_entire_binding(),
                     }),
                 })
-            })
-            .clone();
+            }))
+            .clone()
+        } else {
+            let mut sizes = slices.map(|s| s.1);
+            // The float constant bindings at a power of two of at least their
+            // size (the shader declares its count; the words past it go
+            // unread), so draws of different shaders share a bind group: exact
+            // sizes made thousands, past the cap that drops them all.
+            for i in [4, 5] {
+                let up = sizes[i].max(16).next_power_of_two();
+                if slices[i].0 + up <= arena.size() {
+                    sizes[i] = up;
+                }
+            }
+            // Window sizes vary without end over a long run; start over past a
+            // cap rather than keep every one.
+            if self.arena_groups.len() >= ARENA_GROUP_CAP {
+                self.arena_groups.clear();
+            }
+            let (device, group0) = (&self.device, &self.group0);
+            self.arena_groups
+                .entry(sizes)
+                .or_insert_with(|| {
+                    device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("draw group 0"),
+                        layout: group0,
+                        entries: &[0, 1, 2, 3, 4, 5].map(|i| wgpu::BindGroupEntry {
+                            binding: i,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &arena,
+                                offset: 0,
+                                size: wgpu::BufferSize::new(sizes[i as usize]),
+                            }),
+                        }),
+                    })
+                })
+                .clone()
+        };
         if self.texture_groups.len() >= TEXTURE_GROUP_CAP {
             self.texture_groups.clear();
         }
@@ -8286,7 +8432,8 @@ impl Drawer {
         }
         let bind_g0 = (bound.g0.as_ref()).is_none_or(|(g, o)| *g != g0 || *o != offsets);
         if bind_g0 {
-            pass.set_bind_group(0, &g0, &offsets);
+            let dynamic: &[u32] = if record_form { &[] } else { &offsets };
+            pass.set_bind_group(0, &g0, dynamic);
             bound.g0 = Some((g0, offsets));
         }
         if bound.g1.as_ref() != Some(&g1) {
@@ -8320,12 +8467,19 @@ impl Drawer {
             });
             bound.blend = Some(blend);
         }
+        // The record form's shaders find the record by instance index.
+        let instances = if record_form {
+            let at = (epilogue_slice.0 / 16) as u32;
+            at..at + 1
+        } else {
+            0..1
+        };
         if rect_list {
-            pass.draw(0..idx.len * 2, 0..1);
+            pass.draw(0..idx.len * 2, instances);
         } else {
             // Staged at the arena's alignment, so a whole u32 index.
             let first = (index_slice.0 / 4) as u32;
-            pass.draw_indexed(first..first + idx.len, 0, 0..1);
+            pass.draw_indexed(first..first + idx.len, 0, instances);
         }
         // Recorded, not yet submitted: everything else that touches the
         // targets flushes the batch first, so stamps follow submit order.
@@ -10987,25 +11141,100 @@ mod tests {
     fn vertex_patch_adds_epilogue_and_outputs() {
         let src =
             "struct VsOut {\n    @builtin(position) pos: vec4<f32>,\n}\n    out.pos = o_pos;\n";
-        let p = patch_vertex_wgsl(src, 0b100).unwrap();
+        let p = patch_vertex_wgsl(src, 0b100, Group0::Dynamic).unwrap();
         assert!(p.contains("@location(2) o2: vec4<f32>,"));
         assert!(p.contains("out.pos = xe_epilogue(o_pos);\n    out.o2 = o_interp[2];"));
         assert!(p.contains("fn xe_epilogue"));
-        assert!(patch_vertex_wgsl("nothing", 0).is_err());
+        assert!(patch_vertex_wgsl("nothing", 0, Group0::Dynamic).is_err());
+    }
+
+    #[test]
+    fn group0_record_needs_vulkan_its_limits_and_no_switch() {
+        let limits = wgpu::Limits {
+            max_inter_stage_shader_variables: 17,
+            max_storage_buffer_binding_size: ARENA_MIN,
+            ..Default::default()
+        };
+        let vk = wgpu::Backend::Vulkan;
+        assert_eq!(group0_mode(vk, &limits, None), Group0::Record);
+        assert_eq!(group0_mode(vk, &limits, Some("record")), Group0::Record);
+        assert_eq!(group0_mode(vk, &limits, Some(" dynamic")), Group0::Dynamic);
+        assert_eq!(
+            group0_mode(wgpu::Backend::Gl, &limits, None),
+            Group0::Dynamic
+        );
+        let few = wgpu::Limits {
+            max_inter_stage_shader_variables: 16,
+            ..limits.clone()
+        };
+        assert_eq!(group0_mode(vk, &few, None), Group0::Dynamic);
+        let small = wgpu::Limits {
+            max_storage_buffer_binding_size: ARENA_MIN - 4,
+            ..limits
+        };
+        assert_eq!(group0_mode(vk, &small, None), Group0::Dynamic);
+    }
+
+    #[test]
+    fn record_words_follow_the_epilogue() {
+        let epi = std::array::from_fn(|i| 100 + i as u32);
+        let r = record_words(
+            &epi,
+            (0x1000, 0x40),
+            (0x2000, 1328),
+            (0x3004, 12),
+            [(0x4000, 16), (0x5000, 64)],
+        );
+        assert_eq!(r[..12], epi);
+        assert_eq!(r[12..], [0x400, 0x10, 0x200, 0xC01, 0x400, 0x500, 0, 0]);
+    }
+
+    #[test]
+    fn record_rect_list_keeps_the_record() {
+        let src = format!(
+            "var<private> r: array<vec4<f32>, 64>;
+var<private> xe_rec: array<vec4<u32>, 2>;
+{}",
+            xenon_shader::RECORD_VS_ENTRY
+        );
+        let w = rect_list_wgsl(&src, 0b1, Group0::Record).unwrap();
+        assert!(w.contains(
+            "fn xe_vs_body(vertex_index: u32) -> VsOut {
+    r = "
+        ));
+        assert!(!w.contains("xe_rec = "), "{w}");
+        assert!(w.contains(
+            "@builtin(instance_index) xe_instance: u32) -> VsOut {
+    xe_rec_load(xe_instance);"
+        ));
+        assert!(w.contains("o.xe_rec_at = a.xe_rec_at;"));
+        assert!(w.contains("return xe_words[xe_rec[0].w + i];"));
+        assert!(!w.contains("@binding(3)"));
+        // The dynamic entry is not the record's.
+        assert!(rect_list_wgsl(&src, 0, Group0::Dynamic).is_err());
+        let p = patch_vertex_wgsl(
+            "    @builtin(position) pos: vec4<f32>,
+    out.pos = o_pos;
+",
+            0,
+            Group0::Record,
+        )
+        .unwrap();
+        assert!(p.contains("xe_quads[at + 2u]") && !p.contains("@binding(2)"));
     }
 
     #[test]
     fn rect_list_wrapper_resets_privates_and_makes_the_fourth_corner() {
         let src = "var<private> r: array<vec4<f32>, 64>;\nvar<private> a0: i32;\n\
             @vertex\nfn vs_main(@builtin(vertex_index) vertex_index: u32) -> VsOut {\n";
-        let w = rect_list_wgsl(src, 0b101).unwrap();
+        let w = rect_list_wgsl(src, 0b101, Group0::Dynamic).unwrap();
         assert!(w.contains(
             "fn xe_vs_body(vertex_index: u32) -> VsOut {\n    \
              r = array<vec4<f32>, 64>();\n    a0 = i32();\n"
         ));
         assert!(w.contains("o.o0 = (b.o0 - a.o0) + c.o0;\n    o.o2 = (b.o2 - a.o2) + c.o2;"));
         assert!(!w.contains("o.o1 ="));
-        assert!(rect_list_wgsl("var<private> x: i32 = 1;\n", 0).is_err());
+        assert!(rect_list_wgsl("var<private> x: i32 = 1;\n", 0, Group0::Dynamic).is_err());
         let ps = output_pixel_wgsl("    out.c0 = o_col[0];\n", 0, 0, 31.875, 1.0, 1.0).unwrap();
         assert!(ps.contains("vec3<f32>(31.875)), clamp(o_col[0].w, 0.0, 1.0));"));
         assert!(output_pixel_wgsl("", 0, 0, 1.0, 1.0, 1.0).is_err());
