@@ -2842,9 +2842,13 @@ fn consts_suffix(
     s
 }
 
+/// Quads of part addresses in a draw record (see [`Group0::Record`]).
+const RECORD_ADDRESS_QUADS: usize = 2;
+
 /// Words of a draw record: the epilogue, then its parts' addresses (see
-/// [`Group0::Record`]).
-const RECORD_WORDS: usize = state::EPILOGUE_WORDS + 8;
+/// [`Group0::Record`]). The dynamic form binds the same slice as its
+/// epilogue, which it reads alone.
+const RECORD_WORDS: usize = state::EPILOGUE_WORDS + 4 * RECORD_ADDRESS_QUADS;
 
 const _: () = assert!(state::EPILOGUE_WORDS == 4 * xenon_shader::RECORD_ADDRESS_QUAD as usize);
 
@@ -2953,24 +2957,25 @@ fn patch_vertex_wgsl(wgsl: &str, extra: u16, group0: Group0) -> Result<String, S
 /// like a fresh invocation; but the record's addresses (`xe_rec`), which
 /// the wrapper loads once.
 fn rect_list_wgsl(vs: &str, outputs: u16, group0: Group0) -> Result<String, String> {
-    let (entry, wrapper, rect) = match group0 {
+    let (entry, rect) = match group0 {
         Group0::Dynamic => (
             xenon_shader::DYNAMIC_VS_ENTRY,
-            "fn vs_main(@builtin(vertex_index) host_index: u32) -> VsOut {\n",
             "@group(0) @binding(3) var<storage, read> xe_rect_indices: array<u32>;\n\n\
              fn xe_rect(i: u32) -> u32 {\n    return xe_rect_indices[i];\n}\n",
         ),
         Group0::Record => (
             xenon_shader::RECORD_VS_ENTRY,
-            "fn vs_main(@builtin(vertex_index) host_index: u32, \
-             @builtin(instance_index) xe_instance: u32) -> VsOut {\n    \
-             xe_rec_load(xe_instance);\n",
             "fn xe_rect(i: u32) -> u32 {\n    return xe_words[xe_rec[0].w + i];\n}\n",
         ),
     };
-    if !vs.contains(entry) {
-        return Err("vertex shader entry point not recognised".into());
-    }
+    // The wrapper keeps the entry's signature and record load, with the
+    // host's vertex index renamed: the body takes the guest's.
+    const VERTEX_INDEX: &str = "@builtin(vertex_index) vertex_index";
+    let wrapper = entry
+        .strip_prefix("@vertex\n")
+        .filter(|e| e.contains(VERTEX_INDEX) && vs.contains(entry))
+        .ok_or("vertex shader entry point not recognised")?
+        .replacen(VERTEX_INDEX, "@builtin(vertex_index) host_index", 1);
     let mut body = "fn xe_vs_body(vertex_index: u32) -> VsOut {\n".to_string();
     for line in vs.lines() {
         if let Some(decl) = line.strip_prefix("var<private> ") {
@@ -8189,22 +8194,18 @@ impl Drawer {
             }
         };
         let record = record_words(&epi, window_slice, consts_slice, index_slice, float_slices);
-        let epilogue_slice = (self.push(4 * record.len(), |b| {
+        let record_slice = (self.push(4 * record.len(), |b| {
             words_into(&record, b);
             true
         }))
-        .expect("epilogue staged");
+        .expect("draw record staged");
         // Binding 3 is unused but for rectangle lists: then the indices.
-        let rect_slice = if rect_list {
-            index_slice
-        } else {
-            epilogue_slice
-        };
+        let rect_slice = if rect_list { index_slice } else { record_slice };
         // In binding order.
         let slices = [
             window_slice,
             consts_slice,
-            epilogue_slice,
+            record_slice,
             rect_slice,
             float_slices[0],
             float_slices[1],
@@ -8434,7 +8435,7 @@ impl Drawer {
         }
         // The record form's shaders find the record by instance index.
         let instances = if record_form {
-            let at = (epilogue_slice.0 / u64::from(QUAD_BYTES)) as u32;
+            let at = (record_slice.0 / u64::from(QUAD_BYTES)) as u32;
             at..at + 1
         } else {
             0..1
