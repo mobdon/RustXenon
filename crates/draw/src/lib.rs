@@ -1447,6 +1447,18 @@ fn module_keys(k: &PipelineKey) -> [ModuleKey; 2] {
 }
 
 /// Translates shader microcode `words`.
+/// The draw's use of translation `t` of a `vertex` (else pixel) shader:
+/// the translation, or why it failed.
+fn translated(t: &Translation, vertex: bool) -> Result<Option<Arc<Translated>>, Skip> {
+    match t {
+        Ok(t) => Ok(Some(t.clone())),
+        Err(e) => unsupported(format!(
+            "{} shader: {e}",
+            if vertex { "vertex" } else { "pixel" }
+        )),
+    }
+}
+
 fn translate_words(words: &[u32], vertex: bool, param_gen: Option<ParamGen>) -> Translation {
     let s = if vertex {
         xenon_shader::ShaderStage::Vertex
@@ -5171,17 +5183,28 @@ impl Drawer {
     /// `key`'s pipeline from the cache, stamped as used now, after taking
     /// in what the workers made; or why it could not be made.
     fn cached_pipeline(&mut self, key: &PipelineKey) -> Cached {
-        if !self.pipelines.contains_key(key) && self.async_pipelines {
-            self.take_made();
+        // Looked up again only on a miss, after taking in the workers'
+        // pipelines: a hit (almost every draw) hashes the key once.
+        if let Some(c) = self.pipeline_hit(key) {
+            return c;
         }
-        if let Some((p, used, g1)) = self.pipelines.get_mut(key) {
-            *used = self.pipeline_uses;
-            return Cached::Made(p.clone(), g1.clone());
+        if self.async_pipelines {
+            self.take_made();
+            if let Some(c) = self.pipeline_hit(key) {
+                return c;
+            }
         }
         match self.pipeline_errors.get(key) {
             Some(e) => Cached::Failed(e.clone()),
             None => Cached::Missing,
         }
+    }
+
+    /// `key`'s pipeline when the cache holds it, stamped as used now.
+    fn pipeline_hit(&mut self, key: &PipelineKey) -> Option<Cached> {
+        let (p, used, g1) = self.pipelines.get_mut(key)?;
+        *used = self.pipeline_uses;
+        Some(Cached::Made(p.clone(), g1.clone()))
     }
 
     /// Keeps why `key`'s pipeline could not be made, so it is not tried
@@ -6118,7 +6141,12 @@ impl Drawer {
     ) -> Result<Option<Arc<Translated>>, Skip> {
         let vertex = stage == ShaderStage::Vertex;
         let key = (p.hash, vertex, param_gen);
-        if !self.translated.contains_key(&key) && self.async_pipelines {
+        // One lookup for the common case, a translation made earlier: this
+        // runs twice a draw.
+        if let Some(t) = self.translated.get(&key) {
+            return translated(t, vertex);
+        }
+        if self.async_pipelines {
             self.take_made();
             if !self.translated.contains_key(&key) {
                 let c = self.compiler();
@@ -6141,13 +6169,7 @@ impl Drawer {
         let t = (self.translated)
             .entry(key)
             .or_insert_with(|| translate_words(&p.words, vertex, param_gen));
-        match t {
-            Ok(t) => Ok(Some(t.clone())),
-            Err(e) => unsupported(format!(
-                "{} shader: {e}",
-                if vertex { "vertex" } else { "pixel" }
-            )),
-        }
+        translated(t, vertex)
     }
 
     /// The pipeline workers, started at first use.
