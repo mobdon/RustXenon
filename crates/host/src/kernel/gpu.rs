@@ -465,9 +465,9 @@ impl DrawStats {
             format!(
                 "; GPU ms per {per} (timestamps, {} passes): draw {:.1}, clear {:.1}, resolve {:.1}",
                 t.passes_timed / n,
-                ms(t.gpu_passes[0]),
-                ms(t.gpu_passes[1]),
-                ms(t.gpu_passes[2]),
+                ms(t.gpu_passes[xenon_draw::TIMED_DRAWS]),
+                ms(t.gpu_passes[xenon_draw::TIMED_CLEARS]),
+                ms(t.gpu_passes[xenon_draw::TIMED_DISPATCHES]),
             )
         } else {
             String::new()

@@ -269,7 +269,7 @@ fn colour_and_depth_clears_share_one_pass_d24fs8() {
 /// Draws to (colour, depth), depth only, colour only, then (colour, depth)
 /// again; then a depth resolve. Returns the colour target, the resolved
 /// depth words and the render passes of a second replay.
-fn superset_draws(superset: bool) -> Option<(Vec<u8>, Vec<u8>, u32)> {
+fn superset_draws(superset: bool) -> Option<(Vec<u8>, Vec<u8>, u32, String)> {
     const PRIM_TRI_LIST: u32 = 4;
     let mut d = drawer()?;
     d.superset_passes = superset;
@@ -317,19 +317,23 @@ fn superset_draws(superset: bool) -> Option<(Vec<u8>, Vec<u8>, u32)> {
     let again = run(&mut d, &s, &mut mem);
     let img = d.read_render_target(COLOR_KEY, 0, 0, W, H).unwrap();
     let words = mem.data[DEST as usize..][..(W * H * 4) as usize].to_vec();
-    Some((img, words, again.timings.render_passes))
+    Some((img, words, again.timings.render_passes, d.memory_line()))
 }
 
 /// Draws to fewer targets than the open pass are recorded in it, through
 /// pipelines that leave the other targets alone: the same colour and depth
 /// as a pass per change of targets, in one render pass instead of four.
+/// Both pipelines widened are counted: the depth-only draw's (a colour slot
+/// left unwritten) and the colour-only draw's (a depth left untested).
 #[test]
 fn draws_join_a_pass_on_more_targets() {
-    let Some((img, words, passes)) = superset_draws(true) else {
+    let Some((img, words, passes, memory)) = superset_draws(true) else {
         return;
     };
-    let (want_img, want_words, apart) = superset_draws(false).expect("a drawer");
+    let (want_img, want_words, apart, own_memory) = superset_draws(false).expect("a drawer");
     assert_eq!((passes, apart), (1, 4));
+    assert!(memory.contains(" 2 widened,"), "{memory}");
+    assert!(own_memory.contains(" 0 widened,"), "{own_memory}");
     assert_eq!(img, want_img);
     assert_eq!(words, want_words);
     // Blue on top where no later draw passed the depth test (z 0.3 left).
@@ -1026,7 +1030,10 @@ fn gpu_timestamps_time_each_batch_pass() {
     // The first draw's pass, the resolve's compute pass, and the clears'
     // pass the second draw joins.
     assert!(t.passes_timed >= 3, "{t:?}");
-    assert!(t.gpu_passes[0] > std::time::Duration::ZERO, "{t:?}");
+    assert!(
+        t.gpu_passes[xenon_draw::TIMED_DRAWS] > std::time::Duration::ZERO,
+        "{t:?}"
+    );
     // Timing changes nothing drawn.
     let copy = detiled(&mem, DEST, W, H, W, 4);
     assert_eq!(px(&copy, W, 40, 40), RED);
