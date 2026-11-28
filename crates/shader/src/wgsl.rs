@@ -1873,3 +1873,40 @@ fn vertex_format_decode(f: &VertexFetch) -> Result<(u32, Vec<String>), Error> {
         .collect();
     Ok((words, comps))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The record form reads `Consts` members at hand-written quads; they
+    /// must be where the dynamic form's uniform struct puts them.
+    #[test]
+    fn consts_quads_match_the_prelude_layout() {
+        let end = PRELUDE.find("}\n").expect("Consts ends") + 2;
+        let module = naga::front::wgsl::parse_str(&PRELUDE[..end]).expect("Consts parses");
+        let consts = module
+            .types
+            .iter()
+            .find(|(_, t)| t.name.as_deref() == Some("Consts"))
+            .expect("Consts declared")
+            .1;
+        let naga::TypeInner::Struct { members, .. } = &consts.inner else {
+            panic!("Consts is not a struct");
+        };
+        let offset = |name: &str| {
+            members
+                .iter()
+                .find(|m| m.name.as_deref() == Some(name))
+                .unwrap_or_else(|| panic!("no member {name}"))
+                .offset
+        };
+        let quad = 16;
+        assert_eq!(offset("bool_consts"), BOOL_CONSTS_QUAD * quad);
+        assert_eq!(offset("loop_consts"), LOOP_CONSTS_QUAD * quad);
+        assert_eq!(offset("window_base"), SCALARS_QUAD * quad);
+        assert_eq!(offset("vertex_base"), SCALARS_QUAD * quad + 4);
+        assert_eq!(offset("alpha_ref"), SCALARS_QUAD * quad + 8);
+        assert_eq!(offset("alpha_to_mask"), SCALARS_QUAD * quad + 12);
+        assert_eq!(offset("vf_rebase"), VF_REBASE_QUAD * quad);
+    }
+}
