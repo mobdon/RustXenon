@@ -1350,8 +1350,8 @@ fn colour_write_mask() {
 
 /// RB_COLORCONTROL's alpha test discards the pixels whose oC0 alpha fails
 /// against RB_ALPHA_REF, with blending off (alpha-tested cut-out cards draw
-/// opaque black around their shapes without it), and alpha to mask covers
-/// from alpha 0.5.
+/// opaque black around their shapes without it), and alpha to mask with
+/// every dither offset 2 covers from alpha 0.5.
 #[test]
 fn alpha_test_discards_failing_pixels() {
     let Some(mut d) = drawer() else { return };
@@ -1389,8 +1389,8 @@ fn alpha_test_discards_failing_pixels() {
         (0x0C, false),
         // Less than 0.5: only the alpha 64 one.
         (0x09, true),
-        // Alpha to mask.
-        (0x10, false),
+        // Alpha to mask, offset 2 (threshold 0.5) on every pixel.
+        (0xAA00_0010, false),
     ] {
         let mut s = Stream::default();
         s.setup()
@@ -1415,6 +1415,49 @@ fn alpha_test_discards_failing_pixels() {
             want_solid,
             "colorcontrol {colorcontrol:#x}"
         );
+    }
+}
+
+/// Alpha to mask dithers over each 2x2 quad as Xenia's single-sample
+/// path: pixel (x, y) takes the 2-bit offset at RB_COLORCONTROL bit
+/// 24 + 4 (x & 1) + 2 (y & 1) and covers from alpha 1 - offset / 4.
+#[test]
+fn alpha_to_mask_dithers_each_quad() {
+    let Some(mut d) = drawer() else { return };
+    let mut mem = memory();
+    let colour = [0, 255, 0, 153]; // alpha 0.6
+    mem.write_words(
+        VERTS,
+        &color_verts(&[
+            (0.0, 0.0, 0.0, colour),
+            (32.0, 0.0, 0.0, colour),
+            (0.0, 32.0, 0.0, colour),
+        ]),
+    );
+    // Offsets 3, 1, 0, 2 for quad pixels (0,0), (0,1), (1,0), (1,1):
+    // thresholds 0.25, 0.75, 1 and 0.5.
+    let mut s = Stream::default();
+    s.setup()
+        .resolve(&mut mem, W, H, false, Some((rgba(CLEAR), 0)))
+        .shader(false, &vs_color())
+        .shader(true, &ps_interp())
+        .regs(RB_COLORCONTROL, &[0x8700_0010])
+        .vertex_fetch(0, VERTS, 12)
+        .draw_auto(PRIM_TRI_LIST, 3);
+    let report = run(&mut d, &s, &mut mem);
+    assert_eq!(report.draws, 1, "{report:?}");
+    let img = d.read_render_target(COLOR_KEY, 0, 0, W, H).unwrap();
+    for (x, y, drawn) in [
+        (0, 0, true),
+        (0, 1, false),
+        (1, 0, false),
+        (1, 1, true),
+        // The pattern repeats every 2 pixels.
+        (2, 2, true),
+        (3, 2, false),
+    ] {
+        let want = if drawn { colour } else { CLEAR };
+        assert_eq!(px(&img, W, x, y), want, "pixel ({x}, {y})");
     }
 }
 
