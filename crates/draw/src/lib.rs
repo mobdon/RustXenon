@@ -4130,6 +4130,8 @@ impl Drawer {
         let epoch = self.texture_memo_epoch;
         (self.texture_sets)
             .retain(|_, (_, e, kept, ..)| *e == epoch && kept.load(Ordering::Relaxed));
+        // Its group may be one of those; it cannot bind in the next replay.
+        self.last_texture_set = None;
         self.timings.edges += t.elapsed();
         if !self.watching || done.is_err() {
             self.wrap();
@@ -7432,6 +7434,8 @@ impl Drawer {
         let epoch = self.texture_memo_epoch;
         (self.texture_sets)
             .retain(|_, (_, e, kept, ..)| *e == epoch && kept.load(Ordering::Relaxed));
+        // It may hold an evicted view; the next draw looks its set up.
+        self.last_texture_set = None;
         (self.texture_groups).retain(|(_, slots), _| !slots.iter().any(|(v, _)| gone.contains(v)));
     }
 
