@@ -417,7 +417,25 @@ fn mem_write_into_a_texture_is_sampled_by_later_draws() {
     let Some(mut d) = drawer() else { return };
     let mut mem = memory();
     let fetch = green_texture_quad(&mut mem);
-    // The same texture in red, as the words MEM_WRITE (endian 0) stores.
+    let mut s = Stream::default();
+    s.setup()
+        .shader(false, &vs_uv())
+        .shader(true, &ps_texture(1))
+        .regs(SHADER_CONSTANT_FETCH + 6, &fetch)
+        .vertex_fetch(0, VERTS + 0x100, 20)
+        .draw_auto(PRIM_QUAD_LIST, 4);
+    s.0.extend(red_texture_mem_write());
+    s.draw_auto(PRIM_QUAD_LIST, 4);
+    let report = run(&mut d, &s, &mut mem);
+    assert_eq!(report.draws, 2, "{report:?}");
+    assert!(report.unsupported.is_empty(), "{report:?}");
+    let img = d.read_render_target(COLOR_KEY, 0, 0, W, H).unwrap();
+    assert_eq!(px(&img, W, 40, 40), RED);
+}
+
+/// A MEM_WRITE packet storing the texture at TEXTURE in red, as the words
+/// MEM_WRITE (endian 0) stores.
+fn red_texture_mem_write() -> Vec<u32> {
     let linear: Vec<u8> = (0..W * H).flat_map(|_| RED).collect();
     let mut tiled = tile::tile_2d(&linear, W, H, W, 4).unwrap();
     endian::swap_in_place(&mut tiled, xenon_texture::Endian::K8in32);
@@ -427,21 +445,32 @@ fn mem_write_into_a_texture_is_sampled_by_later_draws() {
             .chunks(4)
             .map(|b| u32::from_le_bytes(b.try_into().unwrap())),
     );
+    xenon_gpu::pm4::build::type3(xenon_gpu::pm4::PM4_MEM_WRITE, &packet)
+}
+
+/// A draw with the last draw's texture set binds it without a lookup, but
+/// not once a guest write has invalidated it: that draw samples the new
+/// texels.
+#[test]
+fn last_texture_set_binds_again_until_a_write() {
+    let Some(mut d) = drawer() else { return };
+    let mut mem = memory();
+    let fetch = green_texture_quad(&mut mem);
     let mut s = Stream::default();
     s.setup()
         .shader(false, &vs_uv())
         .shader(true, &ps_texture(1))
         .regs(SHADER_CONSTANT_FETCH + 6, &fetch)
         .vertex_fetch(0, VERTS + 0x100, 20)
+        .draw_auto(PRIM_QUAD_LIST, 4)
         .draw_auto(PRIM_QUAD_LIST, 4);
-    s.0.extend(xenon_gpu::pm4::build::type3(
-        xenon_gpu::pm4::PM4_MEM_WRITE,
-        &packet,
-    ));
+    s.0.extend(red_texture_mem_write());
     s.draw_auto(PRIM_QUAD_LIST, 4);
     let report = run(&mut d, &s, &mut mem);
-    assert_eq!(report.draws, 2, "{report:?}");
+    assert_eq!(report.draws, 3, "{report:?}");
     assert!(report.unsupported.is_empty(), "{report:?}");
+    // Only the second draw: the third's set lost its kept flag.
+    assert_eq!(report.timings.texture_sets_repeated, 1, "{report:?}");
     let img = d.read_render_target(COLOR_KEY, 0, 0, W, H).unwrap();
     assert_eq!(px(&img, W, 40, 40), RED);
 }
