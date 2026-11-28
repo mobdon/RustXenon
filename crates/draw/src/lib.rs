@@ -2871,7 +2871,8 @@ fn record_words(
     index: (u64, u64),
     floats: [(u64, u64); 2],
 ) -> [u32; RECORD_WORDS] {
-    let (word, quad) = (|o: u64| (o / 4) as u32, |o: u64| (o / 16) as u32);
+    let quad_bytes = u64::from(QUAD_BYTES);
+    let (word, quad) = (|o: u64| (o / 4) as u32, |o: u64| (o / quad_bytes) as u32);
     let mut r = [0; RECORD_WORDS];
     r[..epi.len()].copy_from_slice(epi);
     r[epi.len()..].copy_from_slice(&[
@@ -2885,6 +2886,23 @@ fn record_words(
         0,
     ]);
     r
+}
+
+/// Bytes in a quad: the record form ([`Group0::Record`]) addresses parts in
+/// quads, so every part must start on one.
+const QUAD_BYTES: u32 = 16;
+
+/// Alignment of each part staged in the arena: the device's dynamic offset
+/// alignments, and at least a quad. A driver may report 4 for both offset
+/// alignments, which the dynamic form accepts but the record form's quad
+/// addresses cannot express.
+fn arena_align(limits: &wgpu::Limits) -> u64 {
+    u64::from(
+        limits
+            .min_uniform_buffer_offset_alignment
+            .max(limits.min_storage_buffer_offset_alignment)
+            .max(QUAD_BYTES),
+    )
 }
 
 /// The form of group 0 a device's draws read ([`Group0`]): the record,
@@ -3622,11 +3640,7 @@ impl Drawer {
             pre: None,
             resolve_pending: false,
             window_scratch: WindowScratch::default(),
-            arena_align: u64::from(
-                limits
-                    .min_uniform_buffer_offset_alignment
-                    .max(limits.min_storage_buffer_offset_alignment),
-            ),
+            arena_align: arena_align(&limits),
             max_buffer: limits.max_buffer_size,
             zero_texture,
             zero_sampler,
@@ -8469,7 +8483,7 @@ impl Drawer {
         }
         // The record form's shaders find the record by instance index.
         let instances = if record_form {
-            let at = (epilogue_slice.0 / 16) as u32;
+            let at = (epilogue_slice.0 / u64::from(QUAD_BYTES)) as u32;
             at..at + 1
         } else {
             0..1
@@ -11146,6 +11160,18 @@ mod tests {
         assert!(p.contains("out.pos = xe_epilogue(o_pos);\n    out.o2 = o_interp[2];"));
         assert!(p.contains("fn xe_epilogue"));
         assert!(patch_vertex_wgsl("nothing", 0, Group0::Dynamic).is_err());
+    }
+
+    #[test]
+    fn arena_parts_start_on_a_quad() {
+        let limits = |uniform, storage| wgpu::Limits {
+            min_uniform_buffer_offset_alignment: uniform,
+            min_storage_buffer_offset_alignment: storage,
+            ..Default::default()
+        };
+        assert_eq!(arena_align(&limits(4, 4)), 16);
+        assert_eq!(arena_align(&limits(64, 16)), 64);
+        assert_eq!(arena_align(&limits(4, 256)), 256);
     }
 
     #[test]
