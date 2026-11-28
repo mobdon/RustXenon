@@ -185,7 +185,14 @@ pub const DEPTH_STORE: &str = "    out.depth = clamp(o_depth.x, 0.0, 1.0);\n";
 
 /// Control-flow steps a single invocation may take before the program is cut
 /// short, so a broken loop cannot hang the GPU.
-pub const WATCHDOG_STEPS: u32 = 65536;
+///
+/// Why this value: a runaway loop runs every pixel of a draw to the limit,
+/// and Windows resets the GPU when one submission runs over 2 s. At 65536
+/// a single full-screen pass at 1280x720 was about 6e10 steps, enough for
+/// the timeout; 4096 keeps it near 4e9 even at drawing scale 2. A real
+/// program stays far below: no loop runs over 255 times (8-bit count), and
+/// a 255-pass loop of a dozen control-flow steps is about 3000.
+pub const WATCHDOG_STEPS: u32 = 4096;
 
 /// Number of temporary registers addressable by a program (6-bit fields).
 pub const TEMP_REGISTERS: u32 = 64;

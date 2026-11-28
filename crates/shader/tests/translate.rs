@@ -8,6 +8,7 @@ use xenon_shader::asm::*;
 use xenon_shader::ucode::*;
 use xenon_shader::{
     translate, translate_with, Error, ParamGen, ParamGenPrimitive, ShaderStage, VertexFetchReach,
+    WATCHDOG_STEPS,
 };
 
 use ShaderStage::{Pixel, Vertex};
@@ -577,7 +578,7 @@ fn loop_with_loop_constant_and_relative_registers() {
         "loop_al[d] += extractBits(bitcast<i32>(consts.loop_consts[0u][3u]), 16u, 8u);",
     );
     has(&t, "r[u32(4 + al()) & 63u].x = vr.x;");
-    has(&t, "steps >= 65536u");
+    has(&t, &format!("steps >= {WATCHDOG_STEPS}u"));
     // A repeat loop keeps the enclosing aL.
     let cf = [
         CfInstr::LoopStart {
@@ -1317,4 +1318,48 @@ fn vertex_fetch_reach_mini_after_a_skippable_full() {
         t.info.vertex_fetch_reach,
         [reach(1, 4, true, 0, 1), reach(2, 4, true, 0, 4)]
     );
+}
+
+/// Steps a runaway loop may take over one draw before Windows' 2 s GPU
+/// timeout is at risk: about 2^34 control-flow steps, well under what a
+/// current GPU runs in 2 s even with a texture fetch per step.
+const RUNAWAY_DRAW_STEP_BUDGET: u64 = 1 << 34;
+
+/// Pixels of a full-screen pass at 1280x720 and drawing scale 2.
+const FULL_SCREEN_PIXELS_AT_SCALE_2: u64 = 2560 * 1440;
+
+/// Longest real loop: an 8-bit count of 255 passes, a dozen steps each.
+const LONGEST_REAL_LOOP_STEPS: u32 = 255 * 12;
+
+#[test]
+fn watchdog_keeps_a_runaway_full_screen_pass_under_the_gpu_timeout() {
+    // A long drive hit a GPU reset; at 65536 steps one runaway full-screen
+    // pass was 2.4e11 steps, over the budget.
+    let runaway = u64::from(WATCHDOG_STEPS) * FULL_SCREEN_PIXELS_AT_SCALE_2;
+    assert!(
+        runaway <= RUNAWAY_DRAW_STEP_BUDGET,
+        "{runaway} steps per runaway full-screen pass"
+    );
+    assert!(WATCHDOG_STEPS > LONGEST_REAL_LOOP_STEPS);
+}
+
+#[test]
+fn a_backward_jump_that_always_loops_is_cut_by_the_watchdog() {
+    // exec; jump back to 0 whenever b0 holds (a bad constant never clears it).
+    let cf = [
+        exec(0, 1, false),
+        CfInstr::CondJmp {
+            address: 0,
+            cond: BranchCond::Bool {
+                index: 0,
+                value: true,
+            },
+            direction: true,
+        },
+        exec(1, 1, true),
+    ];
+    let words = assemble(&cf, &[alu(mov(1, mask("x"), r(1))), alu(export(0, r(1)))]);
+    let t = ok(&words, Pixel);
+    has(&t, &format!("steps >= {WATCHDOG_STEPS}u"));
+    has(&t, "pc = 0u;");
 }
