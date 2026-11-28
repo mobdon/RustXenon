@@ -134,7 +134,7 @@ pub fn {name}(rt: &Runtime, c: &mut Context) {{"
         arms(&mut s, &parts[0]);
         let _ = writeln!(s, "            _ => {{ rt.call(c, pc); return; }}");
         let _ = writeln!(s, "        }}\n    }}\n}}");
-        return s;
+        return promote(&s);
     }
     // Parts leave through `next`: another part's address, or u32::MAX for a
     // guest return (every `return;` in translated code).
@@ -154,8 +154,10 @@ pub fn {name}(rt: &Runtime, c: &mut Context) {{"
         );
     }
     let _ = writeln!(s, "            _ => return,\n        }}\n    }}\n}}");
+    let mut out = s;
     for (k, p) in parts.iter().enumerate() {
         let (a, b) = range(p);
+        let mut s = String::new();
         let _ = writeln!(
             s,
             "#[allow(unused_mut, unused_variables, unreachable_code, unused_braces, clippy::all)]
@@ -170,6 +172,260 @@ fn {name}_p{k}(rt: &Runtime, c: &mut Context, next: &mut u32) {{"
         );
         let _ = writeln!(s, "            _ => {{ rt.call(c, pc); return; }}");
         let _ = writeln!(s, "        }}\n    }}\n}}");
+        out.push_str(&promote(&s));
     }
-    s
+    out
+}
+
+/// Marks a Rust function [`promote`] rewrote (counted by codegen).
+pub const PROMOTED: &str = "// guest registers in locals\n";
+
+/// A guest register as the translator spells it: `c.r[N]`, `c.f[N]`,
+/// `c.v[N]`, `c.lr` or `c.ctr` (the only spellings it uses).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Reg {
+    R(u32),
+    F(u32),
+    V(u32),
+    Lr,
+    Ctr,
+}
+
+impl Reg {
+    fn field(self) -> String {
+        match self {
+            Reg::R(n) => format!("c.r[{n}]"),
+            Reg::F(n) => format!("c.f[{n}]"),
+            Reg::V(n) => format!("c.v[{n}]"),
+            Reg::Lr => "c.lr".into(),
+            Reg::Ctr => "c.ctr".into(),
+        }
+    }
+    fn local(self) -> String {
+        match self {
+            Reg::R(n) => format!("pr{n}"),
+            Reg::F(n) => format!("pf{n}"),
+            Reg::V(n) => format!("pv{n}"),
+            Reg::Lr => "plr".into(),
+            Reg::Ctr => "pctr".into(),
+        }
+    }
+}
+
+fn ident(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// One token of a generated body that [`promote`] cares about.
+enum Tok {
+    Reg(Reg),
+    /// `rt.call(c, ` that is followed by `return` (a tail call).
+    Call,
+    /// `return;` or (in [`function`]'s end arm) `return,`.
+    Return,
+    /// `rt.trap(c`, `rt.syscall(c` or `rt.unknown(c`: these never return.
+    Stop,
+}
+
+/// The token at `s[i..]` and its length, `Err` for a use of `c` the pass
+/// cannot rewrite, `Ok(None)` for anything else.
+fn token(s: &str, i: usize) -> Result<Option<(Tok, usize)>, ()> {
+    let b = s.as_bytes();
+    if i > 0 && (ident(b[i - 1]) || b[i - 1] == b'.') {
+        return Ok(None);
+    }
+    let rest = &s[i..];
+    if rest.starts_with("return")
+        && !rest[6..].starts_with(|ch: char| ch.is_ascii_alphanumeric() || ch == '_')
+    {
+        return Ok(Some((Tok::Return, 6)));
+    }
+    for stop in ["rt.trap(c,", "rt.syscall(c,", "rt.unknown(c,"] {
+        if rest.starts_with(stop) {
+            return Ok(Some((Tok::Stop, stop.len())));
+        }
+    }
+    if rest.starts_with("rt.call(c, ") {
+        return Ok(Some((Tok::Call, "rt.call(c, ".len())));
+    }
+    if !rest.starts_with('c') || rest.len() > 1 && ident(b[i + 1]) {
+        return Ok(None);
+    }
+    // A bare `c`: only field accesses are allowed.
+    let Some(f) = rest.strip_prefix("c.") else {
+        return Err(());
+    };
+    let n = f.bytes().take_while(|&x| ident(x)).count();
+    let (name, after) = f.split_at(n);
+    let reg = match name {
+        "lr" => Reg::Lr,
+        "ctr" => Reg::Ctr,
+        "r" | "f" | "v" => {
+            let digits = after
+                .strip_prefix('[')
+                .map(|a| a.bytes().take_while(u8::is_ascii_digit).count())
+                .unwrap_or(0);
+            if digits == 0 || after.as_bytes()[1 + digits] != b']' {
+                return Err(());
+            }
+            let k: u32 = after[1..1 + digits].parse().unwrap();
+            let len = 2 + n + digits + 2;
+            let r = match name {
+                "r" => Reg::R(k),
+                "f" => Reg::F(k),
+                _ => Reg::V(k),
+            };
+            return Ok(Some((Tok::Reg(r), len)));
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some((Tok::Reg(reg), 2 + n)))
+}
+
+/// Whether the tail call at `s[i..]` (just after `rt.call(c, `) returns
+/// right away: `t); } return;` closing a `{ let t: u32 = ..; ` block, or
+/// `x); return;`.
+fn tail_call(s: &str, at: usize, i: usize) -> bool {
+    let Some(close) = s[i..].find(");") else {
+        return false;
+    };
+    let rest = s[i + close + 2..].trim_start();
+    if rest.starts_with("return;") {
+        return true;
+    }
+    let Some(rest) = rest.strip_prefix('}') else {
+        return false;
+    };
+    // The brace must close the `{ let t: u32 = ..;` that holds the call.
+    let line = &s[s[..at].rfind('\n').map_or(0, |n| n + 1)..at];
+    let Some(open) = line.rfind("{ let t: u32 = ") else {
+        return false;
+    };
+    !line[open + 1..].contains(['{', '}']) && rest.trim_start().starts_with("return;")
+}
+
+/// Keeps the guest registers one emitted Rust function uses in locals
+/// (`pr3`, `pf1`, `pv5`, `plr`, `pctr`) instead of the context, so the
+/// host compiler can hold them in its own registers. Only for functions
+/// that make no call that returns into them (leaves: every `rt.call` is a
+/// tail call): the locals are loaded at entry and stored back before each
+/// tail call and each return. Paths that stop the thread (`rt.trap` and
+/// friends, bounds-check panics) store nothing: nothing reads a stopped
+/// context. Anything else returns `f` unchanged.
+pub fn promote(f: &str) -> String {
+    let Some(open) = f.find(") {\n").map(|i| i + 4) else {
+        return f.into();
+    };
+    let body = &f[open..];
+    let mut regs = std::collections::BTreeSet::new();
+    let mut toks = Vec::new();
+    let mut i = 0;
+    while i < body.len() {
+        match token(body, i) {
+            Err(()) => return f.into(),
+            Ok(None) => i += body[i..].chars().next().map_or(1, char::len_utf8),
+            Ok(Some((t, n))) => {
+                match t {
+                    Tok::Reg(r) => {
+                        regs.insert(r);
+                    }
+                    Tok::Call if !tail_call(body, i, i + n) => return f.into(),
+                    _ => {}
+                }
+                toks.push((i, n, t));
+                i += n;
+            }
+        }
+    }
+    if regs.is_empty() {
+        return f.into();
+    }
+    let store: String = regs
+        .iter()
+        .map(|r| format!("{} = {}; ", r.field(), r.local()))
+        .collect();
+    let mut out = f[..open].replacen(
+        "#[allow(unused_mut,",
+        "#[allow(dead_code, unused_assignments, unused_mut,",
+        1,
+    );
+    out.push_str(PROMOTED);
+    for r in &regs {
+        let _ = writeln!(out, "    let mut {} = {};", r.local(), r.field());
+    }
+    let mut last = 0;
+    let mut after_call = false;
+    for (i, n, t) in toks {
+        out.push_str(&body[last..i]);
+        last = i + n;
+        match t {
+            Tok::Reg(r) => out.push_str(&r.local()),
+            Tok::Call => {
+                out.push_str(&store);
+                out.push_str(&body[i..i + n]);
+                after_call = true;
+            }
+            Tok::Return if after_call => {
+                out.push_str("return");
+                after_call = false;
+            }
+            Tok::Return => {
+                // `return;` or `return,`: a block in the same place.
+                let end = body.as_bytes()[i + n];
+                out.push_str(&format!("{{ {store}return; }}"));
+                if end == b';' {
+                    last += 1;
+                }
+            }
+            Tok::Stop => out.push_str(&body[i..i + n]),
+        }
+    }
+    out.push_str(&body[last..]);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Registers appear only in the entry loads and the stores before each
+    /// tail call and return; a function with a returning call is left as is.
+    #[test]
+    fn promote_keeps_registers_in_locals_of_leaves_only() {
+        // li r3,1; cmpwi r3,0; beq +8 (to blr); addi r4,r3,2; stfd f1,0(r4);
+        // blr; b 0x82100000 is not reached: a leaf with a return and a
+        // fallback tail call.
+        let words = [
+            0x3860_0001,
+            0x2C03_0000,
+            0x4182_000C,
+            0x3883_0002,
+            0xD824_0000,
+            0x4E80_0020,
+        ];
+        let f = block_function("f", 0x8200_0000, &words, &[], 4000);
+        assert!(f.contains(PROMOTED), "{f}");
+        let store = "c.r[3] = pr3; c.r[4] = pr4; c.f[1] = pf1; ";
+        let mut rest = f.split_once(PROMOTED).unwrap().1.to_string();
+        for l in [
+            "let mut pf1 = c.f[1];",
+            "let mut pr3 = c.r[3];",
+            "let mut pr4 = c.r[4];",
+        ] {
+            assert!(rest.contains(l), "{l}: {f}");
+            rest = rest.replacen(l, "", 1);
+        }
+        assert!(rest.contains(&format!("{store}rt.call(c, ")), "{f}");
+        assert!(rest.contains(&format!("{{ {store}return; }}")), "{f}");
+        let rest = rest.replace(store, "");
+        for reg in ["c.r[", "c.f[", "c.v["] {
+            assert!(!rest.contains(reg), "{reg} left: {f}");
+        }
+        // bl 0x82100000; blr: the call returns here, so nothing changes.
+        let g = block_function("g", 0x8200_0000, &[0x4810_0001, 0x4E80_0020], &[], 4000);
+        assert!(!g.contains(PROMOTED), "{g}");
+        // lmw indexes registers at run time.
+        let h = block_function("h", 0x8200_0000, &[0xBBA1_FFF4, 0x4E80_0020], &[], 4000);
+        assert!(!h.contains(PROMOTED), "{h}");
+    }
 }

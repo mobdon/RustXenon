@@ -58,3 +58,7 @@ fn a_jump_into_the_middle_of_a_block_reports_it() {
     c.r[3] = (START + 12) as u64;
     table(&rt(), &mut c);
 }
+
+/// Every part of these leaf functions keeps registers in locals, so the
+/// tests above cover locals stored and reloaded at part boundaries.
+const _: () = assert!(PROMOTED_PARTS >= 4);
