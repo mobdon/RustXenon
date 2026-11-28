@@ -13,8 +13,8 @@
 //! [window]
 //! width = 1280
 //! height = 720
-//! fullscreen = false
-//! refresh = 60
+//! fullscreen = false # borderless; the monitor keeps its refresh
+//! refresh = 60       # the game's frame rate; only 60 for now
 //! [draw]
 //! aniso = 16
 //! force_linear = false
@@ -30,12 +30,17 @@
 use std::path::{Path, PathBuf};
 use toml::{Table, Value};
 
+/// The only frame rate the game runs at for now: the guest's vertical blank.
+pub const FRAME_RATE: u32 = 60;
+
 /// The window and drawer values one file sets; `None` where it says nothing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Layer {
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub fullscreen: Option<bool>,
+    /// The frame rate the game aims for (`[window] refresh`); see
+    /// [`Layer::frame_rate`].
     pub refresh: Option<u32>,
     pub aniso: Option<u32>,
     pub force_linear: Option<bool>,
@@ -63,8 +68,20 @@ impl Layer {
             width: self.width.unwrap_or(d.width),
             height: self.height.unwrap_or(d.height),
             fullscreen: self.fullscreen.unwrap_or(d.fullscreen),
-            refresh: self.refresh.unwrap_or(d.refresh),
         }
+    }
+
+    /// The frame rate the game runs at, and a warning when the file asks for
+    /// one it cannot have yet. The guest's clock is its 60 Hz vertical blank,
+    /// so only [`FRAME_RATE`] works until faster rates are built; the monitor
+    /// keeps its own refresh either way.
+    pub fn frame_rate(&self) -> (u32, Option<String>) {
+        let warn = self.refresh.filter(|&r| r != FRAME_RATE).map(|r| {
+            format!(
+                "[window] refresh = {r}: only {FRAME_RATE} works for now; running at {FRAME_RATE}"
+            )
+        });
+        (FRAME_RATE, warn)
     }
 
     /// The drawer's environment variables to set from these values: only
@@ -292,6 +309,24 @@ mod tests {
         assert_eq!(parse("x", "[window\nwidth = ", &mut w), Run::default());
         assert_eq!(w.len(), 1);
         assert_eq!(parse("x", "", &mut w), Run::default());
+    }
+
+    #[test]
+    fn only_sixty_frames_a_second_for_now() {
+        let at = |refresh| {
+            Layer {
+                refresh,
+                ..Layer::default()
+            }
+            .frame_rate()
+        };
+        assert_eq!(at(None), (FRAME_RATE, None));
+        assert_eq!(at(Some(60)), (60, None));
+        for asked in [120, 165] {
+            let (rate, warn) = at(Some(asked));
+            assert_eq!(rate, 60, "{asked}");
+            assert!(warn.is_some_and(|w| w.contains(&asked.to_string())));
+        }
     }
 
     #[test]
