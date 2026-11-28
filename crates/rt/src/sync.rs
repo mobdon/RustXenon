@@ -10,12 +10,95 @@ use std::sync::{Condvar, Mutex, MutexGuard};
 use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
 
-/// Threads inside [`wait_any`], and a generation bumped (with a wake) each
-/// time an object may have become signalled while there are any. Waits for
-/// several objects sleep on this instead of polling, because a short sleep
-/// lasts about 1 ms on Windows and made every such wait wake that late.
-static ANY_WAITERS: AtomicUsize = AtomicUsize::new(0);
-static ANY: (Mutex<u64>, Condvar) = (Mutex::new(0), Condvar::new());
+/// A place threads sleep until some state they poll may have changed.
+/// Counts the threads inside [`WakeChannel::wait`], and keeps a generation
+/// bumped (with a wake) each time [`WakeChannel::signal`] runs while there
+/// are any, so a signal costs one atomic load when nobody waits.
+///
+/// Waiters sleep here instead of polling, because a short sleep lasts
+/// about 1 ms on Windows and made every such wait wake that late. Each
+/// kind of wait that only some signals can end gets its own channel, so
+/// the others neither pay for nor are woken by its signals.
+pub struct WakeChannel {
+    waiters: AtomicUsize,
+    generation: (Mutex<u64>, Condvar),
+}
+
+impl Default for WakeChannel {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WakeChannel {
+    /// A channel nobody waits on yet.
+    pub const fn new() -> Self {
+        Self {
+            waiters: AtomicUsize::new(0),
+            generation: (Mutex::new(0), Condvar::new()),
+        }
+    }
+
+    /// Wakes the threads in [`WakeChannel::wait`]. Call after a state
+    /// change that may end a wait, with the state's own lock released.
+    pub fn signal(&self) {
+        if self.waiters.load(Ordering::SeqCst) > 0 {
+            *self.generation.0.lock().unwrap() += 1;
+            self.generation.1.notify_all();
+        }
+    }
+
+    /// How many signals found a waiter here so far.
+    pub fn signals(&self) -> u64 {
+        *self.generation.0.lock().unwrap()
+    }
+
+    /// Calls `ready` until it gives a value or `timeout` runs out, sleeping
+    /// between calls until a signal here. `ready` must not block.
+    ///
+    /// No wake is lost: this thread counts itself in before it reads the
+    /// generation, and reads the generation before it calls `ready`, so a
+    /// signal after `ready` looked changes the generation and the wait
+    /// below returns at once.
+    pub fn wait<T>(
+        &self,
+        timeout: Option<Duration>,
+        mut ready: impl FnMut() -> Option<T>,
+    ) -> Option<T> {
+        struct Leave<'a>(&'a AtomicUsize);
+        impl Drop for Leave<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        let deadline = timeout.map(|t| Instant::now() + t);
+        self.waiters.fetch_add(1, Ordering::SeqCst);
+        let _leave = Leave(&self.waiters);
+        let mut seen = *self.generation.0.lock().unwrap();
+        loop {
+            if let Some(v) = ready() {
+                return Some(v);
+            }
+            // Capped, so a state change made without a signal is still seen.
+            let mut nap = Duration::from_millis(1);
+            if let Some(d) = deadline {
+                let now = Instant::now();
+                if now >= d {
+                    return None;
+                }
+                nap = nap.min(d - now);
+            }
+            let mut g = self.generation.0.lock().unwrap();
+            if *g == seen {
+                g = self.generation.1.wait_timeout(g, nap).unwrap().0;
+            }
+            seen = *g;
+        }
+    }
+}
+
+/// The channel for waits on several guest objects at once.
+static ANY: WakeChannel = WakeChannel::new();
 
 /// Wakes [`wait_any`] callers. Call after an object's state change that may
 /// satisfy a wait, with the object's own lock released. Costs one atomic
@@ -23,50 +106,14 @@ static ANY: (Mutex<u64>, Condvar) = (Mutex::new(0), Condvar::new());
 /// call it, since guest critical sections are never in such a wait; mutant
 /// releases call it themselves.
 pub fn signal_any() {
-    if ANY_WAITERS.load(Ordering::SeqCst) > 0 {
-        *ANY.0.lock().unwrap() += 1;
-        ANY.1.notify_all();
-    }
+    ANY.signal();
 }
 
 /// Calls `ready` until it gives a value or `timeout` runs out, sleeping
 /// between calls until some object here is signalled. `ready` must not
-/// block (take objects with a zero timeout).
-///
-/// No wake is lost: this thread counts itself in before it reads the
-/// generation, and reads the generation before it calls `ready`, so a
-/// signal after `ready` looked changes the generation and the wait below
-/// returns at once.
-pub fn wait_any<T>(timeout: Option<Duration>, mut ready: impl FnMut() -> Option<T>) -> Option<T> {
-    struct Leave;
-    impl Drop for Leave {
-        fn drop(&mut self) {
-            ANY_WAITERS.fetch_sub(1, Ordering::SeqCst);
-        }
-    }
-    let deadline = timeout.map(|t| Instant::now() + t);
-    ANY_WAITERS.fetch_add(1, Ordering::SeqCst);
-    let _leave = Leave;
-    let mut seen = *ANY.0.lock().unwrap();
-    loop {
-        if let Some(v) = ready() {
-            return Some(v);
-        }
-        // Capped, so a state change made without signal_any is still seen.
-        let mut nap = Duration::from_millis(1);
-        if let Some(d) = deadline {
-            let now = Instant::now();
-            if now >= d {
-                return None;
-            }
-            nap = nap.min(d - now);
-        }
-        let mut g = ANY.0.lock().unwrap();
-        if *g == seen {
-            g = ANY.1.wait_timeout(g, nap).unwrap().0;
-        }
-        seen = *g;
-    }
+/// block (take objects with a zero timeout). See [`WakeChannel::wait`].
+pub fn wait_any<T>(timeout: Option<Duration>, ready: impl FnMut() -> Option<T>) -> Option<T> {
+    ANY.wait(timeout, ready)
 }
 
 /// Waits on `cv` until `ready` holds or the timeout runs out. Returns the
@@ -344,11 +391,11 @@ mod tests {
     #[test]
     fn set_and_release_bump_the_generation_while_someone_waits() {
         let bumps = |f: &dyn Fn()| {
-            ANY_WAITERS.fetch_add(1, Ordering::SeqCst);
-            let before = *ANY.0.lock().unwrap();
+            ANY.waiters.fetch_add(1, Ordering::SeqCst);
+            let before = ANY.signals();
             f();
-            let after = *ANY.0.lock().unwrap();
-            ANY_WAITERS.fetch_sub(1, Ordering::SeqCst);
+            let after = ANY.signals();
+            ANY.waiters.fetch_sub(1, Ordering::SeqCst);
             after > before
         };
         let e = Event::new(true, false);
