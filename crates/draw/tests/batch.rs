@@ -115,9 +115,9 @@ fn resolve_sees_batched_draws() {
     // The copy and clears go into the batch with the draws.
     assert_eq!(t.submits_by_site[..3], [0, 0, 0], "{t:?}");
     // The resolve ends the first draw's pass; its clears share a pass on
-    // the colour and depth targets, and the draw after them (no depth)
-    // begins another.
-    assert_eq!(t.render_passes, 3, "{t:?}");
+    // the colour and depth targets, which the draw after them (no depth)
+    // joins.
+    assert_eq!(t.render_passes, 2, "{t:?}");
     assert!(t.queue <= t.submit, "{t:?}");
     let copy = detiled(&mem, DEST, W, H, W, 4);
     assert_eq!(px(&copy, W, 40, 40), RED);
@@ -127,8 +127,8 @@ fn resolve_sees_batched_draws() {
 }
 
 /// Each batch pass ends once and counts why: the resolve ends the first
-/// draw pass, the clears the resolve's compute pass, the draw after them
-/// (to fewer targets) the clears' pass, the replay's flush the last.
+/// draw pass, the clears the resolve's compute pass, the replay's flush
+/// the clears' pass, which the draw after them (to fewer targets) joins.
 #[test]
 fn pass_ends_count_why_each_draw_pass_ended() {
     let Some(mut d) = drawer() else { return };
@@ -155,7 +155,7 @@ fn pass_ends_count_why_each_draw_pass_ended() {
     assert_eq!(t.pass_ends.iter().sum::<u32>(), passes, "{t:?}");
     assert_eq!(
         (end("resolve"), end("clear"), end("key"), end("flush")),
-        (1, 1, 1, 1),
+        (1, 1, 0, 1),
         "{t:?}"
     );
     assert_eq!(t.compute_passes, 1, "{t:?}");
@@ -260,6 +260,78 @@ fn colour_and_depth_clears_share_one_pass_d24s8() {
 #[test]
 fn colour_and_depth_clears_share_one_pass_d24fs8() {
     clears_share_one_pass(DEPTH_BASE | (1 << 16));
+}
+
+/// Draws to (colour, depth), depth only, colour only, then (colour, depth)
+/// again; then a depth resolve. Returns the colour target, the resolved
+/// depth words and the render passes of a second replay.
+fn superset_draws(superset: bool) -> Option<(Vec<u8>, Vec<u8>, u32)> {
+    const PRIM_TRI_LIST: u32 = 4;
+    let mut d = drawer()?;
+    d.superset_passes = superset;
+    let mut mem = memory();
+    let tri = |x1: f32, y1: f32, z: f32, c| [(0.0, 0.0, z, c), (x1, 0.0, z, c), (0.0, y1, z, c)];
+    let verts: Vec<_> = [
+        tri(128.0, 128.0, 0.5, RED),
+        tri(64.0, 64.0, 0.3, RED),
+        tri(128.0, 32.0, 0.9, BLUE),
+        tri(128.0, 128.0, 0.4, GREEN),
+    ]
+    .concat();
+    mem.write_words(VERTS, &color_verts(&verts));
+    let always_write = 2 | 4 | (7 << 4);
+    let less = 2 | (1 << 4);
+    let mut s = Stream::default();
+    s.setup()
+        .regs(RB_DEPTH_INFO, &[DEPTH_BASE])
+        .shader(false, &vs_color())
+        .shader(true, &ps_interp())
+        .regs(RB_DEPTHCONTROL, &[always_write])
+        .vertex_fetch(0, VERTS, 12)
+        .draw_auto(PRIM_TRI_LIST, 3)
+        .regs(RB_COLOR_MASK, &[0])
+        .vertex_fetch(0, VERTS + 48, 12)
+        .draw_auto(PRIM_TRI_LIST, 3)
+        .regs(RB_COLOR_MASK, &[0xF])
+        .regs(RB_DEPTHCONTROL, &[0])
+        .vertex_fetch(0, VERTS + 96, 12)
+        .draw_auto(PRIM_TRI_LIST, 3)
+        .regs(RB_DEPTHCONTROL, &[less])
+        .vertex_fetch(0, VERTS + 144, 12)
+        .draw_auto(PRIM_TRI_LIST, 3)
+        .regs(RB_DEPTHCONTROL, &[0])
+        .resolve_with(
+            &mut mem,
+            (W, H),
+            4 | COPY_RAW,
+            (DEST, W | (H << 16), dest_info(6, 0, false)),
+            [0; 3],
+        );
+    let first = run(&mut d, &s, &mut mem);
+    assert_eq!(first.draws, 4, "{first:?}");
+    assert!(first.unsupported.is_empty(), "{first:?}");
+    let again = run(&mut d, &s, &mut mem);
+    let img = d.read_render_target(COLOR_KEY, 0, 0, W, H).unwrap();
+    let words = mem.data[DEST as usize..][..(W * H * 4) as usize].to_vec();
+    Some((img, words, again.timings.render_passes))
+}
+
+/// Draws to fewer targets than the open pass are recorded in it, through
+/// pipelines that leave the other targets alone: the same colour and depth
+/// as a pass per change of targets, in one render pass instead of four.
+#[test]
+fn draws_join_a_pass_on_more_targets() {
+    let Some((img, words, passes)) = superset_draws(true) else {
+        return;
+    };
+    let (want_img, want_words, apart) = superset_draws(false).expect("a drawer");
+    assert_eq!((passes, apart), (1, 4));
+    assert_eq!(img, want_img);
+    assert_eq!(words, want_words);
+    // Blue on top where no later draw passed the depth test (z 0.3 left).
+    assert_eq!(px(&img, W, 8, 8), BLUE);
+    assert_eq!(px(&img, W, 8, 48), RED);
+    assert_eq!(px(&img, W, 48, 48), GREEN);
 }
 
 /// A texture read again after a resolve rewrote its guest memory shows the
@@ -947,8 +1019,9 @@ fn gpu_timestamps_time_each_batch_pass() {
     let report = run(&mut d, &s, &mut mem);
     let t = &report.timings;
     eprintln!("{:?} over {} passes", t.gpu_passes, t.passes_timed);
-    // Two draw passes, the resolve copy and its clear at least.
-    assert!(t.passes_timed >= 4, "{t:?}");
+    // The first draw's pass, the resolve's compute pass, and the clears'
+    // pass the second draw joins.
+    assert!(t.passes_timed >= 3, "{t:?}");
     assert!(t.gpu_passes[0] > std::time::Duration::ZERO, "{t:?}");
     // Timing changes nothing drawn.
     let copy = detiled(&mem, DEST, W, H, W, 4);
