@@ -312,17 +312,24 @@ impl DrawStats {
         let window = since.elapsed();
         if window >= Self::EVERY {
             crate::log(&self.line(window));
+            crate::log(&self.mirror_line());
             *self = DrawStats::default();
+        }
+    }
+
+    /// What the lines divide by: the frames of the window, or the window
+    /// when no frame was swapped; and its name.
+    fn per(&self) -> (u32, &'static str) {
+        match self.frames {
+            0 => (1, "window"),
+            f => (f, "frame"),
         }
     }
 
     /// Per frame (or per window when no frame was swapped): milliseconds by
     /// phase, then counts.
     fn line(&self, window: std::time::Duration) -> String {
-        let (n, per) = match self.frames {
-            0 => (1, "window"),
-            f => (f, "frame"),
-        };
+        let (n, per) = self.per();
         let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3 / f64::from(n);
         let mb = |b: u64| b as f64 / 1e6 / f64::from(n);
         let t = &self.t;
@@ -451,6 +458,48 @@ impl DrawStats {
         } else {
             String::new()
         }
+    }
+
+    /// The counters for a GPU copy of guest memory, divided as [`Self::line`]
+    /// divides: guest pages written and read, constants and bytes staged,
+    /// and `guest data` by step. Its start is not the one the scorers take
+    /// for a window line.
+    fn mirror_line(&self) -> String {
+        let (n, per) = self.per();
+        let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3 / f64::from(n);
+        let mb = |b: u64| b as f64 / 1e6 / f64::from(n);
+        let pages = |p: u64| {
+            let bytes = p * xenon_draw::GUEST_PAGE;
+            format!("{} pages ({:.1} MB)", p / u64::from(n), mb(bytes))
+        };
+        let t = &self.t;
+        let read = |kind: usize| pages(t.frame_pages[kind]);
+        let g = t.guest_parts.map(ms);
+        format!(
+            "[draw] mirror counters per {per}: write watch listed {}, {} of them read by vertex fetches before; \
+             vertex fetches read {} not valid, {} of them first reads; \
+             unique reads: vertex {}, index {}, texture {}, any {}; \
+             {} consts blocks staged, {} of them only for their suffix; staged index {:.1} MB, float constants {:.1} MB; \
+             guest data ms: lookup {:.1}, sync {:.1}, plan {:.1}, reserve {:.1}, window copy {:.1}, other {:.1}",
+            pages(t.watch_pages),
+            pages(t.watch_read_pages),
+            pages(t.vertex_stale_pages),
+            pages(t.vertex_new_pages),
+            read(xenon_draw::READ_VERTEX),
+            read(xenon_draw::READ_INDEX),
+            read(xenon_draw::READ_TEXTURE),
+            read(xenon_draw::READ_ANY),
+            self.draws.saturating_sub(t.consts_reused) / n,
+            t.consts_suffix_only / n,
+            mb(t.index_bytes),
+            mb(t.float_bytes),
+            g[0],
+            g[1],
+            g[2],
+            g[3],
+            g[4],
+            g[5],
+        )
     }
 }
 
@@ -1153,6 +1202,69 @@ mod tests {
         );
         s.frames = 0;
         assert!(s.line(ms(5000)).contains("ms per window: drawer 2000 ="));
+    }
+
+    /// Whether `line` matches the scorers' window regex,
+    /// `\[draw\] ([\d.]+) s: (\d+) frames`, anywhere in it.
+    fn is_window_line(line: &str) -> bool {
+        line.match_indices("[draw] ").any(|(i, m)| {
+            let rest = &line[i + m.len()..];
+            let number = |s: &str, dot: bool| {
+                s.find(|c: char| !(c.is_ascii_digit() || (dot && c == '.')))
+                    .unwrap_or(s.len())
+            };
+            let seconds = number(rest, true);
+            let Some(rest) = rest[seconds..].strip_prefix(" s: ") else {
+                return false;
+            };
+            let frames = number(rest, false);
+            seconds > 0 && frames > 0 && rest[frames..].starts_with(" frames")
+        })
+    }
+
+    /// The mirror counters line divides as the stats line does, and the
+    /// scorers do not take it for a window line.
+    #[test]
+    fn mirror_line_is_per_frame_and_no_window_line() {
+        let ms = std::time::Duration::from_millis;
+        let mut s = DrawStats {
+            frames: 2,
+            draws: 2760,
+            ..Default::default()
+        };
+        s.t.consts_reused = 600;
+        s.t.watch_pages = 2000;
+        s.t.watch_read_pages = 500;
+        s.t.vertex_stale_pages = 300;
+        s.t.vertex_new_pages = 100;
+        s.t.frame_pages = [800, 200, 4000, 4600];
+        s.t.consts_suffix_only = 400;
+        s.t.index_bytes = 3_000_000;
+        s.t.float_bytes = 9_000_000;
+        s.t.guest_parts = [ms(1), ms(2), ms(3), ms(4), ms(5), ms(6)];
+        let line = s.mirror_line();
+        assert!(
+            line.starts_with("[draw] mirror counters per frame: "),
+            "{line}"
+        );
+        for part in [
+            // 4096-byte pages, per frame.
+            "write watch listed 1000 pages (4.1 MB), 250 pages (1.0 MB) of them read by vertex fetches before;",
+            "vertex fetches read 150 pages (0.6 MB) not valid, 50 pages (0.2 MB) of them first reads;",
+            "unique reads: vertex 400 pages (1.6 MB), index 100 pages (0.4 MB), texture 2000 pages (8.2 MB), any 2300 pages (9.4 MB);",
+            // (2760 draws - 600 reused) / 2.
+            "1080 consts blocks staged, 200 of them only for their suffix;",
+            "staged index 1.5 MB, float constants 4.5 MB;",
+            "guest data ms: lookup 0.5, sync 1.0, plan 1.5, reserve 2.0, window copy 2.5, other 3.0",
+        ] {
+            assert!(line.contains(part), "{part}: {line}");
+        }
+        assert!(!is_window_line(&line), "{line}");
+        assert!(is_window_line(&s.line(ms(5000))));
+        s.frames = 0;
+        assert!(s.mirror_line().starts_with(
+            "[draw] mirror counters per window: write watch listed 2000 pages (8.2 MB),"
+        ));
     }
 
     #[test]
