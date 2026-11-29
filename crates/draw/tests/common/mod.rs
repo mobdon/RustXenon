@@ -10,6 +10,31 @@ use xenon_gpu::{Command, Recorder, SliceMemory};
 use xenon_shader::asm::*;
 use xenon_shader::ucode::*;
 
+/// Guest memory that lists the ranges written to it, as watched memory
+/// does: whatever the test says was written since the last replay.
+pub struct Watched {
+    pub mem: SliceMemory,
+    pub written: Option<Vec<(u64, u64)>>,
+}
+
+impl xenon_gpu::GuestRead for Watched {
+    fn read_u32(&self, addr: u32) -> Option<u32> {
+        self.mem.read_u32(addr)
+    }
+    fn read_bytes(&self, addr: u32, len: usize) -> Option<Vec<u8>> {
+        self.mem.read_bytes(addr, len)
+    }
+}
+
+impl GuestMemory for Watched {
+    fn write_bytes(&mut self, addr: u32, bytes: &[u8]) -> bool {
+        self.mem.write_bytes(addr, bytes)
+    }
+    fn take_written(&mut self) -> Option<Vec<(u64, u64)>> {
+        self.written.replace(Vec::new())
+    }
+}
+
 /// Guest memory layout of the tests.
 pub const MEM_SIZE: usize = 0x10_0000;
 pub const CMD: u32 = 0x1000;
@@ -264,12 +289,17 @@ pub fn memory() -> SliceMemory {
 
 /// Records `s` from guest memory and replays it.
 pub fn run(d: &mut Drawer, s: &Stream, mem: &mut SliceMemory) -> Report {
+    let cmds = commands(s, mem);
+    d.replay(&cmds, mem as &mut dyn GuestMemory).unwrap()
+}
+
+/// The commands of `s`, recorded from guest memory at CMD.
+pub fn commands(s: &Stream, mem: &mut SliceMemory) -> Vec<Command> {
     mem.write_words(CMD, &s.0);
     let mut rec = Recorder::new();
     rec.record_buffer(mem, CMD, s.0.len() as u32).unwrap();
     assert!(rec.warnings.is_empty(), "{:?}", rec.warnings);
-    let cmds: Vec<Command> = rec.commands;
-    d.replay(&cmds, mem as &mut dyn GuestMemory).unwrap()
+    rec.commands
 }
 
 pub fn exec(addr: u32, count: u32, end: bool) -> CfInstr {

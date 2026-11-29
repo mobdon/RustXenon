@@ -1396,6 +1396,21 @@ struct PipelineKey {
     textures: u32,
 }
 
+/// The [`Drawer::pipelines`] entry the last draw found, so the next draw
+/// with the same key takes it without a lookup. Its draws stamp `used`, not
+/// the entry: [`Drawer::settle_last_pipeline`] copies it to the entry when
+/// the memo is replaced or before [`Drawer::drop_pipelines`] evicts, and
+/// every change that removes entries drops the memo.
+struct LastPipeline {
+    key: PipelineKey,
+    pipeline: wgpu::RenderPipeline,
+    g1: wgpu::BindGroupLayout,
+    used: u64,
+    /// The stamp the entry holds, so a memo drawn only once is settled
+    /// without hashing its key again.
+    entry_used: u64,
+}
+
 const CLEAR_WGSL: &str = "
 struct ClearValue {
     color: vec4<f32>,
@@ -1991,6 +2006,9 @@ pub struct Drawer {
     /// eviction past `pipeline_cap`, and the texture bind group layout of
     /// its key's slots.
     pipelines: HashMap<PipelineKey, (wgpu::RenderPipeline, u64, wgpu::BindGroupLayout)>,
+    /// The [`Drawer::pipelines`] entry the last draw found (see
+    /// [`LastPipeline`]).
+    last_pipeline: Option<LastPipeline>,
     pipeline_uses: u64,
     pipeline_cap: usize,
     pipeline_drops: u64,
@@ -2088,6 +2106,10 @@ pub struct Drawer {
     last_texture_set: Option<LastTextureSet>,
     /// Counts the changes that drop all [`Drawer::texture_memo`] entries.
     texture_memo_epoch: u64,
+    /// Whether a [`Drawer::texture_sets`] entry may have lost its kept flag
+    /// or memo epoch since the sets were last pruned; until then every
+    /// entry is valid and the end of a replay skips the pruning.
+    texture_sets_stale: bool,
     /// Group 0 bind groups over `arena`, by the sizes of the four slices
     /// they bind (at dynamic offsets). Cleared when the arena is replaced.
     arena_groups: HashMap<[u64; 6], wgpu::BindGroup>,
@@ -2141,21 +2163,22 @@ pub struct Drawer {
     index_memo_span: (u64, u64),
     /// See [`Drawer::transfer_setup`].
     transfer_setups: HashMap<TransferKey, Arc<TransferSetup>>,
-    /// The last `Consts` block staged in the arena, as prefix and suffix,
-    /// and its (offset, size), bound again by a draw with the same bytes.
-    /// Cleared with `window_memo` when the arena wraps or grows.
-    staged_consts: Option<(ConstsBlock, [u32; CONSTS_SUFFIX], (u64, u64))>,
+    /// The last `Consts` block staged in the arena, as its prefix's
+    /// [`Drawer::consts_gen`] and its suffix, and its (offset, size), bound
+    /// again by a draw with the same bytes. Cleared with `window_memo` when
+    /// the arena wraps or grows.
+    staged_consts: Option<(u64, [u32; CONSTS_SUFFIX], (u64, u64))>,
     /// Counts the arena's wraps (from 1): a slice staged in an earlier
     /// epoch is overwritten (see [`HostIndices::staged`]).
     arena_epoch: u64,
-    /// Counts the writes to the vertex stage's float constant registers,
-    /// and to the pixel stage's.
+    /// Counts the writes that change the vertex stage's float constant
+    /// registers, and the pixel stage's (see [`writes_change`]).
     float_gens: [u64; 2],
     /// The float constants of each stage staged last, bound again by
     /// draws that read the same ones of unchanged registers.
     staged_floats: [StagedFloats; 2],
-    /// Bumped by every register write to the constants a `Consts` block
-    /// holds, so a draw rebuilds the block only after one.
+    /// Bumped by every register write that changes the constants a
+    /// `Consts` block holds, so a draw rebuilds the block only after one.
     consts_gen: u64,
     /// Draws through pipeline lookup: those at multiples of
     /// [`PART_SAMPLE`] time their sub-phases. A sampled draw that took a
@@ -2886,6 +2909,22 @@ const CONSTS_REGS: [std::ops::Range<u32>; 3] = [
     regs::SHADER_CONSTANT_BOOL..regs::SHADER_CONSTANT_BOOL + 8 + 32,
     regs::VGT_INDX_OFFSET..regs::VGT_INDX_OFFSET + 1,
 ];
+
+/// Whether writing `values` from register `base` changes a register of
+/// `range`, which lies in the register file: a write of the words they
+/// hold changes none. As the write's end saturates at `u32::MAX`, a write
+/// wrapping past it is matched on its part up to there.
+fn writes_change(
+    r: &regs::RegisterFile,
+    base: u32,
+    values: &[u32],
+    range: std::ops::Range<u32>,
+) -> bool {
+    let end = u64::from(base) + values.len() as u64;
+    let lo = base.max(range.start);
+    let hi = end.min(u64::from(range.end)) as u32;
+    lo < hi && r.slice(lo, hi - lo) != &values[(lo - base) as usize..(hi - base) as usize]
+}
 
 /// Words of a `Consts` block's suffix: the window base, the index offset,
 /// RB_ALPHA_REF (the alpha test reference, f32 bits), RB_COLORCONTROL's
@@ -3662,6 +3701,7 @@ impl Drawer {
             translated: HashMap::default(),
             modules: HashMap::default(),
             pipelines: HashMap::default(),
+            last_pipeline: None,
             pipeline_uses: 0,
             pipeline_cap: PIPELINE_CAP,
             pipeline_drops: 0,
@@ -3698,6 +3738,7 @@ impl Drawer {
             texture_set_key: Vec::new(),
             last_texture_set: None,
             texture_memo_epoch: 0,
+            texture_sets_stale: false,
             arena_groups: HashMap::default(),
             group0_mode,
             record_group: None,
@@ -3845,6 +3886,7 @@ impl Drawer {
         // Pixel shaders that read the pixel position take the scale as a
         // pipeline constant.
         self.pipelines.retain(|k, _| k.ps_param_gen.is_none());
+        self.last_pipeline = None;
         self.scale
     }
 
@@ -4051,8 +4093,8 @@ impl Drawer {
     /// targets (bytes estimated from their size and format), the draw upload
     /// arena and its host staging copy, pipeline counts (with the distinct
     /// vertex and pixel shader pairs of the draw pipelines and how many were
-    /// dropped), shader module counts and the translated shaders with the
-    /// bytes of their WGSL.
+    /// dropped), shader module counts, the translated shaders with the
+    /// bytes of their WGSL, and the texture sets kept.
     pub fn memory_line(&self) -> String {
         let rt: u64 = self.targets.values().map(texture_bytes).sum();
         let kept: u64 = self.mirrors.iter().map(|m| m.buf.size()).sum::<u64>()
@@ -4070,7 +4112,7 @@ impl Drawer {
             .map(|t| t.wgsl.len())
             .collect();
         format!(
-            "draw: textures {} MB in {}, targets {} MB in {}, {} dropped, {} made, {} reused, {} spare ({} MB), kept resolves {} MB in {}, arena {} MB, staged {} MB, pipelines {} ({} vs/ps pairs, {} widened, {} dropped), shaders {}, translated {} ({} KB WGSL)",
+            "draw: textures {} MB in {}, targets {} MB in {}, {} dropped, {} made, {} reused, {} spare ({} MB), kept resolves {} MB in {}, arena {} MB, staged {} MB, pipelines {} ({} vs/ps pairs, {} widened, {} dropped), shaders {}, translated {} ({} KB WGSL), texture sets {}",
             self.texture_cache_bytes >> 20,
             self.texture_cache.len(),
             rt >> 20,
@@ -4093,6 +4135,7 @@ impl Drawer {
             self.modules.len(),
             wgsl.len(),
             wgsl.iter().sum::<usize>().div_ceil(1024),
+            self.texture_sets.len(),
         ) + &self.sharp_line()
             + &self.wgpu_line()
     }
@@ -4266,6 +4309,10 @@ impl Drawer {
     /// Drops the least recently used draw pipelines past the cap, and the
     /// shader modules and translations no kept pipeline uses.
     fn drop_pipelines(&mut self) {
+        if self.pipelines.len() <= self.pipeline_cap {
+            return;
+        }
+        self.settle_last_pipeline();
         while self.pipelines.len() > self.pipeline_cap {
             let Some(old) = self
                 .pipelines
@@ -4356,6 +4403,7 @@ impl Drawer {
                 self.texture_memo.clear();
                 self.texture_suspect.clear();
                 self.texture_memo_epoch += 1;
+                self.texture_sets_stale = true;
                 self.index_memo.clear();
                 self.index_memo_bytes = 0;
                 self.index_memo_span = (u64::MAX, 0);
@@ -4391,11 +4439,7 @@ impl Drawer {
         let t = Instant::now();
         let replay = self.replays;
         (self.texture_groups).retain(|_, &mut (_, used)| used + 1 >= replay);
-        // A set a guest write invalidated still holds its old views (a resolve
-        // rewritten each frame is a new texture each frame): free them now.
-        let epoch = self.texture_memo_epoch;
-        (self.texture_sets)
-            .retain(|_, (_, e, kept, ..)| *e == epoch && kept.load(Ordering::Relaxed));
+        self.prune_texture_sets();
         // Its group may be one of those; it cannot bind in the next replay.
         self.last_texture_set = None;
         self.timings.edges += t.elapsed();
@@ -4453,17 +4497,29 @@ impl Drawer {
             }
             let done = match c {
                 Command::WriteRegisters { base, values } => {
-                    self.regs.set_many(*base, values);
-                    let end = base.saturating_add(values.len() as u32);
-                    if CONSTS_REGS.iter().any(|r| *base < r.end && r.start < end) {
+                    // Games write constants again with the words they hold:
+                    // only a changed word makes draws stage them again. A
+                    // generation nothing holds any more (the block built or
+                    // floats staged are of an older one) needs no compare:
+                    // draws rebuild from the registers anyway.
+                    let regs = &self.regs;
+                    let built = self.consts_built.as_ref().map(|(g, _)| *g);
+                    if built == Some(self.consts_gen)
+                        && (CONSTS_REGS.iter())
+                            .any(|r| writes_change(regs, *base, values, r.clone()))
+                    {
                         self.consts_gen += 1;
                     }
                     for (stage, written) in self.float_gens.iter_mut().enumerate() {
                         let lo = regs::SHADER_CONSTANT_FLOAT + FLOAT_STAGE_REGS * stage as u32;
-                        if *base < lo + FLOAT_STAGE_REGS && lo < end {
+                        let staged = self.staged_floats[stage].map(|((g, _), _)| g);
+                        if staged == Some(*written)
+                            && writes_change(regs, *base, values, lo..lo + FLOAT_STAGE_REGS)
+                        {
                             *written += 1;
                         }
                     }
+                    self.regs.set_many(*base, values);
                     Ok(())
                 }
                 Command::LoadShader {
@@ -4602,9 +4658,7 @@ impl Drawer {
         self.memo_near = near;
         for c in gone {
             // The sets that used those textures; the others stay bound.
-            for flag in self.texture_set_flags.remove(&c).into_iter().flatten() {
-                flag.store(false, Ordering::Relaxed);
-            }
+            self.drop_texture_sets_of(&c);
             let m = self.texture_memo.remove(&c).expect("listed above");
             if m.key.is_some() && !m.pages.is_empty() {
                 let mut dirty = Vec::new();
@@ -4628,8 +4682,9 @@ impl Drawer {
                 self.window_memo.remove(&a);
             }
         } else {
-            self.window_memo
-                .retain(|&a, &mut (b, _)| !meets(ranges, a, b));
+            for a in windows_met(&self.window_memo, ranges) {
+                self.window_memo.remove(&a);
+            }
         }
         if meets(ranges, self.index_memo_span.0, self.index_memo_span.1) {
             self.index_memo
@@ -5504,6 +5559,42 @@ impl Drawer {
         match self.pipeline_errors.get(key) {
             Some(e) => Cached::Failed(e.clone()),
             None => Cached::Missing,
+        }
+    }
+
+    /// A draw's own pipeline: [`Drawer::cached_pipeline`], or the last
+    /// draw's when its key is the same (compared, not hashed: most draws
+    /// follow one with the same state).
+    fn own_pipeline(&mut self, key: &PipelineKey) -> Cached {
+        if let Some(l) = self.last_pipeline.as_mut().filter(|l| l.key == *key) {
+            l.used = self.pipeline_uses;
+            return Cached::Made(l.pipeline.clone(), l.g1.clone());
+        }
+        let cached = self.cached_pipeline(key);
+        if let Cached::Made(p, g1) = &cached {
+            self.settle_last_pipeline();
+            self.last_pipeline = Some(LastPipeline {
+                key: key.clone(),
+                pipeline: p.clone(),
+                g1: g1.clone(),
+                used: self.pipeline_uses,
+                entry_used: self.pipeline_uses,
+            });
+        }
+        cached
+    }
+
+    /// Takes the memo and copies its draws' stamp to its cache entry (they
+    /// stamped only the memo), so the eviction order sees a run's last draw.
+    fn settle_last_pipeline(&mut self) {
+        let Some(l) = self.last_pipeline.take() else {
+            return;
+        };
+        if l.used != l.entry_used {
+            // Never back: a widened pass may have stamped the entry since.
+            if let Some((_, used, _)) = self.pipelines.get_mut(&l.key) {
+                *used = (*used).max(l.used);
+            }
         }
     }
 
@@ -6800,6 +6891,27 @@ impl Drawer {
         });
     }
 
+    /// Clears the kept flags of the texture sets that use memo entry `c`,
+    /// which is going: they bind no more, and the next prune frees them.
+    fn drop_texture_sets_of(&mut self, c: &[u32; 6]) {
+        for flag in self.texture_set_flags.remove(c).into_iter().flatten() {
+            flag.store(false, Ordering::Relaxed);
+            self.texture_sets_stale = true;
+        }
+    }
+
+    /// Frees the texture sets that can never bind again (an older memo
+    /// epoch, or a kept flag cleared), once one may have gone stale: they
+    /// still hold their old views (a resolve rewritten each frame is a new
+    /// texture each frame).
+    fn prune_texture_sets(&mut self) {
+        if std::mem::take(&mut self.texture_sets_stale) {
+            let epoch = self.texture_memo_epoch;
+            (self.texture_sets)
+                .retain(|_, (_, e, kept, ..)| *e == epoch && kept.load(Ordering::Relaxed));
+        }
+    }
+
     /// The texture bind group of `textures` at the slots of `mask`, from
     /// [`Drawer::texture_groups`] or made and kept there.
     fn texture_group(
@@ -7003,9 +7115,7 @@ impl Drawer {
             keep
         });
         for c in gone {
-            for flag in self.texture_set_flags.remove(&c).into_iter().flatten() {
-                flag.store(false, Ordering::Relaxed);
-            }
+            self.drop_texture_sets_of(&c);
         }
     }
 
@@ -7698,15 +7808,10 @@ impl Drawer {
             keep
         });
         for c in dropped {
-            for flag in self.texture_set_flags.remove(&c).into_iter().flatten() {
-                flag.store(false, Ordering::Relaxed);
-            }
+            self.drop_texture_sets_of(&c);
         }
         (self.texture_suspect).retain(|_, (m, _)| !gone.contains(&m.view));
-        // Sets of an older memo epoch can never bind again but would pin their views.
-        let epoch = self.texture_memo_epoch;
-        (self.texture_sets)
-            .retain(|_, (_, e, kept, ..)| *e == epoch && kept.load(Ordering::Relaxed));
+        self.prune_texture_sets();
         // It may hold an evicted view; the next draw looks its set up.
         self.last_texture_set = None;
         (self.texture_groups).retain(|(_, slots), _| !slots.iter().any(|(v, _)| gone.contains(v)));
@@ -8105,7 +8210,7 @@ impl Drawer {
         self.pipeline_uses += 1;
         // The key names the modules and the texture layout: a cached
         // pipeline needs neither looked up.
-        let (pipeline, g1_layout) = match self.cached_pipeline(&key) {
+        let (pipeline, g1_layout) = match self.own_pipeline(&key) {
             Cached::Made(p, g1) => (p, g1),
             Cached::Failed(e) => return unsupported(e),
             Cached::Missing if self.async_pipelines => {
@@ -8156,7 +8261,7 @@ impl Drawer {
         let mut kept_window =
             staged.filter(|((a, b, s), _)| self.window_memo.get(a) == Some(&(*b, *s)));
         let mut kept_consts = (self.staged_consts.as_ref())
-            .filter(|(b, s, _)| *s == suffix && *b == consts)
+            .filter(|(g, s, _)| *g == gen && *s == suffix)
             .map(|&(_, _, s)| s);
         // Each stage's float constants: those it reads, staged again only
         // when one of the stage's registers was written since.
@@ -8281,7 +8386,7 @@ impl Drawer {
                     true
                 }))
                 .expect("constants staged");
-                self.staged_consts = Some((consts, suffix, s));
+                self.staged_consts = Some((gen, suffix, s));
                 s
             }
         };
@@ -9749,6 +9854,27 @@ fn meets(ranges: &[(u64, u64)], a: u64, b: u64) -> bool {
     ranges.get(i).is_some_and(|&(lo, _)| lo < b)
 }
 
+/// The starts of the windows of `memo` (start to end, and more) that share
+/// a byte with one of `ranges`, which [`merge_ranges`] made: what
+/// [`meets`] finds of each window, in one walk of both in order (the first
+/// range ending past a window's start only moves forward) instead of a
+/// search a window.
+fn windows_met<V>(memo: &BTreeMap<u64, (u64, V)>, ranges: &[(u64, u64)]) -> Vec<u64> {
+    let mut met = Vec::new();
+    let mut i = 0;
+    for (&a, (b, _)) in memo {
+        while ranges.get(i).is_some_and(|&(_, hi)| hi <= a) {
+            i += 1;
+        }
+        // No range ends past this window's start: none meets a later one.
+        let Some(&(lo, _)) = ranges.get(i) else { break };
+        if lo < *b {
+            met.push(a);
+        }
+    }
+    met
+}
+
 /// A tiled front buffer's bytes as a frame.
 fn detile_front(
     mut raw: Vec<u8>,
@@ -10399,6 +10525,32 @@ mod tests {
         assert!(merge_ranges(Vec::new()).is_empty());
     }
 
+    /// The walk finds the windows `meets` finds, on windows of every
+    /// placement around merged ranges (inside, across, between, past the
+    /// last, none at all).
+    #[test]
+    fn windows_met_agrees_with_meets() {
+        let ranges = merge_ranges(vec![(10, 20), (30, 31), (50, 70)]);
+        let mut memo = BTreeMap::new();
+        let mut seed = 7u64;
+        for _ in 0..400 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let a = (seed >> 33) % 90;
+            let len = 1 + (seed >> 20) % 25;
+            memo.insert(a, (a + len, ()));
+        }
+        let want: Vec<u64> = (memo.iter())
+            .filter(|&(&a, &(b, _))| meets(&ranges, a, b))
+            .map(|(&a, _)| a)
+            .collect();
+        assert!(!want.is_empty() && want.len() < memo.len());
+        assert_eq!(windows_met(&memo, &ranges), want);
+        assert!(windows_met(&memo, &[]).is_empty());
+        assert!(windows_met(&BTreeMap::<u64, (u64, ())>::new(), &ranges).is_empty());
+    }
+
     /// Every byte, in every lane and in the tail, and the length change
     /// the hash.
     #[test]
@@ -10489,6 +10641,25 @@ mod tests {
         got.extend(to_bytes(&consts_suffix(r, 0x1234_5678, &rebase)));
         assert_eq!(got, to_bytes(&want));
         assert_eq!(got.len(), CONSTS_BYTES);
+    }
+
+    #[test]
+    fn writes_change_only_on_a_changed_word_in_the_range() {
+        let mut r = regs::RegisterFile::default();
+        r.set_many(100, &[1, 2, 3, 4]);
+        let range = 101..103;
+        // The same words, and changed words outside the range, change none.
+        assert!(!writes_change(&r, 100, &[1, 2, 3, 4], range.clone()));
+        assert!(!writes_change(&r, 100, &[9, 2, 3, 9], range.clone()));
+        // A changed word at either end of the range does.
+        assert!(writes_change(&r, 101, &[5], range.clone()));
+        assert!(writes_change(&r, 102, &[9, 4], range.clone()));
+        // Writes that end before it or start after it, and empty ones.
+        assert!(!writes_change(&r, 90, &[7; 11], range.clone()));
+        assert!(!writes_change(&r, 103, &[7], range.clone()));
+        assert!(!writes_change(&r, 101, &[], range.clone()));
+        // One wrapping past u32::MAX is matched up to there.
+        assert!(!writes_change(&r, u32::MAX, &[7; 200], range));
     }
 
     /// A drawer on the test adapter, held under one lock so the unit tests

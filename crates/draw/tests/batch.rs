@@ -530,6 +530,72 @@ fn a_guest_write_drops_only_the_sets_of_its_texture() {
     assert_eq!(px(&img, W, 40, 40), RED);
 }
 
+/// With guest writes listed, a texture set stays kept across replays that
+/// write none of its textures, and is freed at the end of the replay whose
+/// listed write drops its texture.
+#[test]
+fn a_texture_set_is_freed_after_a_write_over_its_texture() {
+    let Some(mut d) = drawer() else { return };
+    let (cmds, mem) = one_textured_draw();
+    let mut w = Watched {
+        mem,
+        written: Some(vec![]),
+    };
+    assert_eq!(sets(&mut d, &mut w, &cmds), "1");
+    // Nothing written: kept.
+    assert_eq!(sets(&mut d, &mut w, &[]), "1");
+    // A write elsewhere keeps it too.
+    let far = u64::from(TEXTURE) + 0x8_0000;
+    w.written = Some(vec![(far, far + 8)]);
+    assert_eq!(sets(&mut d, &mut w, &[]), "1");
+    // A write over the texture frees it.
+    let at = u64::from(TEXTURE);
+    w.written = Some(vec![(at, at + 8)]);
+    assert_eq!(sets(&mut d, &mut w, &[]), "0");
+}
+
+/// Without a list of writes every replay starts a new texture memo epoch,
+/// so the sets of the replay before are freed.
+#[test]
+fn a_texture_set_is_freed_by_the_next_unwatched_replay() {
+    let Some(mut d) = drawer() else { return };
+    let (cmds, mut mem) = one_textured_draw();
+    assert_eq!(sets(&mut d, &mut mem, &cmds), "1");
+    assert_eq!(sets(&mut d, &mut mem, &[]), "0");
+}
+
+/// A textured quad's commands, and the memory they read.
+fn one_textured_draw() -> (Vec<xenon_gpu::Command>, xenon_gpu::SliceMemory) {
+    let mut mem = memory();
+    let green = green_texture_quad(&mut mem);
+    let mut s = Stream::default();
+    s.setup()
+        .shader(false, &vs_uv())
+        .shader(true, &ps_texture(1))
+        .vertex_fetch(0, VERTS + 0x100, 20)
+        .regs(SHADER_CONSTANT_FETCH + 6, &green)
+        .draw_auto(PRIM_QUAD_LIST, 4);
+    (commands(&s, &mut mem), mem)
+}
+
+/// Replays `cmds` and returns the texture set count of the memory line.
+fn sets(
+    d: &mut xenon_draw::Drawer,
+    mem: &mut dyn xenon_draw::GuestMemory,
+    cmds: &[xenon_gpu::Command],
+) -> String {
+    d.replay(cmds, mem).unwrap();
+    let m = d.memory_line();
+    let n = m
+        .split(", texture sets ")
+        .nth(1)
+        .expect("texture sets listed");
+    n.split(|c: char| !c.is_ascii_digit())
+        .next()
+        .unwrap()
+        .to_string()
+}
+
 /// More draw data than the 16 MiB upload arena holds submits the batch
 /// part-way and reuses the arena; the draws still land in order.
 #[test]
@@ -761,6 +827,39 @@ fn rewritten_constants_bind_the_block_while_their_words_stay() {
     let report = run(&mut d, &s, &mut mem);
     assert_eq!(report.draws, 3, "{report:?}");
     assert_eq!(report.timings.consts_reused, 1, "{report:?}");
+}
+
+/// A pixel float constant written again with its words keeps the draws
+/// after it on that colour; a changed word gives the next draw its own.
+#[test]
+fn rewritten_float_constants_draw_their_words() {
+    let Some(mut d) = drawer() else { return };
+    let mut mem = memory();
+    rect(&mut mem, VERTS, W as f32, H as f32, RED);
+    rect(&mut mem, VERTS + 48, 32.0, 32.0, RED);
+    rect(&mut mem, VERTS + 96, 16.0, 16.0, RED);
+    let c = |v: [u8; 4]| v.map(|x| f(f32::from(x) / 255.0));
+    let mut s = Stream::default();
+    s.setup()
+        .shader(false, &vs_color())
+        .shader(true, &ps_const())
+        .vertex_fetch(0, VERTS, 24)
+        .regs(SHADER_CONSTANT_FLOAT + 256 * 4, &c(GREEN))
+        .draw_auto(PRIM_RECT_LIST, 3)
+        .regs(SHADER_CONSTANT_FLOAT + 256 * 4, &c(GREEN))
+        .vertex_fetch(0, VERTS + 48, 12)
+        .draw_auto(PRIM_RECT_LIST, 3)
+        // The second write lands after a first changed the words.
+        .regs(SHADER_CONSTANT_FLOAT + 256 * 4, &c(RED))
+        .regs(SHADER_CONSTANT_FLOAT + 256 * 4, &c(BLUE))
+        .vertex_fetch(0, VERTS + 96, 12)
+        .draw_auto(PRIM_RECT_LIST, 3);
+    let report = run(&mut d, &s, &mut mem);
+    assert_eq!(report.draws, 3, "{report:?}");
+    let img = d.read_render_target(COLOR_KEY, 0, 0, W, H).unwrap();
+    assert_eq!(px(&img, W, 8, 8), BLUE);
+    assert_eq!(px(&img, W, 24, 24), GREEN);
+    assert_eq!(px(&img, W, 40, 40), GREEN);
 }
 
 /// Draws in one batch that sample the same texture share one texture bind
