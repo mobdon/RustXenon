@@ -1709,3 +1709,33 @@ fn sampled_resolve_rows_without_a_copy_are_the_guest_texels() {
     );
     assert_ne!(bottom[..4], [0; 4]);
 }
+
+/// The same with the rows no copy holds above the band: the top rows
+/// (written by the CPU) are the guest texels, each shown `s` x `s`, and
+/// the band below them, resolved 32 rows on, has the drawn pixels.
+#[test]
+fn sampled_resolve_rows_without_a_copy_above_a_band() {
+    let Some([drawn, _]) = scaled_samples(|s, mem| resolve(s, mem, W, H)) else {
+        return;
+    };
+    let Some([_, sampled]) = scaled_samples(|s, mem| {
+        mem.write_words(DEST, &vec![0x4080_C0FF; (W * 32) as usize]);
+        s.regs(PA_SC_WINDOW_SCISSOR_TL, &[1 << 31, W | (32 << 16)]);
+        resolve_to(s, mem, W, 32, DEST + W * 32 * 4);
+        s.regs(PA_SC_WINDOW_SCISSOR_TL, &[1 << 31, W | (H << 16)]);
+    }) else {
+        return;
+    };
+    let s = drawn.width / W;
+    let half = (s * W * 4 * s * 32) as usize;
+    let top = &sampled.rgba8[..half];
+    assert!(
+        top.chunks(4).all(|p| p == &top[..4]),
+        "top rows not the guest texel"
+    );
+    assert_ne!(top[..4], [0; 4]);
+    assert!(
+        sampled.rgba8[half..] == drawn.rgba8[..half],
+        "bottom band differs at scale {s}"
+    );
+}

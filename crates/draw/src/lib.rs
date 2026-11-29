@@ -333,8 +333,8 @@ struct Mirror {
     /// Keyed by the buffer read too: the mirror's, or a scaled copy's.
     decodes: HashMap<(usize, [u32; 12], wgpu::Buffer), (u64, wgpu::BindGroup)>,
     /// Resolves into the buffer kept at the drawing scale too (see
-    /// [`Scaled`]), apart from each other in guest bytes or in the rows of
-    /// one destination surface. In the mirror so
+    /// [`Scaled`]), apart from each other in guest bytes or as disjoint
+    /// rectangles of one destination surface. In the mirror so
     /// that whatever drops the mirror (a CPU write, a failed check, the
     /// limit) drops them too.
     scaled: Vec<Scaled>,
@@ -345,8 +345,8 @@ struct Mirror {
 /// host pixel instead of their mean (colour) or one of them (depth), so `s`
 /// times the rectangle on each axis at `s` times the pitch. A texture
 /// fetch of the destination samples it instead of the decimated guest
-/// bytes ([`Drawer::kept_texture`]), and the window shows a front buffer
-/// from it.
+/// bytes ([`Drawer::kept_texture`]), and under [`Drawer::sharp_front`] the
+/// window shows a front buffer from it.
 struct Scaled {
     /// Guest bytes the resolve wrote; a later resolve over any of them
     /// drops the copy.
@@ -367,9 +367,10 @@ struct Scaled {
 const SCALED_LIMIT: u64 = 512 << 20;
 
 /// One compute decode of [`Drawer::kept_texture`]: `rows` rows of `w`
-/// texels from row `y0` of tiled guest bytes in `src` (`pitch` texels, from
-/// word `offset`), each texel read `up` x `up` times, into rows from
-/// `to_y` of mip level `level`.
+/// texels into mip level `level` from its row `to_y`, out of tiled guest
+/// bytes in `src` (`pitch` texels, from word `offset`). Each texel read
+/// fills `up` x `up` texels, so `w`, `y0` and `rows` count texels written:
+/// texture row `to_y + n` reads row `(y0 + n) / up` of `src`.
 struct Decode {
     level: usize,
     w: u32,
