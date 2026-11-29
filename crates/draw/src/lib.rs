@@ -6925,9 +6925,11 @@ impl Drawer {
         // scale sample the drawn pixels, not their mean; rows no copy holds
         // (written before, or by another kind of resolve) are the guest
         // texels, each made `s` x `s`. Normalized coordinates and
-        // xe_tfetch_size (the guest's size) need no change.
+        // xe_tfetch_size (the guest's size) need no change. A texture too
+        // large for the host at the scale stays at the guest's size.
+        let fits = w * self.scale <= self.max_dim && h * self.scale <= self.max_dim;
         let bands = match levels.len() {
-            1 => self.scaled_bands(i, (addr, pitch, guest_bytes), w, h),
+            1 if fits => self.scaled_bands(i, (addr, pitch, guest_bytes), w, h),
             _ => Vec::new(),
         };
         let scale = if bands.is_empty() { 1 } else { self.scale };
