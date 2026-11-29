@@ -36,9 +36,10 @@
 //! EDRAM holds 2048 rows of 1280 32-bit pixels). Its texture holds
 //! [`Drawer::scale`] host pixels per guest pixel on each axis: draws,
 //! clears and transfers address host pixels, resolves and readbacks
-//! decimate them back to guest pixels ([`formats::decimate`]). With
-//! [`Drawer::sharp_front`] a swap's frame is made from the host pixels
-//! instead, kept for each 32bpp colour resolve beside its guest bytes.
+//! decimate them back to guest pixels ([`formats::decimate`]). Each GPU
+//! resolve is also kept at the scale beside its guest bytes: a texture
+//! fetch of its destination samples those host pixels, and with
+//! [`Drawer::sharp_front`] a swap's frame is made from them.
 //!
 //! Each target records when it was last written (draw or clear; a transfer
 //! gives the target its source's stamp, so neither is transferred back)
@@ -329,19 +330,23 @@ struct Mirror {
     /// write: the same kept resolves are decoded again every frame, and a
     /// parameter buffer, texel buffer and group each time was a twentieth
     /// of the draw thread.
-    decodes: HashMap<(usize, [u32; 12]), (u64, wgpu::BindGroup)>,
-    /// Colour resolves into the buffer kept at the drawing scale too (see
-    /// [`Drawer::sharp_front`]), apart from each other. In the mirror so
+    /// Keyed by the buffer read too: the mirror's, or a scaled copy's.
+    decodes: HashMap<(usize, [u32; 12], wgpu::Buffer), (u64, wgpu::BindGroup)>,
+    /// Resolves into the buffer kept at the drawing scale too (see
+    /// [`Scaled`]), apart from each other in guest bytes or in the rows of
+    /// one destination surface. In the mirror so
     /// that whatever drops the mirror (a CPU write, a failed check, the
     /// limit) drops them too.
     scaled: Vec<Scaled>,
 }
 
-/// A 32bpp colour resolve as it would be with a guest pixel per host pixel
-/// at [`Drawer::scale`]: the same conversion, tiling and endian, from every
-/// host pixel instead of their mean, so `s` times the rectangle on each
-/// axis at `s` times the pitch. The window shows a front buffer from it
-/// instead of from the decimated guest bytes.
+/// A resolve as it would be with a guest pixel per host pixel at
+/// [`Drawer::scale`]: the same conversion, tiling and endian, from every
+/// host pixel instead of their mean (colour) or one of them (depth), so `s`
+/// times the rectangle on each axis at `s` times the pitch. A texture
+/// fetch of the destination samples it instead of the decimated guest
+/// bytes ([`Drawer::kept_texture`]), and the window shows a front buffer
+/// from it.
 struct Scaled {
     /// Guest bytes the resolve wrote; a later resolve over any of them
     /// drops the copy.
@@ -350,6 +355,8 @@ struct Scaled {
     /// Guest pixels resolved, and the destination pitch in guest texels.
     rect: resolve::Rect,
     pitch: u32,
+    /// Bytes per destination texel.
+    bytes: u32,
     buf: wgpu::Buffer,
     /// When it was made ([`Drawer::scaled_clock`]): past
     /// [`SCALED_LIMIT`] the oldest go first.
@@ -359,6 +366,22 @@ struct Scaled {
 /// Bytes of [`Scaled`] copies kept, over every kept resolve.
 const SCALED_LIMIT: u64 = 512 << 20;
 
+/// One compute decode of [`Drawer::kept_texture`]: `rows` rows of `w`
+/// texels from row `y0` of tiled guest bytes in `src` (`pitch` texels, from
+/// word `offset`), each texel read `up` x `up` times, into rows from
+/// `to_y` of mip level `level`.
+struct Decode {
+    level: usize,
+    w: u32,
+    y0: u32,
+    rows: u32,
+    pitch: u32,
+    offset: u32,
+    up: u32,
+    src: wgpu::Buffer,
+    to_y: u32,
+}
+
 /// A texture decoded from a [`Mirror`].
 struct Kept {
     tex: wgpu::Texture,
@@ -367,8 +390,11 @@ struct Kept {
     lo: u64,
     hi: u64,
     block: u64,
-    /// Rows written by resolves since it was decoded, to decode again.
+    /// Guest rows written by resolves since it was decoded, to decode again.
     stale: Option<(u32, u32)>,
+    /// Texels per guest texel on each axis: [`Drawer::scale`] when decoded
+    /// from [`Scaled`] copies, else 1.
+    scale: u32,
 }
 
 /// Kept resolve buffers are written back and dropped past this many bytes.
@@ -1244,6 +1270,62 @@ impl From<Error> for Skip {
 
 fn unsupported<T>(why: impl Into<String>) -> Result<T, Skip> {
     Err(Skip::Unsupported(why.into()))
+}
+
+/// Words of resolve.wgsl's parameters (`ResolveParams`).
+const RESOLVE_PARAMS: usize = 12;
+
+/// The resolve.wgsl bind group of `resolve_pipelines` entry `entry` (0
+/// colour, 1 depth, 2 depth and stencil) reading `tex` and writing `buf`,
+/// its parameters in `arena` at a dynamic offset.
+fn resolve_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    tex: &wgpu::Texture,
+    entry: usize,
+    buf: &wgpu::Buffer,
+    arena: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+    let aspect = |aspect| {
+        tex.create_view(&wgpu::TextureViewDescriptor {
+            aspect,
+            ..Default::default()
+        })
+    };
+    let views = match entry {
+        0 => vec![(0, aspect(wgpu::TextureAspect::All))],
+        1 => vec![(3, aspect(wgpu::TextureAspect::DepthOnly))],
+        _ => vec![
+            (3, aspect(wgpu::TextureAspect::DepthOnly)),
+            (4, aspect(wgpu::TextureAspect::StencilOnly)),
+        ],
+    };
+    let mut entries: Vec<_> = views
+        .iter()
+        .map(|(binding, view)| wgpu::BindGroupEntry {
+            binding: *binding,
+            resource: wgpu::BindingResource::TextureView(view),
+        })
+        .collect();
+    entries.extend([
+        wgpu::BindGroupEntry {
+            binding: 1,
+            resource: buf.as_entire_binding(),
+        },
+        wgpu::BindGroupEntry {
+            binding: 2,
+            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer: arena,
+                offset: 0,
+                size: wgpu::BufferSize::new(4 * RESOLVE_PARAMS as u64),
+            }),
+        },
+    ]);
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("resolve"),
+        layout,
+        entries: &entries,
+    })
 }
 
 /// resolve.wgsl's `dest_format` code for a colour resolve destination, or
@@ -4016,10 +4098,10 @@ impl Drawer {
             + &self.wgpu_line()
     }
 
-    /// Under [`Drawer::sharp_front`] at a scale above 1: the scaled copies
-    /// kept, and how the swaps so far were shown.
+    /// At a scale above 1: the scaled copies kept, and how the swaps so far
+    /// were shown under [`Drawer::sharp_front`].
     fn sharp_line(&self) -> String {
-        if !(self.sharp_front && self.scale > 1) {
+        if self.scale == 1 {
             return String::new();
         }
         let copies: Vec<u64> = (self.mirrors.iter())
@@ -7050,10 +7132,21 @@ impl Drawer {
         // the old texels and later ones the new; otherwise it runs before
         // the batch (`pre`). A chain with a new mip count gets a new
         // texture, decoded whole, which no recorded draw can sample yet.
+        // At a scale above 1 a base level that resolves wrote decodes from
+        // their scaled copies instead: `s` times the texels, so draws at the
+        // scale sample the drawn pixels, not their mean; rows no copy holds
+        // (written before, or by another kind of resolve) are the guest
+        // texels, each made `s` x `s`. Normalized coordinates and
+        // xe_tfetch_size (the guest's size) need no change.
+        let bands = match levels.len() {
+            1 => self.scaled_bands(i, (addr, pitch, guest_bytes), w, h),
+            _ => Vec::new(),
+        };
+        let scale = if bands.is_empty() { 1 } else { self.scale };
         let old = self.mirrors[i]
             .views
             .get(&constant)
-            .filter(|k| k.tex.mip_level_count() as usize == levels.len());
+            .filter(|k| k.tex.mip_level_count() as usize == levels.len() && k.scale == scale);
         let (y0, y1) = match old {
             Some(k) => match k.stale {
                 None => return Ok(Some((k.view.clone(), k.lo, k.hi))),
@@ -7066,8 +7159,8 @@ impl Drawer {
             None => self.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("kept resolve texture"),
                 size: wgpu::Extent3d {
-                    width: w,
-                    height: h,
+                    width: w * scale,
+                    height: h * scale,
                     depth_or_array_layers: 1,
                 },
                 mip_level_count: levels.len() as u32,
@@ -7095,8 +7188,19 @@ impl Drawer {
                 .unwrap_or_else(|| self.device.create_command_encoder(&Default::default()))
         });
         let pipeline = &pipeline;
-        for (level, &(lw, lh, lpitch, la)) in levels.iter().enumerate() {
-            let (ly0, rows) = if level == 0 { (y0, y1 - y0) } else { (0, lh) };
+        let jobs = self.kept_decodes(i, &levels, &bands, scale, (y0, y1));
+        for Decode {
+            level,
+            w: lw,
+            y0: ly0,
+            rows,
+            pitch: lpitch,
+            offset,
+            up,
+            src,
+            to_y,
+        } in jobs
+        {
             let row_words =
                 (lw * host_bytes).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) / 4;
             let params = [
@@ -7105,16 +7209,16 @@ impl Drawer {
                 lpitch,
                 fetch.endian as u32,
                 u32::from(fetch.swizzle),
-                ((la - self.mirrors[i].lo) / 4) as u32,
+                offset,
                 row_words,
                 ly0,
                 mode.unwrap_or(0),
-                0,
+                up,
                 0,
                 0,
             ];
             let (texels, gen) = self.decode_scratch(u64::from(row_words) * 4 * u64::from(rows));
-            let key = (usize::from(mode.is_some()), params);
+            let key = (usize::from(mode.is_some()), params, src.clone());
             let cached = (self.mirrors[i].decodes.get(&key))
                 .filter(|(g, _)| *g == gen)
                 .map(|(_, bg)| bg.clone());
@@ -7133,7 +7237,7 @@ impl Drawer {
                         entries: &[
                             wgpu::BindGroupEntry {
                                 binding: 5,
-                                resource: self.mirrors[i].buf.as_entire_binding(),
+                                resource: src.as_entire_binding(),
                             },
                             wgpu::BindGroupEntry {
                                 binding: 6,
@@ -7145,6 +7249,8 @@ impl Drawer {
                             },
                         ],
                     });
+                    // Keyed by the buffer's identity, which never changes.
+                    #[allow(clippy::mutable_key_type)]
                     let decodes = &mut self.mirrors[i].decodes;
                     // Rows decoded again vary with the resolves: a bound.
                     if decodes.len() >= 64 {
@@ -7186,7 +7292,11 @@ impl Drawer {
                 wgpu::TexelCopyTextureInfo {
                     texture: &tex,
                     mip_level: level as u32,
-                    origin: wgpu::Origin3d { x: 0, y: ly0, z: 0 },
+                    origin: wgpu::Origin3d {
+                        x: 0,
+                        y: to_y,
+                        z: 0,
+                    },
                     aspect: wgpu::TextureAspect::All,
                 },
                 wgpu::Extent3d {
@@ -7212,6 +7322,7 @@ impl Drawer {
                 hi,
                 block: u64::from(pitch) * 32 * guest_bytes,
                 stale: None,
+                scale,
             },
         );
         Ok(Some((view, lo, hi)))
@@ -9048,48 +9159,7 @@ impl Drawer {
             groups.clear();
         }
         let bg = (groups.entry((tex.clone(), entry)))
-            .or_insert_with(|| {
-                let aspect = |aspect| {
-                    tex.create_view(&wgpu::TextureViewDescriptor {
-                        aspect,
-                        ..Default::default()
-                    })
-                };
-                let views = match entry {
-                    0 => vec![(0, aspect(wgpu::TextureAspect::All))],
-                    1 => vec![(3, aspect(wgpu::TextureAspect::DepthOnly))],
-                    _ => vec![
-                        (3, aspect(wgpu::TextureAspect::DepthOnly)),
-                        (4, aspect(wgpu::TextureAspect::StencilOnly)),
-                    ],
-                };
-                let mut entries: Vec<_> = views
-                    .iter()
-                    .map(|(binding, view)| wgpu::BindGroupEntry {
-                        binding: *binding,
-                        resource: wgpu::BindingResource::TextureView(view),
-                    })
-                    .collect();
-                entries.extend([
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: arena,
-                            offset: 0,
-                            size: wgpu::BufferSize::new(4 * params.len() as u64),
-                        }),
-                    },
-                ]);
-                device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("resolve"),
-                    layout: &layouts.0,
-                    entries: &entries,
-                })
-            })
+            .or_insert_with(|| resolve_group(device, &layouts.0, tex, entry, buf, arena))
             .clone();
         // Recorded in the batch after its draws, which end their render
         // pass here (a resolve right after another shares its pass);
@@ -9112,46 +9182,156 @@ impl Drawer {
         m.dirty.push((a, b));
         m.dirty.sort_unstable();
         for k in m.views.values_mut().filter(|k| lo < k.hi && k.lo < hi) {
+            let rows = k.tex.height() / k.scale;
             if k.tex.mip_level_count() > 1 {
-                k.stale = Some((0, k.tex.height()));
+                k.stale = Some((0, rows));
                 continue;
             }
             // Tiled rows 32n..32n+32 are bytes block*n..block*(n+1).
             let y0 = (lo.saturating_sub(k.lo) / k.block * 32) as u32;
-            let y1 = ((hi - k.lo).div_ceil(k.block) * 32).min(u64::from(k.tex.height())) as u32;
+            let y1 = ((hi - k.lo).div_ceil(k.block) * 32).min(u64::from(rows)) as u32;
             k.stale = Some(k.stale.map_or((y0, y1), |(a, b)| (a.min(y0), b.max(y1))));
         }
         // A scaled copy under this resolve is stale; its buffer may serve
-        // the new one.
+        // the new one. One of another rectangle of the same destination
+        // surface (a band of a tiled frame) holds other texels and stays.
         let mut spare = None;
         m.scaled.retain(|c| {
-            let apart = c.hi <= lo || hi <= c.lo;
+            let other_texels = (c.lo, c.pitch, c.bytes) == (lo, pitch, dest_bytes)
+                && (c.rect.y1 <= rect.y0
+                    || rect.y1 <= c.rect.y0
+                    || c.rect.x1 <= rect.x0
+                    || rect.x1 <= c.rect.x0);
+            let apart = other_texels || c.hi <= lo || hi <= c.lo;
             if !apart {
                 spare = Some(c.buf.clone());
             }
             apart
         });
-        // Only 8_8_8_8 and 2_10_10_10 copies can be the presented front buffer.
-        if s > 1 && self.sharp_front && entry == 0 && params[6] <= 1 {
-            self.resolve_scaled(params, rect, pitch, tex, pipeline, i, (lo, hi), spare)?;
+        // Kept for every resolve at a scale above 1: a later draw samples
+        // the drawn pixels instead of their mean (see kept_texture), and a
+        // swap may show them (sharp_front).
+        if s > 1 {
+            let at = (rect, pitch, dest_bytes);
+            self.resolve_scaled(params, at, (tex, entry), pipeline, i, (lo, hi), spare)?;
         }
         self.forget_guest(lo, hi);
         self.timings.resolve_cpu += lap(&mut t);
         Ok(())
     }
 
-    /// The [`Scaled`] copy of the colour resolve [`Self::resolve_gpu`] just
-    /// recorded with `params`: the same shader over the host pixels, one
-    /// per guest pixel, into a buffer of its own (`spare` when the size
-    /// fits). Kept in mirror `i`, the oldest copies dropped past
-    /// [`SCALED_LIMIT`].
+    /// The decodes of [`Self::kept_texture`] from mirror `i`: rows `y0..y1`
+    /// (guest rows) of the base, then each mip level of `levels` (width,
+    /// height, pitch, guest address) whole. At `scale` above 1 (a single
+    /// level) rows `bands` hold come from those scaled copies, the others
+    /// from the mirror, each texel made `scale` x `scale`.
+    fn kept_decodes(
+        &self,
+        i: usize,
+        levels: &[(u32, u32, u32, u64)],
+        bands: &[(wgpu::Buffer, u32, u32, u32)],
+        scale: u32,
+        (y0, y1): (u32, u32),
+    ) -> Vec<Decode> {
+        let m = &self.mirrors[i];
+        let from_mirror = |level: usize, ly0: u32, rows: u32| {
+            let (lw, _, lpitch, la) = levels[level];
+            Decode {
+                level,
+                w: lw * scale,
+                y0: ly0 * scale,
+                rows: rows * scale,
+                pitch: lpitch,
+                offset: ((la - m.lo) / 4) as u32,
+                up: scale,
+                src: m.buf.clone(),
+                to_y: ly0 * scale,
+            }
+        };
+        if scale == 1 {
+            let mut jobs = vec![from_mirror(0, y0, y1 - y0)];
+            jobs.extend((1..levels.len()).map(|l| from_mirror(l, 0, levels[l].1)));
+            return jobs;
+        }
+        let (w, pitch, s) = (levels[0].0, levels[0].2, scale);
+        let mut jobs = Vec::new();
+        let mut next = y0;
+        for (buf, at, a, b) in bands {
+            let (a, b) = ((*a).max(y0), (*b).min(y1));
+            if a >= b {
+                continue;
+            }
+            if next < a {
+                jobs.push(from_mirror(0, next, a - next));
+            }
+            jobs.push(Decode {
+                level: 0,
+                w: s * w,
+                y0: s * (a - at),
+                rows: s * (b - a),
+                pitch: s * pitch,
+                offset: 0,
+                up: 1,
+                src: buf.clone(),
+                to_y: s * a,
+            });
+            next = b;
+        }
+        if next < y1 {
+            jobs.push(from_mirror(0, next, y1 - next));
+        }
+        jobs
+    }
+
+    /// The [`Scaled`] copies of mirror `i` that together hold a `w` x `h`
+    /// texture at guest address `addr` of `pitch` texels and `bytes` per
+    /// texel: resolves of whole rows to that address or to a later 32-row
+    /// block of it (a band of a tiled frame), at the same pitch. As
+    /// (buffer, texture row of the copy's row 0, first row, end row) in
+    /// guest rows, apart and by first row; empty at scale 1.
+    fn scaled_bands(
+        &self,
+        i: usize,
+        (addr, pitch, bytes): (u64, u32, u64),
+        w: u32,
+        h: u32,
+    ) -> Vec<(wgpu::Buffer, u32, u32, u32)> {
+        if self.scale == 1 {
+            return Vec::new();
+        }
+        // Tiled rows 32n..32n+32 are bytes block*n..block*(n+1).
+        let block = u64::from(pitch) * 32 * bytes;
+        let mut bands: Vec<_> = (self.mirrors[i].scaled.iter())
+            .filter(|c| {
+                (c.pitch, u64::from(c.bytes)) == (pitch, bytes)
+                    && c.lo >= addr
+                    && (c.lo - addr).is_multiple_of(block)
+                    && c.rect.x0 == 0
+                    && c.rect.x1 >= w
+            })
+            .filter_map(|c| {
+                let at = u32::try_from((c.lo - addr) / block * 32).ok()?;
+                let (a, b) = (at + c.rect.y0, (at + c.rect.y1).min(h));
+                (a < b).then(|| (c.buf.clone(), at, a, b))
+            })
+            .collect();
+        // Resolves over a copy's rows drop it, so they are apart.
+        bands.sort_by_key(|b| b.2);
+        bands
+    }
+
+    /// The [`Scaled`] copy of the resolve [`Self::resolve_gpu`] just
+    /// recorded with `params` from `tex` by `resolve_pipelines` entry
+    /// `entry`: the same shader over the host pixels, one per guest pixel,
+    /// into a buffer of its own (`spare` when the size fits) of
+    /// `dest_bytes` per texel. Kept in mirror `i`, the oldest copies
+    /// dropped past [`SCALED_LIMIT`].
     #[allow(clippy::too_many_arguments)]
     fn resolve_scaled(
         &mut self,
-        mut params: [u32; 12],
-        rect: resolve::Rect,
-        pitch: u32,
-        tex: &wgpu::Texture,
+        mut params: [u32; RESOLVE_PARAMS],
+        (rect, pitch, dest_bytes): (resolve::Rect, u32, u32),
+        (tex, entry): (&wgpu::Texture, usize),
         pipeline: &wgpu::ComputePipeline,
         i: usize,
         (lo, hi): (u64, u64),
@@ -9159,7 +9339,7 @@ impl Drawer {
     ) -> Result<(), Skip> {
         let s = self.scale;
         let Ok(extent) =
-            xenon_texture::tile::tiled_extent_2d(s * rect.x1, s * rect.y1, s * pitch, 4)
+            xenon_texture::tile::tiled_extent_2d(s * rect.x1, s * rect.y1, s * pitch, dest_bytes)
         else {
             return Ok(());
         };
@@ -9186,30 +9366,9 @@ impl Drawer {
                 mapped_at_creation: false,
             })
         });
-        let view = tex.create_view(&Default::default());
         let arena = self.arena.as_ref().expect("staged");
-        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("scaled resolve"),
-            layout: &self.resolve_layouts[0].0,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: arena,
-                        offset: 0,
-                        size: wgpu::BufferSize::new(4 * params.len() as u64),
-                    }),
-                },
-            ],
-        });
+        let layout = &self.resolve_layouts[entry].0;
+        let bg = resolve_group(&self.device, layout, tex, entry, &buf, arena);
         // Staging may have submitted the batch with the resolve: then after
         // it, in the next.
         let pass = self.compute_pass(PassEnd::Resolve);
@@ -9222,6 +9381,7 @@ impl Drawer {
             hi,
             rect,
             pitch,
+            bytes: dest_bytes,
             buf,
             stamp: self.scaled_clock,
         });
@@ -9280,6 +9440,7 @@ impl Drawer {
                 .find(|c| {
                     c.lo == lo
                         && c.pitch == pitch
+                        && c.bytes == 4
                         && (c.rect.x0, c.rect.y0) == (0, 0)
                         && c.rect.x1 >= width
                         && c.rect.y1 >= height
