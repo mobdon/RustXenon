@@ -60,6 +60,9 @@
 //! depth (Xenos stores depth tiles with their halves swapped). Depth
 //! destinations take `frag_depth`, then, without
 //! shader stencil export, the stencil one bit per pass as Xenia does.
+//! A resolve's colour clear also clears the colour targets of other
+//! formats on the same words (one base, pitch, sample count and sample
+//! size), each in its own format, before the resolve's own target.
 //! Other aliasing is not modelled: each key keeps its own pixels. A newer
 //! target on the same tiles that cannot be transferred (a colour format
 //! other than `k_8_8_8_8`), a newer target at the same base and pitch
@@ -1481,6 +1484,19 @@ fn edram_range(k: RenderTargetKey, rows: u32, msaa: u32) -> (u32, u32) {
 fn transferable(a: TargetFormat, b: TargetFormat) -> bool {
     let word = |f: TargetFormat| f == TargetFormat::Rgba8 || f.is_depth();
     word(a) && word(b)
+}
+
+/// Whether colour targets `a` and `b`, each with its msaa_samples, are one
+/// set of EDRAM words pixel for pixel: one base, pitch, sample count and
+/// sample size, in two formats. A clear of one writes the other's words.
+fn shares_words((a, a_msaa): (RenderTargetKey, u32), (b, b_msaa): (RenderTargetKey, u32)) -> bool {
+    a != b
+        && !a.format.is_depth()
+        && !b.format.is_depth()
+        && a.base_tiles == b.base_tiles
+        && a.pitch == b.pitch
+        && a_msaa == b_msaa
+        && row_width(a, a_msaa) == row_width(b, b_msaa)
 }
 
 /// Draw pipelines kept: a long run made about 300, each with its shaders
@@ -5960,8 +5976,9 @@ impl Drawer {
             let same_tiles = row_width(k, w.msaa) == row_width(key, msaa);
             if k.base_tiles == key.base_tiles && (k.pitch == key.pitch || same_tiles) {
                 // shortcut: colour targets of different formats at one base
-                // and pitch keep their own pixels, silently; transfer them
-                // too if a capture reinterprets colour in place.
+                // and pitch keep their own pixels, silently, but for resolve
+                // clears (`shares_words`); transfer them too if a capture
+                // reinterprets drawn colour in place.
                 let with_depth = k.format.is_depth() || key.format.is_depth();
                 if k.pitch == key.pitch && !with_depth {
                     continue;
@@ -8775,7 +8792,8 @@ impl Drawer {
     }
 
     /// Performs a resolve: copy, then the colour and depth clears (also when
-    /// the copy is unsupported). Ok(false) when the rectangle is empty.
+    /// the copy is unsupported); the colour clear reaches the targets of
+    /// other formats on its words too. Ok(false) when the rectangle is empty.
     ///
     /// Copy commands: `Raw` and `Convert` both convert from the source to
     /// the destination format, as in Xenia, whose resolve shaders do not
@@ -8837,8 +8855,24 @@ impl Drawer {
             colors[r.src_select as usize] = Some(key);
             let value = formats::clear_value(r.color_clear, r.color_clear_lo);
             let t = Instant::now();
+            // Targets of other formats on the same words take the clear in
+            // their format, else a pass drawing only part of one keeps its
+            // older image in the rest. Before `key`, so `key` stays the
+            // newest write a transfer to depth reads.
+            let cleared = (key, r.msaa_samples);
+            let aliases: Vec<_> = self
+                .targets
+                .keys()
+                .map(|&k| (k, self.written.get(&k).map_or(0, |w| w.msaa)))
+                .filter(|&other| shares_words(cleared, other))
+                .collect();
+            for (k, msaa) in aliases {
+                let color = formats::clear_color(k.format, value);
+                let with = ([Some(k), None, None, None], None);
+                self.clear((k, msaa), rect, color, 0.0, 0, with, report)?;
+            }
             self.clear(
-                (key, r.msaa_samples),
+                cleared,
                 rect,
                 formats::clear_color(key.format, value),
                 0.0,
@@ -10166,6 +10200,36 @@ fn host_texture_format(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A colour clear reaches the other targets on its EDRAM words only:
+    /// one base, pitch, sample count and sample size, another format.
+    #[test]
+    fn clears_share_words_at_one_base_pitch_and_sample() {
+        let at = |base_tiles, pitch, format| RenderTargetKey {
+            base_tiles,
+            pitch,
+            format,
+        };
+        use TargetFormat::*;
+        let rgba8 = (at(720, 1280, Rgba8), 0);
+        for other in [(at(720, 1280, Float7e3), 0), (at(720, 1280, Float32), 0)] {
+            assert!(shares_words(rgba8, other), "{other:?}");
+        }
+        // Itself; another base, pitch or sample count; 64-bit samples; depth.
+        for other in [
+            rgba8,
+            (at(721, 1280, Float7e3), 0),
+            (at(720, 640, Float7e3), 0),
+            (at(720, 1280, Float7e3), 1),
+            (at(720, 1280, Rgba16Float), 0),
+            (at(720, 1280, D24S8), 0),
+        ] {
+            assert!(!shares_words(rgba8, other), "{other:?}");
+        }
+        // 64-bit samples share with each other, at 4x too.
+        let rgba16f = (at(0, 640, Rgba16Float), 2);
+        assert!(shares_words(rgba16f, (at(0, 640, Rg32Float), 2)));
+    }
 
     /// A full memo loses its least recently used entries only: those of
     /// the replays still drawing stay.
