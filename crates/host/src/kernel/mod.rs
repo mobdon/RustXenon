@@ -111,7 +111,7 @@ pub struct Kernel {
     pub time_stamp_bundle: u32,
     /// How network, sign-in and privilege calls answer, from [`Setup::net`].
     pub net: net::NetMode,
-    /// `XENON_NET_TRACE` is set: [`net::traced`] logs.
+    /// `XENON_NET_TRACE=1` (exactly `1`): [`net::traced`] logs.
     pub net_trace: bool,
 }
 

@@ -133,6 +133,8 @@ pub fn traced_buffer(rt: &Runtime, c: &mut Context, body: GuestFn, buf: Option<(
 /// comes from the title and may point anywhere.
 fn peek(rt: &Runtime, p: u32, n: u32) -> String {
     let n = n.min(TRACE_BYTES);
+    // `readable` answers true for any range when guarded memory is off, so
+    // the wrap check stays: it keeps the trace from reading wrapped bytes.
     if p == 0 || p.checked_add(n).is_none() || !xenon_rt::guard::readable(p, n) {
         return format!("unreadable {p:#x}");
     }
@@ -288,8 +290,8 @@ mod tests {
     }
 
     /// The default mode reports no link-less network with online answers
-    /// elsewhere, nor "pending" answers a title would poll. A lobby mode
-    /// gets the same checks.
+    /// elsewhere, nor "pending" answers a title would poll. It checks only
+    /// the default: a lobby mode needs its own test when it is added.
     #[test]
     fn default_mode_is_not_half_online() {
         let mode = NetMode::default();
