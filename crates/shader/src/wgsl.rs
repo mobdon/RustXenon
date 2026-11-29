@@ -183,9 +183,54 @@ pub const PIXEL_FLOAT_CONST_BASE: u32 = 256;
 pub const DEPTH_MEMBER: &str = "    @builtin(frag_depth) depth: f32,\n";
 pub const DEPTH_STORE: &str = "    out.depth = clamp(o_depth.x, 0.0, 1.0);\n";
 
-/// Control-flow steps a single invocation may take before the program is cut
-/// short, so a broken loop cannot hang the GPU.
-pub const WATCHDOG_STEPS: u32 = 65536;
+/// Fewest control-flow steps a single invocation may take before the
+/// program is cut short, so a broken loop cannot hang the GPU. A program
+/// with loops or calls gets more: see [`watchdog_steps`].
+///
+/// Why this value: a runaway backward jump runs every pixel of a draw to the
+/// limit, and Windows resets the GPU when one submission runs over 2 s. A
+/// step is one control-flow instruction, and an exec in it can run several
+/// ALU and fetch instructions. At 65536 one runaway full-screen pass at
+/// 1280x720 was about 6e10 steps; at 4096 it is about 3.8e9 at drawing
+/// scale 1 and 1.5e10 at scale 2, just under a 2^34 (1.7e10) budget.
+pub const WATCHDOG_STEPS: u32 = 4096;
+
+/// Most passes of one loop: the loop count is 8 bits.
+const MAX_LOOP_PASSES: u64 = 255;
+
+/// Depth of the translated loop stack and of the call stack.
+const MAX_NESTING: u32 = 4;
+
+/// The step limit of one program: an upper bound on the steps it can take
+/// with no backward jump, and never less than [`WATCHDOG_STEPS`].
+///
+/// Why this bound: without a backward jump each call frame walks its
+/// instructions forward once per pass of the loops around it. Loops nest at
+/// most [`MAX_NESTING`] deep with at most [`MAX_LOOP_PASSES`] passes, and
+/// calls nest at most [`MAX_NESTING`] deep, so a frame tree has at most
+/// (calls + 1)^4 frames. A call can re-enter a loop from inside it, so with
+/// calls every loop level is counted. Only a backward jump (never bounded
+/// on hardware either) can run past this.
+pub fn watchdog_steps(cf: &[CfInstr]) -> u32 {
+    let loops = cf
+        .iter()
+        .filter(|c| matches!(c, CfInstr::LoopStart { .. }))
+        .count() as u32;
+    let calls = cf
+        .iter()
+        .filter(|c| matches!(c, CfInstr::CondCall { .. }))
+        .count() as u64;
+    let loop_levels = if calls == 0 {
+        loops
+    } else {
+        loops.saturating_mul(MAX_NESTING)
+    }
+    .min(MAX_NESTING);
+    let bound = (cf.len() as u64)
+        .saturating_mul(MAX_LOOP_PASSES.pow(loop_levels))
+        .saturating_mul((calls + 1).saturating_pow(MAX_NESTING));
+    u32::try_from(bound).unwrap_or(u32::MAX).max(WATCHDOG_STEPS)
+}
 
 /// Number of temporary registers addressable by a program (6-bit fields).
 pub const TEMP_REGISTERS: u32 = 64;
@@ -424,7 +469,7 @@ pub fn translate_with(
         }
     }
     Ok(Translated {
-        wgsl: g.finish(prog.cf.len() as u32),
+        wgsl: g.finish(prog.cf.len() as u32, watchdog_steps(&prog.cf)),
         info: g.info,
     })
 }
@@ -1381,7 +1426,7 @@ impl Gen {
         Ok(())
     }
 
-    fn finish(&self, cf_count: u32) -> String {
+    fn finish(&self, cf_count: u32, max_steps: u32) -> String {
         let mut s = String::new();
         if self.stage == ShaderStage::Pixel {
             // The pc-switch dispatch is never uniform control flow as far as
@@ -1537,7 +1582,7 @@ fn cnst(i: i32) -> vec4<f32> {
             "    var pc: u32 = 0u;
     var steps: u32 = 0u;
     loop {{
-        if (pc >= {cf_count}u || steps >= {WATCHDOG_STEPS}u) {{
+        if (pc >= {cf_count}u || steps >= {max_steps}u) {{
             break;
         }}
         steps += 1u;

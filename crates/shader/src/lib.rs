@@ -96,8 +96,11 @@
 //! 6 bits; relative indices wrap modulo 64 like Xenia's interpreter). The
 //! control-flow program runs as `loop { switch pc { ... } }`, one case per
 //! control-flow instruction, with a 4-deep loop stack (count and aL) and a
-//! 4-deep call stack. The loop stops after [`WATCHDOG_STEPS`] steps so a bad
-//! loop cannot hang the GPU.
+//! 4-deep call stack. The loop stops after [`watchdog_steps`] steps (an upper
+//! bound on the steps a program takes without a backward jump, at least
+//! [`WATCHDOG_STEPS`]), to keep a bad loop from hanging the GPU. With
+//! loops or calls the bound can still be large enough for a runaway pass
+//! to reach the GPU timeout.
 //!
 //! Multiplies (`mul`, `mad`, `dp*`, `dst`, `muls*`) follow the Shader Model 3
 //! rule Xenia implements: if either factor is 0 the product is 0, even for
@@ -111,7 +114,8 @@ pub mod ucode;
 mod wgsl;
 
 pub use wgsl::{
-    translate, translate_with, Error, ParamGen, ParamGenPrimitive, ShaderInfo, ShaderStage,
-    Translated, VertexFetchReach, DEPTH_MEMBER, DEPTH_STORE, PIXEL_FLOAT_CONSTS_BINDING,
-    PIXEL_FLOAT_CONST_BASE, TEMP_REGISTERS, VERTEX_FLOAT_CONSTS_BINDING, WATCHDOG_STEPS,
+    translate, translate_with, watchdog_steps, Error, ParamGen, ParamGenPrimitive, ShaderInfo,
+    ShaderStage, Translated, VertexFetchReach, DEPTH_MEMBER, DEPTH_STORE,
+    PIXEL_FLOAT_CONSTS_BINDING, PIXEL_FLOAT_CONST_BASE, TEMP_REGISTERS,
+    VERTEX_FLOAT_CONSTS_BINDING, WATCHDOG_STEPS,
 };
