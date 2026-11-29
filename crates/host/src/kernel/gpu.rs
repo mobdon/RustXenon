@@ -7,6 +7,7 @@
 
 use super::video::GPU_REGS;
 use super::*;
+use std::sync::mpsc::{Receiver, SyncSender};
 use std::sync::Arc;
 use xenon_gpu::{Command, Endian, EventKind, GuestRead, Recorder, WaitRegMem};
 
@@ -168,6 +169,36 @@ impl CommandCounts {
     }
 }
 
+/// Emptied command lists kept for the command processor to record into,
+/// about the ring spans of a frame (4 on a heavy street): a list that
+/// already has its capacity neither regrows (copying itself) nor touches
+/// fresh pages, as a new list did in every span.
+const SPARE_COMMAND_LISTS: usize = 4;
+
+/// Lists holding more than this are freed, not kept: a rare huge span (a
+/// loading screen) would otherwise hold its memory for good. A kept list is
+/// never shrunk, so every list going round keeps the largest capacity it
+/// grew to, up to this: the spares, the recorder's, and those queued for or
+/// being replayed (about two frames of spans at the default
+/// `XENON_DRAW_AHEAD=1`, more when set higher), some 13 lists or 100 MB at
+/// worst. By the copying they cost, a heavy street's lists come to about
+/// 3 MB a frame.
+const MAX_SPARE_COMMAND_BYTES: usize = 8 << 20;
+
+/// The "draw free" thread: drops each replayed span's commands, so their
+/// own buffers are freed off the command and draw threads, and hands the
+/// emptied list back while fewer than [`SPARE_COMMAND_LISTS`] wait. Ends
+/// when the draw thread drops `spent`.
+fn recycle_commands(spent: Receiver<Vec<Command>>, back: SyncSender<Vec<Command>>) {
+    for mut cmds in spent {
+        cmds.clear();
+        if cmds.capacity() * std::mem::size_of::<Command>() <= MAX_SPARE_COMMAND_BYTES {
+            // Enough wait, or the command processor is gone: freed here.
+            let _ = back.try_send(cmds);
+        }
+    }
+}
+
 /// The guest range every physical view aliases to (see [`physical_ranges`]).
 const PHYSICAL_VIEW: (u64, u64) = (0xA000_0000, 0xC000_0000);
 
@@ -214,8 +245,9 @@ pub struct Gpu {
 
 enum Draw {
     Inline(Box<DrawSide>),
-    /// Batches go to the draw thread through this queue.
-    Thread(Arc<xenon_gpu::ahead::Ahead<Span>>),
+    /// Batches go to the draw thread through this queue; their emptied
+    /// command lists come back on the receiver ([`recycle_commands`]).
+    Thread(Arc<xenon_gpu::ahead::Ahead<Span>>, Receiver<Vec<Command>>),
 }
 
 /// The drawer and what it reports, on the GPU thread or the draw thread.
@@ -522,9 +554,10 @@ impl Gpu {
         // small allocations a frame, made on the command thread, were a
         // twentieth of the draw thread to free there.
         let (spent, freer) = std::sync::mpsc::channel::<Vec<Command>>();
+        let (back, spare) = std::sync::mpsc::sync_channel(SPARE_COMMAND_LISTS);
         let _ = std::thread::Builder::new()
             .name("draw free".into())
-            .spawn(move || freer.into_iter().for_each(drop));
+            .spawn(move || recycle_commands(freer, back));
         let spawned = std::thread::Builder::new()
             .name("draw".into())
             .spawn(move || {
@@ -544,7 +577,7 @@ impl Gpu {
                 crate::log(&format!(
                     "[draw] on its own thread, up to {ahead} frames behind"
                 ));
-                self.draw = Some(Draw::Thread(q));
+                self.draw = Some(Draw::Thread(q, spare));
             }
             Err(e) => crate::log(&format!("[draw] no draw thread: {e}")),
         }
@@ -593,7 +626,7 @@ impl Gpu {
             .rec
             .record_ring(&Physical(rt), ring, words, rptr, wptr)
             .unwrap_or(wptr);
-        let cmds = std::mem::take(&mut self.rec.commands);
+        let cmds = self.take_commands();
         self.rec.warnings.clear();
         if capture::BUNDLE.load(std::sync::atomic::Ordering::Relaxed) {
             for c in &cmds {
@@ -616,7 +649,7 @@ impl Gpu {
                 cmds = span.cmds;
                 going
             }
-            Some(Draw::Thread(q)) => {
+            Some(Draw::Thread(q, _)) => {
                 let swaps = cmds
                     .iter()
                     .filter(|c| matches!(c, Command::Swap { .. }))
@@ -640,6 +673,16 @@ impl Gpu {
             k.extend(cmds);
         }
         r
+    }
+
+    /// The commands recorded so far. The recorder goes on in a list the
+    /// draw free thread gave back when one is there, else in a new one.
+    fn take_commands(&mut self) -> Vec<Command> {
+        let spare = match &self.draw {
+            Some(Draw::Thread(_, spare)) => spare.try_recv().unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        std::mem::replace(&mut self.rec.commands, spare)
     }
 
     fn apply(&mut self, rt: &Runtime, c: &Command, idle: &mut dyn FnMut(&mut Gpu)) {
@@ -1232,6 +1275,62 @@ mod tests {
             }
         )));
         assert_eq!(r.regs.fetch_constant(0)[1], 0x0012_3086);
+    }
+
+    #[test]
+    fn replayed_command_lists_come_back_empty_and_bounded() {
+        let (spent, freer) = std::sync::mpsc::channel();
+        let (back, spare) = std::sync::mpsc::sync_channel(SPARE_COMMAND_LISTS);
+        let limit = MAX_SPARE_COMMAND_BYTES / std::mem::size_of::<Command>();
+        spent.send(Vec::with_capacity(limit + 1)).unwrap();
+        spent.send(Vec::with_capacity(limit)).unwrap();
+        for _ in 0..SPARE_COMMAND_LISTS {
+            let mut cmds = Vec::with_capacity(100);
+            cmds.push(Command::WriteRegisters {
+                base: 1,
+                values: vec![2, 3],
+            });
+            spent.send(cmds).unwrap();
+        }
+        // The draw thread is gone: the free thread ends and drops its side.
+        drop(spent);
+        recycle_commands(freer, back);
+        let lists: Vec<_> = spare.try_iter().collect();
+        // Over the size limit freed; past the spare count freed too.
+        assert_eq!(lists.len(), SPARE_COMMAND_LISTS);
+        assert_eq!(lists[0].capacity(), limit);
+        assert!(lists.iter().all(|c| c.is_empty()));
+        assert!(lists[1..].iter().all(|c| c.capacity() >= 100));
+        assert!(matches!(
+            spare.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        ));
+    }
+
+    #[test]
+    fn the_recorder_goes_on_in_a_returned_list() {
+        let (back, spare) = std::sync::mpsc::sync_channel(SPARE_COMMAND_LISTS);
+        let q = Arc::new(xenon_gpu::ahead::Ahead::new(1, 1));
+        let mut g = Gpu {
+            draw: Some(Draw::Thread(q, spare)),
+            ..Default::default()
+        };
+        let words = swap_packets([0; 6], 0, 1280, 720);
+        let mem = xenon_gpu::SliceMemory::default();
+        back.send(Vec::with_capacity(64)).unwrap();
+        g.rec.record_words(&mem, &words);
+        let swapped = |c: &Vec<Command>| c.iter().any(|c| matches!(c, Command::Swap { .. }));
+        assert!(swapped(&g.take_commands()));
+        assert!(g.rec.commands.is_empty());
+        assert_eq!(g.rec.commands.capacity(), 64);
+        // None came back: a new list, as without the draw thread.
+        g.rec.record_words(&mem, &words);
+        assert!(swapped(&g.take_commands()));
+        assert_eq!(g.rec.commands.capacity(), 0);
+        g.draw = None;
+        g.rec.record_words(&mem, &words);
+        assert!(swapped(&g.take_commands()));
+        assert_eq!(g.rec.commands.capacity(), 0);
     }
 
     #[test]
