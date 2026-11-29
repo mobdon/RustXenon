@@ -572,6 +572,10 @@ pub struct Timings {
     /// Draws whose constants block equals the last one staged in the same
     /// batch, bound from there instead of staged again.
     pub consts_reused: u32,
+    /// Draws that set group 0: the first of each pass, and any whose group
+    /// or offsets differ from those the pass has bound. Each costs a bind on
+    /// the draw thread and its validation at submit.
+    pub group0_binds: u32,
     /// Draws that bound indices staged earlier (by another draw of the same
     /// index buffer, in any replay since the arena last wrapped).
     pub indices_reused: u32,
@@ -665,6 +669,7 @@ impl std::ops::AddAssign<&Timings> for Timings {
         self.windows_reused += t.windows_reused;
         self.reused_bytes += t.reused_bytes;
         self.consts_reused += t.consts_reused;
+        self.group0_binds += t.group0_binds;
         self.indices_reused += t.indices_reused;
         self.texture_groups_reused += t.texture_groups_reused;
         self.texture_sets_reused += t.texture_sets_reused;
@@ -1492,7 +1497,7 @@ fn translate_words(words: &[u32], vertex: bool, param_gen: Option<ParamGen>) -> 
     } else {
         xenon_shader::ShaderStage::Pixel
     };
-    xenon_shader::translate_with(words, s, param_gen)
+    xenon_shader::translate_with(words, s, param_gen, xenon_shader::Group0::Dynamic)
         .map(Arc::new)
         .map_err(|e| e.to_string())
 }
@@ -3012,7 +3017,7 @@ fn alpha_extra(colorcontrol: u32, writes_c0: bool) -> u16 {
 
 /// A translated pixel shader that discards the pixels failing the alpha
 /// test and alpha to mask of `extra` (see [`alpha_extra`]), compared with
-/// `consts.alpha_ref`.
+/// `xe_alpha_ref()`.
 fn alpha_test_wgsl(ps: &str, extra: u16) -> Result<String, String> {
     const STORE: &str = "    out.c0 = o_col[0];
 ";
@@ -3026,12 +3031,12 @@ fn alpha_test_wgsl(ps: &str, extra: u16) -> Result<String, String> {
     if extra & 2 != 0 {
         let pass = match (extra >> 2) & 7 {
             0 => "false",
-            1 => "o_col[0].w < consts.alpha_ref",
-            2 => "o_col[0].w == consts.alpha_ref",
-            3 => "o_col[0].w <= consts.alpha_ref",
-            4 => "o_col[0].w > consts.alpha_ref",
-            5 => "o_col[0].w != consts.alpha_ref",
-            _ => "o_col[0].w >= consts.alpha_ref",
+            1 => "o_col[0].w < xe_alpha_ref()",
+            2 => "o_col[0].w == xe_alpha_ref()",
+            3 => "o_col[0].w <= xe_alpha_ref()",
+            4 => "o_col[0].w > xe_alpha_ref()",
+            5 => "o_col[0].w != xe_alpha_ref()",
+            _ => "o_col[0].w >= xe_alpha_ref()",
         };
         test += &format!(
             "    if !({pass}) {{ discard; }}
@@ -3060,7 +3065,7 @@ fn alpha_test_wgsl(ps: &str, extra: u16) -> Result<String, String> {
         };
         test += &format!(
             "    let xe_a2m_px = vec2<u32>({pos}.xy) & vec2<u32>(1u);
-    let xe_a2m_offset = extractBits(consts.alpha_to_mask, xe_a2m_px.x * 4u + xe_a2m_px.y * 2u, 2u);
+    let xe_a2m_offset = extractBits(xe_alpha_to_mask(), xe_a2m_px.x * 4u + xe_a2m_px.y * 2u, 2u);
     if !(o_col[0].w >= 1.0 - f32(xe_a2m_offset) * 0.25) {{ discard; }}
 "
         );
@@ -8279,11 +8284,8 @@ impl Drawer {
             pass.set_pipeline(&pipeline);
             bound.pipeline = Some(pipeline);
         }
-        if bound
-            .g0
-            .as_ref()
-            .is_none_or(|(g, o)| *g != g0 || *o != offsets)
-        {
+        let bind_g0 = (bound.g0.as_ref()).is_none_or(|(g, o)| *g != g0 || *o != offsets);
+        if bind_g0 {
             pass.set_bind_group(0, &g0, &offsets);
             bound.g0 = Some((g0, offsets));
         }
@@ -8329,6 +8331,7 @@ impl Drawer {
         // targets flushes the batch first, so stamps follow submit order.
         // The targets of one draw share its stamp: none is newer than
         // another, and the next draw to any of them finds no newer target.
+        self.timings.group0_binds += u32::from(bind_g0);
         self.clock += 1;
         for k in color.into_iter().flatten() {
             self.stamp_written(k, rows, msaa);
@@ -11040,7 +11043,7 @@ mod tests {
         let ps = alpha_test_wgsl(store, alpha_extra(0x0E, true)).unwrap();
         assert_eq!(
             ps,
-            "    if !(o_col[0].w >= consts.alpha_ref) { discard; }
+            "    if !(o_col[0].w >= xe_alpha_ref()) { discard; }
     out.c0 = o_col[0];
 "
         );
