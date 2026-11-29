@@ -1328,6 +1328,35 @@ fn dropped_pipeline_is_made_again_and_draws_the_same() {
     assert!(kept == d.read_render_target(COLOR_KEY, 0, 0, W, H).unwrap());
 }
 
+/// The last draw's pipeline, taken again without a lookup, still counts
+/// as used by every draw of it: past the cap the pipeline used least
+/// recently goes (the repeated one), not one drawn after it.
+#[test]
+fn repeated_pipeline_keeps_its_place_in_the_eviction_order() {
+    let Some(mut d) = drawer() else { return };
+    // Only the draws' own pipelines: none widened for the clear's pass.
+    d.superset_passes = false;
+    d.set_pipeline_cap(2);
+    let mut mem = memory();
+    mem.write_words(VERTS, &full_triangle(WHITE, 0.0));
+    let mut s = Stream::default();
+    s.setup()
+        .resolve(&mut mem, W, H, false, Some((rgba(CLEAR), 0)))
+        .shader(false, &vs_color())
+        .shader(true, &ps_interp())
+        .vertex_fetch(0, VERTS, 12);
+    // Three pipelines by their blend: none, colour one + one, both one + one.
+    let (a, b, c) = (0x0001_0001, 1 | (1 << 8), 0x0101_0101);
+    for blend in [a, a, a, b, c, b] {
+        s.regs(RB_BLENDCONTROL0, &[blend])
+            .draw_auto(PRIM_TRI_LIST, 3);
+    }
+    let report = run(&mut d, &s, &mut mem);
+    assert_eq!(report.draws, 6, "{report:?}");
+    // `c` drops `a` (last drawn before `b`), so `b` draws again as kept.
+    assert_eq!(report.timings.pipelines_created, 3, "{report:?}");
+}
+
 /// RB_COLOR_MASK keeps the masked channels of the render target.
 #[test]
 fn colour_write_mask() {
@@ -2140,6 +2169,39 @@ fn pixel_param_gen_point_flag() {
         }
         assert!(near(p, want, 1), "SQ_PROGRAM_CNTL {program_cntl:#x}: {p:?}");
     }
+}
+
+/// A scale change drops the pipelines that take the scale (pixel parameter
+/// generation), with the last draw's pipeline that the next draw of the
+/// same state would take without a lookup: it draws as a drawer made at
+/// the new scale.
+#[test]
+fn param_gen_after_a_scale_change_draws_at_the_new_scale() {
+    let image = |d: &mut xenon_draw::Drawer| {
+        let mut mem = memory();
+        mem.write_words(VERTS, &winding_pair());
+        let s = param_gen_stream(&mut mem, 0, 1 << 18, PRIM_TRI_LIST, 6);
+        let report = run(d, &s, &mut mem);
+        assert_eq!(report.draws, 1, "{report:?}");
+        d.read_render_target(COLOR_KEY, 0, 0, W, H).unwrap()
+    };
+    let Some(mut d) = drawer() else { return };
+    // The draw's own pipeline: none widened for the clear's pass.
+    d.superset_passes = false;
+    let other = if d.scale() == 1 { 2 } else { 1 };
+    // Made by the first, found by the second (which keeps it).
+    image(&mut d);
+    image(&mut d);
+    if d.set_scale(other) != other {
+        eprintln!("SKIP: the device cannot draw at scale {other}");
+        return;
+    }
+    let changed = image(&mut d);
+    drop(d);
+    let Some(mut fresh) = drawer() else { return };
+    fresh.superset_passes = false;
+    assert_eq!(fresh.set_scale(other), other);
+    assert!(changed == image(&mut fresh), "drawn with the old scale");
 }
 
 /// Draws the triangle of `triangle_interpolates_vertex_colours` and
