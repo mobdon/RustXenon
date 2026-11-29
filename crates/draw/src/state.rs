@@ -12,6 +12,7 @@
 
 use xenon_gpu::regs;
 use xenon_gpu::RegisterFile;
+use xenon_shader::Group0;
 
 fn sign_extend(v: u32, bits: u32) -> i32 {
     let shift = 32 - bits;
@@ -264,11 +265,14 @@ pub fn scissor(r: &RegisterFile, width: u32, height: u32) -> PixelRect {
     (x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32)
 }
 
+/// Words of [`epilogue`]: three quads.
+pub const EPILOGUE_WORDS: usize = 12;
+
 /// Uniform for the vertex epilogue the drawer appends to every vertex
 /// shader (`XeDraw` in WGSL): guest position -> host clip space for a host
 /// viewport covering the whole render target, `width` x `height` guest
 /// pixels drawn at `px_scale` host pixels per guest pixel.
-pub fn epilogue(r: &RegisterFile, width: u32, height: u32, px_scale: u32) -> [u32; 12] {
+pub fn epilogue(r: &RegisterFile, width: u32, height: u32, px_scale: u32) -> [u32; EPILOGUE_WORDS] {
     let vte = r.get(regs::PA_CL_VTE_CNTL);
     let get = |bit: u32, reg: u32, default: f32| {
         if vte & bit != 0 {
@@ -328,35 +332,62 @@ pub fn epilogue(r: &RegisterFile, width: u32, height: u32, px_scale: u32) -> [u3
     out
 }
 
-/// WGSL appended to every vertex shader; `out.pos = o_pos;` becomes
-/// `out.pos = xe_epilogue(o_pos);`.
-pub const EPILOGUE_WGSL: &str = "
+/// WGSL appended to every vertex shader read with `group0`;
+/// `out.pos = o_pos;` becomes `out.pos = xe_epilogue(o_pos);`.
+pub fn epilogue_wgsl(group0: Group0) -> String {
+    // `xe_draw()` reads the uniform at binding 2, or the record's first quads.
+    let xe_draw = match group0 {
+        Group0::Dynamic => DYNAMIC_EPILOGUE,
+        Group0::Record => RECORD_EPILOGUE,
+    };
+    xe_draw.to_string() + EPILOGUE_WGSL
+}
+
+const DYNAMIC_EPILOGUE: &str = "
+@group(0) @binding(2) var<uniform> xe_draw_uniform: XeDraw;
+
+fn xe_draw() -> XeDraw {
+    return xe_draw_uniform;
+}
+";
+
+const RECORD_EPILOGUE: &str = "
+fn xe_draw() -> XeDraw {
+    let at = xe_rec[1].w;
+    return XeDraw(
+        bitcast<vec4<f32>>(xe_quads[at]),
+        bitcast<vec4<f32>>(xe_quads[at + 1u]),
+        xe_quads[at + 2u],
+    );
+}
+";
+
+const EPILOGUE_WGSL: &str = "
 struct XeDraw {
     ndc_scale: vec4<f32>,
     ndc_offset: vec4<f32>,
     flags: vec4<u32>,
 }
 
-@group(0) @binding(2) var<uniform> xe_draw: XeDraw;
-
 // Guest position -> host clip space. flags: x = XY already divided by W,
 // y = Z already divided by W, z = W is W (else 1/W), as PA_CL_VTE_CNTL;
 // w = host pixels per guest pixel. ndc_scale.w and ndc_offset.w are the
 // target's guest width and height.
 fn xe_epilogue(p: vec4<f32>) -> vec4<f32> {
+    let d = xe_draw();
     var w = p.w;
-    if (xe_draw.flags.z == 0u) {
+    if (d.flags.z == 0u) {
         w = 1.0 / w;
     }
     var xy = p.xy;
-    if (xe_draw.flags.x != 0u) {
+    if (d.flags.x != 0u) {
         xy = xy * w;
     }
     var z = p.z;
-    if (xe_draw.flags.y != 0u) {
+    if (d.flags.y != 0u) {
         z = z * w;
     }
-    var xyz = vec3<f32>(xy, z) * xe_draw.ndc_scale.xyz + xe_draw.ndc_offset.xyz * w;
+    var xyz = vec3<f32>(xy, z) * d.ndc_scale.xyz + d.ndc_offset.xyz * w;
     // Above scale 1 an edge through guest pixel centres would cut each of
     // those guest pixels' host pixels in half, where the scale 1 tie rule
     // takes or leaves the whole guest pixel. A vertex on a guest pixel
@@ -367,9 +398,9 @@ fn xe_epilogue(p: vec4<f32>) -> vec4<f32> {
     // shortcut: a snapped vertex keeps its outputs, so they interpolate
     // half a host pixel off; compensate in the rectangle shader if a pass
     // shows the shift.
-    let s = f32(xe_draw.flags.w);
+    let s = f32(d.flags.w);
     if (s > 1.0 && w > 0.0) {
-        let size = vec2<f32>(xe_draw.ndc_scale.w, xe_draw.ndc_offset.w);
+        let size = vec2<f32>(d.ndc_scale.w, d.ndc_offset.w);
         // Window position with pixel centres at k + 0.5.
         let u = (xyz.xy / w * vec2<f32>(0.5, -0.5) + 0.5) * size;
         let on = abs(fract(u) - 0.5) < vec2<f32>(1.0 / 512.0);
