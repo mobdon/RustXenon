@@ -4872,13 +4872,7 @@ impl Drawer {
         let t = Instant::now();
         let replay = self.replays;
         (self.texture_groups).retain(|_, &mut (_, used)| used + 1 >= replay);
-        // A set a guest write invalidated still holds its old views (a resolve
-        // rewritten each frame is a new texture each frame): free them now.
-        if std::mem::take(&mut self.texture_sets_stale) {
-            let epoch = self.texture_memo_epoch;
-            (self.texture_sets)
-                .retain(|_, (_, e, kept, ..)| *e == epoch && kept.load(Ordering::Relaxed));
-        }
+        self.prune_texture_sets();
         // Its group may be one of those; it cannot bind in the next replay.
         self.last_texture_set = None;
         self.timings.edges += t.elapsed();
@@ -7335,6 +7329,18 @@ impl Drawer {
         }
     }
 
+    /// Frees the texture sets that can never bind again (an older memo
+    /// epoch, or a kept flag cleared), once one may have gone stale: they
+    /// still hold their old views (a resolve rewritten each frame is a new
+    /// texture each frame).
+    fn prune_texture_sets(&mut self) {
+        if std::mem::take(&mut self.texture_sets_stale) {
+            let epoch = self.texture_memo_epoch;
+            (self.texture_sets)
+                .retain(|_, (_, e, kept, ..)| *e == epoch && kept.load(Ordering::Relaxed));
+        }
+    }
+
     /// The texture bind group of `textures` at the slots of `mask`, from
     /// [`Drawer::texture_groups`] or made and kept there.
     fn texture_group(
@@ -8236,10 +8242,7 @@ impl Drawer {
             self.drop_texture_sets_of(&c);
         }
         (self.texture_suspect).retain(|_, (m, _)| !gone.contains(&m.view));
-        // Sets of an older memo epoch can never bind again but would pin their views.
-        let epoch = self.texture_memo_epoch;
-        (self.texture_sets)
-            .retain(|_, (_, e, kept, ..)| *e == epoch && kept.load(Ordering::Relaxed));
+        self.prune_texture_sets();
         // It may hold an evicted view; the next draw looks its set up.
         self.last_texture_set = None;
         (self.texture_groups).retain(|(_, slots), _| !slots.iter().any(|(v, _)| gone.contains(v)));
