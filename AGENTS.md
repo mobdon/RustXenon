@@ -59,5 +59,4 @@ CI runs the same steps. The crate layout is the table under **Layout** in
 ## Open work
 
 - Drawer speed (`crates/draw`, the draw thread in `crates/host`).
-- Skin colour: character skin draws in the wrong colour.
 - Saves and profile (`crates/host/src/kernel`).
