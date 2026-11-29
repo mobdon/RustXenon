@@ -419,7 +419,9 @@ struct DecodeParams {
     // k_24_8_FLOAT to Rgba32Float, 4 k_24_8 and 6 k_24_8_FLOAT to
     // Rgba16Float, 7 k_16_16_FLOAT to Rgba16Float.
     mode: u32,
-    pad0: u32,
+    // Texels out per texel read on each axis (0 as 1): a guest texture
+    // drawn at a scale above 1 where no scaled copy holds its rows.
+    up: u32,
     pad1: u32,
     pad2: u32,
 }
@@ -433,8 +435,10 @@ fn decode_8888(@builtin(global_invocation_id) id: vec3<u32>) {
     if id.x >= dp.w || id.y >= dp.h {
         return;
     }
-    let y = dp.y0 + id.y;
-    let w = swap_endian(guest[dp.offset + (tiled(id.x, y, dp.pitch) >> 2u)], dp.endian);
+    let up = max(dp.up, 1u);
+    let x = id.x / up;
+    let y = (dp.y0 + id.y) / up;
+    let w = swap_endian(guest[dp.offset + (tiled(x, y, dp.pitch) >> 2u)], dp.endian);
     var out = 0u;
     for (var i = 0u; i < 4u; i++) {
         let s = (dp.swizzle >> (3u * i)) & 7u;
@@ -482,18 +486,20 @@ fn decode_float(@builtin(global_invocation_id) id: vec3<u32>) {
     if id.x >= dp.w || id.y >= dp.h {
         return;
     }
-    let y = dp.y0 + id.y;
+    let up = max(dp.up, 1u);
+    let x = id.x / up;
+    let y = (dp.y0 + id.y) / up;
     var v: array<u32, 4>;
     var one = 0x3F800000u;
     if dp.mode == 2u || dp.mode == 7u {
         if dp.mode == 2u {
-            let o = dp.offset + (tiled_b(id.x, y, dp.pitch, 3u) >> 2u);
+            let o = dp.offset + (tiled_b(x, y, dp.pitch, 3u) >> 2u);
             let lo = swap_endian(guest[o], dp.endian);
             let hi = swap_endian(guest[o + 1u], dp.endian);
             v = array<u32, 4>(lo & 0xFFFFu, lo >> 16u, hi & 0xFFFFu, hi >> 16u);
         } else {
             // k_16_16_FLOAT reads as XYYY (xenon_texture convert::texel).
-            let w = swap_endian(guest[dp.offset + (tiled(id.x, y, dp.pitch) >> 2u)], dp.endian);
+            let w = swap_endian(guest[dp.offset + (tiled(x, y, dp.pitch) >> 2u)], dp.endian);
             v = array<u32, 4>(w & 0xFFFFu, w >> 16u, w >> 16u, w >> 16u);
         }
         // f32_to_half(half_to_f32(h)) keeps every half but NaNs: the
@@ -506,7 +512,7 @@ fn decode_float(@builtin(global_invocation_id) id: vec3<u32>) {
         }
         one = 0x3C00u;
     } else {
-        var w = swap_endian(guest[dp.offset + (tiled(id.x, y, dp.pitch) >> 2u)], dp.endian);
+        var w = swap_endian(guest[dp.offset + (tiled(x, y, dp.pitch) >> 2u)], dp.endian);
         if dp.mode == 3u || dp.mode == 4u {
             w = bitcast<u32>(unorm24_texel(w >> 8u));
         } else if dp.mode >= 5u {
