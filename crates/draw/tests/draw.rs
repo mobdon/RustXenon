@@ -2250,6 +2250,18 @@ fn draw_triangle(d: &mut xenon_draw::Drawer) -> (xenon_draw::Report, Vec<u8>) {
     (report, img)
 }
 
+/// Every submission is stamped done once the GPU finishes it, so the watch
+/// (Drawer::watch_submits) reports none as unfinished.
+#[test]
+fn submissions_are_stamped_done_by_the_gpu() {
+    let Some(mut d) = drawer() else { return };
+    // Reads the target back, so the GPU has finished its submissions.
+    draw_triangle(&mut d);
+    let (made, open) = d.submissions();
+    assert!(made >= 1, "{made} submissions");
+    assert_eq!(open, 0);
+}
+
 /// The pipeline cache file is written when the drawer drops (or on a save
 /// after new pipelines), read by the
 /// next drawer, and replaced when it is garbage or from another adapter;

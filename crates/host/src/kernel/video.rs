@@ -386,6 +386,7 @@ pub fn start(rt: std::sync::Arc<Runtime>) {
                 match xenon_draw::Drawer::new() {
                     Ok(mut d) => {
                         crate::log(&format!("[draw] adapter: {}", d.adapter));
+                        d.watch_submits(crate::log);
                         // Skipped unless asked for: in play it showed no
                         // visual change and saved about 23 ms a frame.
                         let mode = std::env::var("XENON_RESOLVE_WRITEBACK");
