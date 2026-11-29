@@ -1292,6 +1292,21 @@ fn ps_color() -> @location(0) vec4<f32> {
 }
 
 @fragment
+fn ps_color1() -> @location(1) vec4<f32> {
+    return clear_value.color;
+}
+
+@fragment
+fn ps_color2() -> @location(2) vec4<f32> {
+    return clear_value.color;
+}
+
+@fragment
+fn ps_color3() -> @location(3) vec4<f32> {
+    return clear_value.color;
+}
+
+@fragment
 fn ps_depth() {
 }
 ";
@@ -1818,7 +1833,7 @@ pub struct Drawer {
     group0: wgpu::BindGroupLayout,
     clear_layout: wgpu::BindGroupLayout,
     clear_module: wgpu::ShaderModule,
-    clear_pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
+    clear_pipelines: HashMap<ClearPipelineKey, wgpu::RenderPipeline>,
     targets: HashMap<RenderTargetKey, wgpu::Texture>,
     /// When each render target was last written (draw or clear; a transfer
     /// copies its source's stamp) and how many rows down, for EDRAM
@@ -2235,6 +2250,30 @@ enum Site {
 
 /// Colour and depth targets of a render pass.
 type PassKey = ([Option<RenderTargetKey>; 4], Option<RenderTargetKey>);
+
+/// Whether a pass on `key`'s targets draws to `target`.
+fn holds(key: &PassKey, target: RenderTargetKey) -> bool {
+    key.0.contains(&Some(target)) || key.1 == Some(target)
+}
+
+/// The attachment of its pass a clear pipeline writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum ClearSlot {
+    Color(u8),
+    Depth,
+}
+
+/// A clear pipeline: the host formats of its pass's attachments, and the
+/// one it clears.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct ClearPipelineKey {
+    color: [Option<wgpu::TextureFormat>; 4],
+    depth: Option<wgpu::TextureFormat>,
+    slot: ClearSlot,
+}
+
+/// CLEAR_WGSL's colour entry points, by the colour slot they write.
+const CLEAR_COLOR_ENTRIES: [&str; 4] = ["ps_color", "ps_color1", "ps_color2", "ps_color3"];
 
 /// Group 0 bind groups kept for the arena, one per set of slice sizes.
 const ARENA_GROUP_CAP: usize = 4096;
@@ -4986,8 +5025,6 @@ impl Drawer {
             <= self.arena.as_ref().map_or(0, |b| b.size())
     }
 
-    /// The batch's render pass, begun on `key`'s targets unless the current
-    /// pass already draws to them.
     /// Ends the batch's open pass, counting `why` when one was open.
     fn end_pass(&mut self, why: PassEnd) {
         if let Some(pass) = self.batch.as_mut().and_then(|b| b.pass.take()) {
@@ -5051,11 +5088,14 @@ impl Drawer {
         Ok((color_tex, depth_tex))
     }
 
+    /// The batch's render pass, begun on `key`'s targets (and timed as a
+    /// GpuClock `kind` pass) unless the open pass already draws to them.
     fn pass(
         &mut self,
         key: PassKey,
         color: &[Option<wgpu::Texture>; 4],
         depth: Option<&wgpu::Texture>,
+        kind: u8,
     ) -> (&mut wgpu::RenderPass<'static>, &mut Bound) {
         if !self.pass_open(&key) {
             self.end_pass(PassEnd::Key);
@@ -5078,7 +5118,7 @@ impl Drawer {
             let color_views = color.each_ref().map(|t| t.as_ref().map(&mut view));
             let depth_view = depth.map(|t| (t.format(), view(t)));
             self.timings.render_passes += 1;
-            let timestamp_writes = GpuClock::render(&mut self.gpu_clock, 0);
+            let timestamp_writes = GpuClock::render(&mut self.gpu_clock, kind);
             let pass = batch
                 .enc
                 .begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -7930,7 +7970,7 @@ impl Drawer {
             (color_tex, depth_tex) = self.targets_of(pass_key, rows, msaa, report)?;
         }
         let s = self.scale;
-        let (pass, bound) = self.pass(pass_key, &color_tex, depth_tex.as_ref());
+        let (pass, bound) = self.pass(pass_key, &color_tex, depth_tex.as_ref(), 0);
         let t_pass = stamp();
         if bound.pipeline.as_ref() != Some(&pipeline) {
             pass.set_pipeline(&pipeline);
@@ -8003,11 +8043,10 @@ impl Drawer {
         Ok(true)
     }
 
-    fn clear_pipeline(
-        &mut self,
-        format: wgpu::TextureFormat,
-    ) -> Result<wgpu::RenderPipeline, Skip> {
-        if let Some(p) = self.clear_pipelines.get(&format) {
+    /// The pipeline that clears `key.slot` of a render pass on `key`'s
+    /// attachments, leaving the others as they are.
+    fn clear_pipeline(&mut self, key: ClearPipelineKey) -> Result<wgpu::RenderPipeline, Skip> {
+        if let Some(p) = self.clear_pipelines.get(&key) {
             return Ok(p.clone());
         }
         let layout = self
@@ -8017,7 +8056,7 @@ impl Drawer {
                 bind_group_layouts: &[Some(&self.clear_layout)],
                 immediate_size: 0,
             });
-        let is_depth = format.is_depth_stencil_format();
+        let clears_depth = key.slot == ClearSlot::Depth;
         let stencil_face = wgpu::StencilFaceState {
             compare: wgpu::CompareFunction::Always,
             fail_op: wgpu::StencilOperation::Replace,
@@ -8025,11 +8064,24 @@ impl Drawer {
             pass_op: wgpu::StencilOperation::Replace,
         };
         let module = &self.clear_module;
-        let color_target = [Some(wgpu::ColorTargetState {
-            format,
-            blend: None,
-            write_mask: wgpu::ColorWrites::ALL,
-        })];
+        // Only the cleared slot is written; wgpu takes targets the shader
+        // has no output for.
+        let color_targets: [Option<wgpu::ColorTargetState>; 4] = std::array::from_fn(|rt| {
+            key.color[rt].map(|format| wgpu::ColorTargetState {
+                format,
+                blend: None,
+                write_mask: if key.slot == ClearSlot::Color(rt as u8) {
+                    wgpu::ColorWrites::ALL
+                } else {
+                    wgpu::ColorWrites::empty()
+                },
+            })
+        });
+        let entry = match key.slot {
+            ClearSlot::Color(rt) => CLEAR_COLOR_ENTRIES[usize::from(rt)],
+            // Depth clears still get a fragment shader, with no outputs.
+            ClearSlot::Depth => "ps_depth",
+        };
         let cache = self.pipeline_cache();
         let t0 = Instant::now();
         let p = self.validated("clear pipeline", |dev| {
@@ -8043,11 +8095,13 @@ impl Drawer {
                     buffers: &[],
                 },
                 primitive: Default::default(),
-                depth_stencil: is_depth.then(|| wgpu::DepthStencilState {
+                // A depth target the clear leaves is neither tested nor
+                // written.
+                depth_stencil: key.depth.map(|format| wgpu::DepthStencilState {
                     format,
-                    depth_write_enabled: Some(true),
+                    depth_write_enabled: Some(clears_depth),
                     depth_compare: Some(wgpu::CompareFunction::Always),
-                    stencil: if format.has_stencil_aspect() {
+                    stencil: if clears_depth && format.has_stencil_aspect() {
                         wgpu::StencilState {
                             front: stencil_face,
                             back: stencil_face,
@@ -8060,24 +8114,27 @@ impl Drawer {
                     bias: Default::default(),
                 }),
                 multisample: Default::default(),
-                // Depth clears still get a fragment shader, with no outputs.
                 fragment: Some(wgpu::FragmentState {
                     module,
-                    entry_point: Some(if is_depth { "ps_depth" } else { "ps_color" }),
+                    entry_point: Some(entry),
                     compilation_options: Default::default(),
-                    targets: if is_depth { &[] } else { &color_target },
+                    targets: &color_targets,
                 }),
                 multiview_mask: None,
                 cache,
             })
         })?;
         self.pipeline_made(t0);
-        self.clear_pipelines.insert(format, p.clone());
+        self.clear_pipelines.insert(key, p.clone());
         Ok(p)
     }
 
     /// Clears `rect` of a render target drawn with `msaa` samples. `color`
     /// is RGBA 0..1; for depth targets `depth` and `stencil` are used.
+    /// Drawn in the batch's open render pass when that holds the target,
+    /// else in a pass begun on `with`'s targets (which hold it), so draws
+    /// to those targets after the clear continue in its pass.
+    #[allow(clippy::too_many_arguments)]
     fn clear(
         &mut self,
         (key, msaa): (RenderTargetKey, u32),
@@ -8085,8 +8142,10 @@ impl Drawer {
         color: [f32; 4],
         depth: f32,
         stencil: u32,
+        with: PassKey,
         report: &mut Report,
     ) -> Result<(), Skip> {
+        debug_assert!(holds(&with, key), "{with:?} without {key:?}");
         let tex = self.target(key, rect.y1, msaa, report)?;
         // Clamped in guest pixels, drawn in host ones.
         let s = self.scale;
@@ -8100,10 +8159,10 @@ impl Drawer {
         if rect.is_empty() {
             return Ok(());
         }
-        let format = self.host_format(key.format);
-        let pipeline = self.clear_pipeline(format)?;
         let c = color.map(f32::to_bits);
         let value = [c[0], c[1], c[2], c[3], depth.to_bits(), 0, 0, 0];
+        // Staging may flush the batch, ending its pass: before the pass is
+        // chosen.
         let offset = self.stage_uniform(&value)?;
         let (device, layout) = (&self.device, &self.clear_layout);
         let arena = self.arena.as_ref().expect("staged");
@@ -8122,59 +8181,54 @@ impl Drawer {
             })
         }))
         .clone();
-        let view = (self.target_views.entry(tex.clone()))
-            .or_insert_with(|| tex.create_view(&Default::default()))
-            .clone();
-        let is_depth = format.is_depth_stencil_format();
-        let keep = wgpu::Operations {
-            load: wgpu::LoadOp::Load,
-            store: wgpu::StoreOp::Store,
-        };
-        let keep_color = wgpu::Operations {
-            load: wgpu::LoadOp::Load,
-            store: wgpu::StoreOp::Store,
-        };
-        let color_attachment = [Some(wgpu::RenderPassColorAttachment {
-            view: &view,
-            depth_slice: None,
-            resolve_target: None,
-            ops: keep_color,
-        })];
         // Recorded into the batch, which the resolve copy before it was
-        // submitted ahead of: the clear ends the batch's render pass, so it
-        // lands after the draws before it and under those after it, and
-        // anything else that reads the target flushes the batch first.
-        self.end_pass(PassEnd::Clear);
-        self.timings.clear_passes += 1;
-        let batch = Batch::of(&mut self.batch, &self.device);
-        {
-            let mut pass = batch.enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("clear"),
-                timestamp_writes: GpuClock::render(&mut self.gpu_clock, 1),
-                color_attachments: if is_depth { &[] } else { &color_attachment },
-                depth_stencil_attachment: is_depth.then(|| {
-                    wgpu::RenderPassDepthStencilAttachment {
-                        view: &view,
-                        depth_ops: Some(keep),
-                        stencil_ops: format.has_stencil_aspect().then_some(wgpu::Operations {
-                            load: wgpu::LoadOp::Load,
-                            store: wgpu::StoreOp::Store,
-                        }),
-                    }
-                }),
-                ..Default::default()
-            });
-            pass.set_pipeline(&pipeline);
-            pass.set_bind_group(0, &bg, &[offset]);
-            pass.set_scissor_rect(
-                rect.x0 * s,
-                rect.y0 * s,
-                rect.width() * s,
-                rect.height() * s,
-            );
-            pass.set_stencil_reference(stencil);
-            pass.draw(0..3, 0..1);
+        // submitted ahead of: it lands after the draws before it and under
+        // those after it, and anything else that reads the target flushes
+        // the batch first.
+        let open = (self.batch.as_ref())
+            .and_then(|b| match &b.pass {
+                Some(OpenPass::Render(k, ..)) => Some(*k),
+                _ => None,
+            })
+            .filter(|k| holds(k, key));
+        let pass_key = open.unwrap_or(with);
+        let (mut color_tex, mut depth_tex) = Default::default();
+        if open.is_none() {
+            // The other targets are made current too, as a draw to them
+            // would (their transfers end the batch's pass first).
+            (color_tex, depth_tex) = self.targets_of(pass_key, rect.y1, msaa, report)?;
         }
+        let host = |k: Option<RenderTargetKey>| k.map(|k| self.host_format(k.format));
+        let slot = match pass_key.0.iter().position(|k| *k == Some(key)) {
+            Some(rt) => ClearSlot::Color(rt as u8),
+            None => ClearSlot::Depth,
+        };
+        let pipeline = self.clear_pipeline(ClearPipelineKey {
+            color: pass_key.0.map(host),
+            depth: host(pass_key.1),
+            slot,
+        })?;
+        if !self.pass_open(&pass_key) {
+            self.end_pass(PassEnd::Clear);
+            self.timings.clear_passes += 1;
+        }
+        let (pass, bound) = self.pass(pass_key, &color_tex, depth_tex.as_ref(), 1);
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &bg, &[offset]);
+        // Over the whole target, as a pass begins, whatever a draw set.
+        pass.set_viewport(0.0, 0.0, tex.width() as f32, tex.height() as f32, 0.0, 1.0);
+        pass.set_scissor_rect(
+            rect.x0 * s,
+            rect.y0 * s,
+            rect.width() * s,
+            rect.height() * s,
+        );
+        if slot == ClearSlot::Depth {
+            pass.set_stencil_reference(stencil);
+        }
+        pass.draw(0..3, 0..1);
+        // Another layout's pipeline and group: the next draw sets all again.
+        *bound = Bound::default();
         self.mark_written(key, rect.y1, msaa);
         Ok(())
     }
@@ -8222,9 +8276,24 @@ impl Drawer {
         }
         // A depth resolve never clears colour (Xenia draw_util.h
         // IsClearingColor).
-        if r.color_clear_enable && !r.is_depth {
-            let key = RenderTargetKey::color(&self.regs, r.src_select as usize)
-                .map_err(|e| Skip::Unsupported(format!("resolve clear of {e}")))?;
+        let color_key = (r.color_clear_enable && !r.is_depth)
+            .then(|| RenderTargetKey::color(&self.regs, r.src_select as usize))
+            .transpose()
+            .map_err(|e| Skip::Unsupported(format!("resolve clear of {e}")))?;
+        let depth_key = r
+            .depth_clear_enable
+            .then(|| RenderTargetKey::depth(&self.regs));
+        // Both clears in one pass on both targets, which the draws after
+        // them to the same targets continue; targets at one EDRAM base
+        // stay apart (the second clear's transfer orders them).
+        let apart = matches!(
+            (color_key, depth_key),
+            (Some(c), Some(d)) if c.base_tiles != d.base_tiles
+        );
+        let mut colors = [None; 4];
+        if let Some(key) = color_key {
+            // A colour resolve's source, so a colour slot.
+            colors[r.src_select as usize] = Some(key);
             let value = formats::clear_value(r.color_clear, r.color_clear_lo);
             let t = Instant::now();
             self.clear(
@@ -8233,12 +8302,12 @@ impl Drawer {
                 formats::clear_color(key.format, value),
                 0.0,
                 0,
+                (colors, depth_key.filter(|_| apart)),
                 report,
             )?;
             self.timings.clears += t.elapsed();
         }
-        if r.depth_clear_enable {
-            let key = RenderTargetKey::depth(&self.regs);
+        if let Some(key) = depth_key {
             let d = r.depth_clear >> 8;
             let depth = match key.format {
                 TargetFormat::D24FS8 => float20e4(d),
@@ -8254,6 +8323,7 @@ impl Drawer {
                 [0.0; 4],
                 depth,
                 r.depth_clear & 0xFF,
+                (if apart { colors } else { [None; 4] }, Some(key)),
                 report,
             )?;
             self.timings.clears += t.elapsed();
@@ -9861,7 +9931,7 @@ mod tests {
             format: TargetFormat::Rgba8,
         };
         let color = [Some(tex), None, None, None];
-        d.pass(([Some(key), None, None, None], None), &color, None);
+        d.pass(([Some(key), None, None, None], None), &color, None, 0);
         d.end_pass(PassEnd::Clear);
         d.end_pass(PassEnd::Flush);
         let mut want = [0; PASS_END_KINDS];
