@@ -7202,6 +7202,7 @@ impl Drawer {
                 fetch.endian as u32,
                 u32::from(fetch.swizzle),
                 offset,
+                // row_words: the kept_* entries store to the texture, not rows.
                 0,
                 ly0,
                 mode.unwrap_or(0),
@@ -7209,7 +7210,8 @@ impl Drawer {
                 to_y,
                 level as u32,
             ];
-            // The level is in the parameters, so the texture names the view.
+            // The level is in the parameters (in pad2, which the shader does
+            // not read), so the texture names the view.
             let key = (kept, params, src.clone(), tex.clone());
             let bg = match self.mirrors[i].decodes.get(&key) {
                 Some(bg) => bg.clone(),
