@@ -317,7 +317,8 @@ struct Mirror {
     hashes: Vec<Option<u64>>,
     /// Blocks checked against guest memory (or made from it) this replay.
     checked: Vec<bool>,
-    /// Textures decoded from the buffer, by fetch constant.
+    /// Textures decoded from the buffer, by [`decode_key`] of the fetch
+    /// constant.
     views: HashMap<[u32; 6], Kept>,
     /// Resolve bind groups writing into the buffer, by source texture and
     /// `resolve_pipelines` entry, the parameters in the arena at a dynamic
@@ -326,12 +327,11 @@ struct Mirror {
     /// no longer kept.
     groups: HashMap<(wgpu::Texture, usize), wgpu::BindGroup>,
     /// Decode bind groups reading the buffer, by `decode_pipelines` entry
-    /// and parameters, with the [`Drawer::decode_scratch`] generation they
-    /// write: the same kept resolves are decoded again every frame, and a
-    /// parameter buffer, texel buffer and group each time was a twentieth
-    /// of the draw thread.
-    /// Keyed by the buffer read too: the mirror's, or a scaled copy's.
-    decodes: HashMap<(usize, [u32; 12], wgpu::Buffer), (u64, wgpu::BindGroup)>,
+    /// and parameters, the buffer read (the mirror's, or a scaled copy's)
+    /// and the texture written: the same kept resolves are decoded again
+    /// every frame, and a parameter buffer and group each time was a
+    /// twentieth of the draw thread.
+    decodes: HashMap<(usize, [u32; 12], wgpu::Buffer, wgpu::Texture), wgpu::BindGroup>,
     /// Resolves into the buffer kept at the drawing scale too (see
     /// [`Scaled`]), apart from each other in guest bytes or as disjoint
     /// rectangles of one destination surface. In the mirror so
@@ -365,6 +365,12 @@ struct Scaled {
 
 /// Bytes of [`Scaled`] copies kept, over every kept resolve.
 const SCALED_LIMIT: u64 = 512 << 20;
+
+/// Bounds on the buffers of dropped [`Scaled`] copies kept for reuse (see
+/// [`Drawer::spare_scaled`]): a frame drops and remakes about ten, some
+/// for a resolve of another size into the same surface.
+const SPARE_SCALED: usize = 32;
+const SPARE_SCALED_BYTES: u64 = 128 << 20;
 
 /// One compute decode of [`Drawer::kept_texture`]: `rows` rows of `w`
 /// texels into mip level `level` from its row `to_y`, out of tiled guest
@@ -2197,13 +2203,8 @@ pub struct Drawer {
     half_luts: HashMap<(TargetFormat, i32), Option<Vec<[u16; 2]>>>,
     /// Resolve destinations kept on the GPU, disjoint and not adjacent.
     mirrors: Vec<Mirror>,
-    /// Entry points decode_8888 and decode_float of resolve.wgsl and
-    /// detile_bc of texture.wgsl.
-    decode_pipelines: [Option<wgpu::ComputePipeline>; 3],
-    /// The texel buffer kept resolves are decoded into before the copy to
-    /// their texture, shared by all of them (wgpu orders the uses), and its
-    /// generation, new each time it grows.
-    decode_scratch: Option<(wgpu::Buffer, u64)>,
+    /// The [`DECODE_ENTRIES`] pipelines, made at first use.
+    decode_pipelines: [Option<wgpu::ComputePipeline>; DECODE_ENTRIES.len()],
     /// Leave resolve results on the GPU at the end of a replay instead of
     /// writing them to guest memory (default false). The drawer still writes
     /// them back before it reads those bytes itself (a texture it cannot
@@ -2280,6 +2281,11 @@ pub struct Drawer {
     pub sharp_front: bool,
     /// Counts [`Scaled`] copies made, for their stamps.
     scaled_clock: u64,
+    /// Buffers of dropped [`Scaled`] copies by size, for new copies
+    /// instead of making (allocating and clearing) them each frame.
+    spare_scaled: Spares<u64, wgpu::Buffer>,
+    /// Buffers made for [`Scaled`] copies so far, spares aside.
+    scaled_buffers: u64,
     /// Swaps under [`Drawer::sharp_front`] at a scale above 1: from a
     /// scaled copy, and at guest size because no kept resolve held the
     /// front buffer, because the CPU wrote it since, or because no scaled
@@ -3745,8 +3751,7 @@ impl Drawer {
             snorm16_blend,
             half_luts: HashMap::default(),
             mirrors: Vec::new(),
-            decode_pipelines: [None, None, None],
-            decode_scratch: None,
+            decode_pipelines: Default::default(),
             async_pipelines: false,
             superset_passes: std::env::var("XENON_SUPERSET_PASSES").as_deref() != Ok("0"),
             compiler: None,
@@ -3764,6 +3769,8 @@ impl Drawer {
             front_textures: Vec::new(),
             sharp_front: false,
             scaled_clock: 0,
+            spare_scaled: Spares::new(SPARE_SCALED, SPARE_SCALED_BYTES),
+            scaled_buffers: 0,
             sharp_frames: [0; 4],
             decode_in_batch: std::env::var("XENON_DECODE_IN_BATCH").as_deref() != Ok("0"),
             late: None,
@@ -4111,9 +4118,10 @@ impl Drawer {
             .collect();
         let [hit, not_kept, written, no_copy] = self.sharp_frames;
         format!(
-            ", scaled resolves {} MB in {}, frames {hit} scaled, at guest size {not_kept} not kept, {written} written by the CPU, {no_copy} no scaled copy",
+            ", scaled resolves {} MB in {} ({} buffers made), frames {hit} scaled, at guest size {not_kept} not kept, {written} written by the CPU, {no_copy} no scaled copy",
             copies.iter().sum::<u64>() >> 20,
             copies.len(),
+            self.scaled_buffers,
         )
     }
 
@@ -6838,25 +6846,8 @@ impl Drawer {
         }
     }
 
-    /// The compute pipeline of entry point [`DECODE_ENTRIES`]`[entry]`
-    /// (0 `decode_8888`, 1 `decode_float`, 2 `detile_bc`), made at first use.
-    /// [`Self::decode_scratch`]'s buffer, made larger first when it holds
-    /// fewer than `need` bytes, and its generation.
-    fn decode_scratch(&mut self, need: u64) -> (wgpu::Buffer, u64) {
-        let need = need.max(4);
-        if (self.decode_scratch.as_ref()).is_none_or(|(b, _)| b.size() < need) {
-            let gen = self.decode_scratch.as_ref().map_or(0, |(_, g)| g + 1);
-            let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("decoded texels"),
-                size: need.next_power_of_two().min(self.max_storage).max(need),
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            });
-            self.decode_scratch = Some((buf, gen));
-        }
-        self.decode_scratch.clone().expect("made above")
-    }
-
+    /// The compute pipeline of entry point [`DECODE_ENTRIES`]`[entry]`,
+    /// made at first use.
     fn decode_pipeline(&mut self, entry: usize) -> wgpu::ComputePipeline {
         let device = &self.device;
         let cache = self.disk_cache.as_ref().map(|c| &c.cache);
@@ -7138,15 +7129,17 @@ impl Drawer {
         // scale sample the drawn pixels, not their mean; rows no copy holds
         // (written before, or by another kind of resolve) are the guest
         // texels, each made `s` x `s`. Normalized coordinates and
-        // xe_tfetch_size (the guest's size) need no change.
+        // xe_tfetch_size (the guest's size) need no change. A texture too
+        // large for the host at the scale stays at the guest's size.
+        let fits = w * self.scale <= self.max_dim && h * self.scale <= self.max_dim;
         let bands = match levels.len() {
-            1 => self.scaled_bands(i, (addr, pitch, guest_bytes), w, h),
+            1 if fits => self.scaled_bands(i, (addr, pitch, guest_bytes), w, h),
             _ => Vec::new(),
         };
         let scale = if bands.is_empty() { 1 } else { self.scale };
         let old = self.mirrors[i]
             .views
-            .get(&constant)
+            .get(&decode_key(constant))
             .filter(|k| k.tex.mip_level_count() as usize == levels.len() && k.scale == scale);
         let (y0, y1) = match old {
             Some(k) => match k.stale {
@@ -7168,13 +7161,13 @@ impl Drawer {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: host,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
                 view_formats: &[],
             }),
         };
         let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let entry = DECODE_ENTRIES[usize::from(mode.is_some())];
-        let pipeline = self.decode_pipeline(usize::from(mode.is_some()));
+        let kept = kept_entry(host_bytes);
+        let (entry, pipeline) = (DECODE_ENTRIES[kept], self.decode_pipeline(kept));
         // After a resolve recorded in the batch, the decode runs after it:
         // with `decode_in_batch` (the default) it is recorded in the batch,
         // after the resolve, so the batch's earlier draws still sample the
@@ -7202,8 +7195,6 @@ impl Drawer {
             to_y,
         } in jobs
         {
-            let row_words =
-                (lw * host_bytes).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) / 4;
             let params = [
                 lw,
                 rows,
@@ -7211,20 +7202,19 @@ impl Drawer {
                 fetch.endian as u32,
                 u32::from(fetch.swizzle),
                 offset,
-                row_words,
+                // row_words: the kept_* entries store to the texture, not rows.
+                0,
                 ly0,
                 mode.unwrap_or(0),
                 up,
-                0,
-                0,
+                to_y,
+                level as u32,
             ];
-            let (texels, gen) = self.decode_scratch(u64::from(row_words) * 4 * u64::from(rows));
-            let key = (usize::from(mode.is_some()), params, src.clone());
-            let cached = (self.mirrors[i].decodes.get(&key))
-                .filter(|(g, _)| *g == gen)
-                .map(|(_, bg)| bg.clone());
-            let bg = match cached {
-                Some(bg) => bg,
+            // The level is in the parameters (in pad2, which the shader does
+            // not read), so the texture names the view.
+            let key = (kept, params, src.clone(), tex.clone());
+            let bg = match self.mirrors[i].decodes.get(&key) {
+                Some(bg) => bg.clone(),
                 None => {
                     // The group holds the parameters, which never change.
                     let uniform = self.buffer(
@@ -7232,6 +7222,11 @@ impl Drawer {
                         &to_bytes(&params),
                         wgpu::BufferUsages::UNIFORM,
                     );
+                    let view = tex.create_view(&wgpu::TextureViewDescriptor {
+                        base_mip_level: level as u32,
+                        mip_level_count: Some(1),
+                        ..Default::default()
+                    });
                     let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                         label: Some(entry),
                         layout: &pipeline.get_bind_group_layout(0),
@@ -7241,23 +7236,25 @@ impl Drawer {
                                 resource: src.as_entire_binding(),
                             },
                             wgpu::BindGroupEntry {
-                                binding: 6,
-                                resource: texels.as_entire_binding(),
-                            },
-                            wgpu::BindGroupEntry {
                                 binding: 7,
                                 resource: uniform.as_entire_binding(),
                             },
+                            wgpu::BindGroupEntry {
+                                // kept_rgba8, kept_rgba16f, kept_rgba32f.
+                                binding: 8 + (kept - KEPT_ENTRY) as u32,
+                                resource: wgpu::BindingResource::TextureView(&view),
+                            },
                         ],
                     });
-                    // Keyed by the buffer's identity, which never changes.
+                    // Keyed by the buffer's and texture's identity, which
+                    // never changes.
                     #[allow(clippy::mutable_key_type)]
                     let decodes = &mut self.mirrors[i].decodes;
                     // Rows decoded again vary with the resolves: a bound.
                     if decodes.len() >= 64 {
                         decodes.clear();
                     }
-                    decodes.insert(key, (gen, bg.clone()));
+                    decodes.insert(key, bg.clone());
                     bg
                 }
             };
@@ -7268,44 +7265,14 @@ impl Drawer {
                 pass.dispatch_workgroups(groups.0, groups.1, 1);
             };
             // In the batch the dispatch joins an open compute pass (the
-            // resolve's); the copy after it cannot be in one.
-            let enc = match pre.as_mut() {
+            // resolve's).
+            match pre.as_mut() {
                 Some(enc) => {
                     dispatch(&mut enc.begin_compute_pass(&Default::default()));
                     self.timings.compute_passes += 1;
-                    enc
                 }
-                None => {
-                    dispatch(self.compute_pass(PassEnd::Decode));
-                    self.end_pass(PassEnd::Copy);
-                    &mut Batch::of(&mut self.batch, &self.device).enc
-                }
-            };
-            enc.copy_buffer_to_texture(
-                wgpu::TexelCopyBufferInfo {
-                    buffer: &texels,
-                    layout: wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(row_words * 4),
-                        rows_per_image: Some(rows),
-                    },
-                },
-                wgpu::TexelCopyTextureInfo {
-                    texture: &tex,
-                    mip_level: level as u32,
-                    origin: wgpu::Origin3d {
-                        x: 0,
-                        y: to_y,
-                        z: 0,
-                    },
-                    aspect: wgpu::TextureAspect::All,
-                },
-                wgpu::Extent3d {
-                    width: lw,
-                    height: rows,
-                    depth_or_array_layers: 1,
-                },
-            );
+                None => dispatch(self.compute_pass(PassEnd::Decode)),
+            }
         }
         if pre.is_some() {
             self.pre = pre;
@@ -7314,8 +7281,10 @@ impl Drawer {
             return Err(Skip::Fatal(Error::Gpu(e.to_string())));
         }
         let view = tex.create_view(&Default::default());
+        // By the fields the texels depend on: draws that sample one resolve
+        // with other clamps or filters (a frame did with three) share it.
         self.mirrors[i].views.insert(
-            constant,
+            decode_key(constant),
             Kept {
                 tex,
                 view: view.clone(),
@@ -9196,7 +9165,7 @@ impl Drawer {
         // A scaled copy under this resolve is stale; its buffer may serve
         // the new one. One of another rectangle of the same destination
         // surface (a band of a tiled frame) holds other texels and stays.
-        let mut spare = None;
+        let spares = &mut self.spare_scaled;
         m.scaled.retain(|c| {
             let other_texels = (c.lo, c.pitch, c.bytes) == (lo, pitch, dest_bytes)
                 && (c.rect.y1 <= rect.y0
@@ -9205,7 +9174,7 @@ impl Drawer {
                     || rect.x1 <= c.rect.x0);
             let apart = other_texels || c.hi <= lo || hi <= c.lo;
             if !apart {
-                spare = Some(c.buf.clone());
+                spares.put(c.buf.size(), c.buf.size(), c.buf.clone());
             }
             apart
         });
@@ -9214,7 +9183,7 @@ impl Drawer {
         // swap may show them (sharp_front).
         if s > 1 {
             let at = (rect, pitch, dest_bytes);
-            self.resolve_scaled(params, at, (tex, entry), pipeline, i, (lo, hi), spare)?;
+            self.resolve_scaled(params, at, (tex, entry), pipeline, i, (lo, hi))?;
         }
         self.forget_guest(lo, hi);
         self.timings.resolve_cpu += lap(&mut t);
@@ -9324,10 +9293,9 @@ impl Drawer {
     /// The [`Scaled`] copy of the resolve [`Self::resolve_gpu`] just
     /// recorded with `params` from `tex` by `resolve_pipelines` entry
     /// `entry`: the same shader over the host pixels, one per guest pixel,
-    /// into a buffer of its own (`spare` when the size fits) of
+    /// into a buffer of its own (a spare one of the size if kept) of
     /// `dest_bytes` per texel. Kept in mirror `i`, the oldest copies
     /// dropped past [`SCALED_LIMIT`].
-    #[allow(clippy::too_many_arguments)]
     fn resolve_scaled(
         &mut self,
         mut params: [u32; RESOLVE_PARAMS],
@@ -9336,7 +9304,6 @@ impl Drawer {
         pipeline: &wgpu::ComputePipeline,
         i: usize,
         (lo, hi): (u64, u64),
-        spare: Option<wgpu::Buffer>,
     ) -> Result<(), Skip> {
         let s = self.scale;
         let Ok(extent) =
@@ -9359,7 +9326,8 @@ impl Drawer {
         params[10] = 0;
         params[11] = 1;
         let offset = self.stage_uniform(&params)?;
-        let buf = spare.filter(|b| b.size() == size).unwrap_or_else(|| {
+        let buf = self.spare_scaled.take(&size).unwrap_or_else(|| {
+            self.scaled_buffers += 1;
             self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("scaled resolve"),
                 size,
@@ -9376,6 +9344,9 @@ impl Drawer {
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &bg, &[offset]);
         pass.dispatch_workgroups(params[2].div_ceil(8), params[3].div_ceil(8), 1);
+        // Kept textures decode from the copy: if staging flushed the batch,
+        // this one now writes it, so their decodes must go after it too.
+        self.resolve_pending = true;
         self.scaled_clock += 1;
         self.mirrors[i].scaled.push(Scaled {
             lo,
@@ -9392,7 +9363,13 @@ impl Drawer {
             match all.map(|c| c.stamp).min() {
                 Some(oldest) if total > SCALED_LIMIT => {
                     for m in &mut self.mirrors {
-                        m.scaled.retain(|c| c.stamp != oldest);
+                        let spares = &mut self.spare_scaled;
+                        m.scaled.retain(|c| {
+                            if c.stamp == oldest {
+                                spares.put(c.buf.size(), c.buf.size(), c.buf.clone());
+                            }
+                            c.stamp != oldest
+                        });
                     }
                 }
                 _ => return Ok(()),
@@ -9955,8 +9932,30 @@ fn bc_blocks(
 const IDENTITY_SWIZZLE: u16 = (1 << 3) | (2 << 6) | (3 << 9);
 
 /// Compute entry points that decode guest texture bytes, by the index
-/// [`Drawer::decode_pipeline`] and [`Texels::Gpu`] take.
-const DECODE_ENTRIES: [&str; 3] = ["decode_8888", "decode_float", "detile_bc"];
+/// [`Drawer::decode_pipeline`] and [`Texels::Gpu`] take; the last three
+/// write kept-resolve textures in place ([`KEPT_ENTRY`]).
+const DECODE_ENTRIES: [&str; 6] = [
+    "decode_8888",
+    "decode_float",
+    "detile_bc",
+    "kept_8888",
+    "kept_float16",
+    "kept_float32",
+];
+
+/// The [`DECODE_ENTRIES`] index of the entry writing a kept-resolve
+/// texture of `host_bytes` per texel (Rgba8Unorm, Rgba16Float or
+/// Rgba32Float).
+const fn kept_entry(host_bytes: u32) -> usize {
+    match host_bytes {
+        4 => KEPT_ENTRY,
+        8 => KEPT_ENTRY + 1,
+        _ => KEPT_ENTRY + 2,
+    }
+}
+
+/// Index of `kept_8888` in [`DECODE_ENTRIES`].
+const KEPT_ENTRY: usize = 3;
 
 /// The texels of one level of a guest texture upload.
 enum Texels {
