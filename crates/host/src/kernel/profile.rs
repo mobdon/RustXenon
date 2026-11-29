@@ -9,7 +9,7 @@
 //! index or id at +8, setting id at +0x10, then the value: type byte, and
 //! at +8 the number, or size and pointer for strings and binary data.
 
-use super::net::answers;
+use super::net;
 use super::xam::complete;
 use super::*;
 
@@ -39,7 +39,7 @@ pub fn xam_user_get_signin_state(rt: &Runtime, c: &mut Context) {
     // The network mode decides local or online, so sign-in agrees with
     // the link the network calls report.
     let s = if signed_in(arg(rt, c, 0)) {
-        answers(k().net).signin
+        net::now().signin
     } else {
         0
     };
@@ -77,7 +77,7 @@ pub fn xam_user_get_signin_info(rt: &Runtime, c: &mut Context) {
         return ret(c, 0x8007_0525);
     }
     rt.mem.write_u64(p, XUID);
-    rt.mem.write_u32(p + 0xC, answers(k().net).signin);
+    rt.mem.write_u32(p + 0xC, net::now().signin);
     write_cstr(rt, p + 0x18, NAME);
     ret(c, 0);
 }
@@ -91,7 +91,7 @@ pub fn xam_user_check_privilege(rt: &Runtime, c: &mut Context) {
         return ret(c, ERROR_NO_SUCH_USER);
     }
     if out != 0 {
-        rt.mem.write_u32(out, answers(k().net).privileged as u32);
+        rt.mem.write_u32(out, net::now().privileged as u32);
     }
     ret(c, ERROR_SUCCESS);
 }

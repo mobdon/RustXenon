@@ -76,7 +76,8 @@ pub const fn answers(mode: NetMode) -> Answers {
     }
 }
 
-fn now() -> Answers {
+/// The answers for this run's network mode.
+pub(super) fn now() -> Answers {
     answers(k().net)
 }
 
