@@ -36,9 +36,10 @@ on a branch and open a pull request; merging is mobdon's call.
   or GPU, and unit test it there. Tests run headless and use no game bytes.
 - **Cap local builds.** Generated workspaces use `xenon-recomp build --mem-gb`
   (about 3 GB per compile job); don't run uncapped builds of a whole game.
-- **One heavy job at a time** on mobdon's PC: wrap each cargo build, test
-  or clippy and each headless game run in `tools/agent/heavy.sh take <who>`
-  ... `drop <who>`. See [tools/agent/README.md](tools/agent/README.md).
+- **One heavy job at a time** on mobdon's PC: run each cargo build, test or
+  clippy and each headless game run, quick re-checks included, as
+  `tools/agent/heavy.sh run <who> <command...>`. See
+  [tools/agent/README.md](tools/agent/README.md).
 - **Measure guest heap** before and after any change that allocates guest
   memory, and keep a headroom test (`crates/host/tests/kernel.rs`).
 - **Say what was checked.** Every report states whether the work was compiled,
@@ -49,7 +50,7 @@ on a branch and open a pull request; merging is mobdon's call.
 ```sh
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
-cargo test                 # drawer tests need a Vulkan driver (lavapipe is fine)
+cargo test --no-fail-fast  # drawer tests need a Vulkan driver (lavapipe is fine)
 cargo test -p xenon-audio  # needs the LGPL FFmpeg from tools/ffmpeg-lgpl/build.sh
 ```
 
