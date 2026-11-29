@@ -1279,6 +1279,8 @@ fn pipeline_keys_drop_what_the_pipeline_ignores() {
 #[test]
 fn dropped_pipeline_is_made_again_and_draws_the_same() {
     let Some(mut d) = drawer() else { return };
+    // Only the draws' own pipelines: none widened for the clear's pass.
+    d.superset_passes = false;
     let mut mem = memory();
     mem.write_words(VERTS, &full_triangle(WHITE, 0.0));
     mem.write_words(VERTS + 48, &winding_pair());
@@ -1306,19 +1308,20 @@ fn dropped_pipeline_is_made_again_and_draws_the_same() {
     let kept = d.read_render_target(COLOR_KEY, 0, 0, W, H).unwrap();
     let m = d.memory_line();
     assert!(
-        m.contains("(2 vs/ps pairs, 0 dropped), shaders 3, translated 3 ("),
+        m.contains("(2 vs/ps pairs, 0 widened, 0 dropped), shaders 3, translated 3 ("),
         "{m}"
     );
 
     drop(d);
     let Some(mut d) = drawer() else { return };
+    d.superset_passes = false;
     d.set_pipeline_cap(1);
     let report = run(&mut d, &s, &mut mem);
     assert_eq!(report.draws, 3, "{report:?}");
     assert_eq!(report.timings.pipelines_created, 3, "{report:?}");
     let m = d.memory_line();
     assert!(
-        m.contains("(1 vs/ps pairs, 2 dropped), shaders 2, translated 2 ("),
+        m.contains("(1 vs/ps pairs, 0 widened, 2 dropped), shaders 2, translated 2 ("),
         "{m}"
     );
     assert!(!m.contains("(0 KB WGSL)"), "{m}");

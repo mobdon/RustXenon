@@ -33,10 +33,20 @@ fn main() {
                 xenon_cpu_tests_start(),
                 &words,
             ));
+            // The same case with registers in locals (emit::promote).
+            out.push_str(&xenon_recomp::emit::promote(&xenon_recomp::emit::function(
+                &format!("{f}_p"),
+                xenon_cpu_tests_start(),
+                &words,
+            )));
             let test = format!("{stem}_{name}").replace(['.', '-'], "_");
             let _ = writeln!(
                 out,
                 "#[test]\nfn {test}() {{ xenon_cpu_tests::check({line:?}, {f}); }}\n"
+            );
+            let _ = writeln!(
+                out,
+                "#[test]\nfn {test}_promoted() {{ xenon_cpu_tests::check({line:?}, {f}_p); }}\n"
             );
             n += 1;
         }
@@ -76,15 +86,48 @@ fn main() {
         ("unknown", &[0x0000_0000]),
         // sc
         ("syscall", &[0x4400_0002]),
+        // li r3,5; li r31,7; fmr f1,f2; vor v1,v2,v2; b 0x82100000
+        (
+            "promo_tail",
+            &[
+                0x3860_0005,
+                0x3BE0_0007,
+                0xFC20_1090,
+                0x1022_1484,
+                0x480F_FFF0,
+            ],
+        ),
+        // cmpwi r3,0; li r4,1; beq 0x82001000; li r4,2; blr
+        (
+            "promo_cond",
+            &[
+                0x2C03_0000,
+                0x3880_0001,
+                0x4182_0FF8,
+                0x3880_0002,
+                0x4E80_0020,
+            ],
+        ),
     ];
     let mut calls = String::from(xenon_recomp::emit::PRELUDE);
+    let mut promoted = Vec::new();
     for (name, words) in funcs {
-        calls.push_str(&xenon_recomp::emit::function(
-            name,
-            xenon_cpu_tests_start(),
-            words,
-        ));
+        let plain = xenon_recomp::emit::function(name, xenon_cpu_tests_start(), words);
+        calls.push_str(&plain);
+        // A second copy with registers in locals, where the pass applies.
+        let p = xenon_recomp::emit::promote(
+            &plain.replace(&format!("fn {name}("), &format!("fn {name}_promoted(")),
+        );
+        if p.contains(xenon_recomp::emit::PROMOTED) {
+            promoted.push(format!("{name:?}"));
+        }
+        calls.push_str(&p);
     }
+    let _ = writeln!(
+        calls,
+        "pub const PROMOTED: &[&str] = &[{}];",
+        promoted.join(", ")
+    );
     std::fs::write(
         Path::new(&std::env::var("OUT_DIR").unwrap()).join("calls.rs"),
         calls,
@@ -153,10 +196,10 @@ fn main() {
     ];
     let mut threads = String::from(xenon_recomp::emit::PRELUDE);
     for (name, words) in funcs {
-        threads.push_str(&xenon_recomp::emit::function(
-            name,
-            xenon_cpu_tests_start(),
-            words,
+        let plain = xenon_recomp::emit::function(name, xenon_cpu_tests_start(), words);
+        threads.push_str(&plain);
+        threads.push_str(&xenon_recomp::emit::promote(
+            &plain.replace(&format!("fn {name}("), &format!("fn {name}_promoted(")),
         ));
     }
     std::fs::write(
@@ -210,11 +253,13 @@ fn main() {
         ),
     ];
     let mut blocks = String::from(xenon_recomp::emit::PRELUDE);
+    let mut promoted = 0;
     for (name, words, extra) in funcs {
-        blocks.push_str(&xenon_recomp::emit::block_function(
-            name, start, words, extra, 2,
-        ));
+        let code = xenon_recomp::emit::block_function(name, start, words, extra, 2);
+        promoted += code.matches(xenon_recomp::emit::PROMOTED).count();
+        blocks.push_str(&code);
     }
+    let _ = writeln!(blocks, "pub const PROMOTED_PARTS: usize = {promoted};");
     std::fs::write(
         Path::new(&std::env::var("OUT_DIR").unwrap()).join("blocks.rs"),
         blocks,
