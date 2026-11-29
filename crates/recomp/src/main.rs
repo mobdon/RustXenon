@@ -49,7 +49,7 @@ unpack  Copies every file of the player's own disc image into <dir> (the
 
 The console key for encrypted executables comes from --key or the
 XENON_CONSOLE_KEY environment variable; it is never stored in this repository.
-Without --hooks, games/<sha256>/hooks.toml under --games (default: this
+Without --hooks, <sha256>/hooks.toml in the --games folder (default: this
 repository's games folder) is used when it exists; both commands print which.
 The SHA-256 is of the executable as loaded (patched).";
 
@@ -206,7 +206,11 @@ fn build(exe: &str, args: &[String]) -> Result<(), String> {
 /// (`crates/host/build.rs`), so a build run from any folder finds the same
 /// hook file the host overrides from.
 fn default_games() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../games")
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .expect("crates/recomp sits two folders below the repository root")
+        .join("games")
 }
 
 /// Loads the executable, its hook file and the analysis, and prints the
