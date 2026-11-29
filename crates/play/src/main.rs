@@ -592,7 +592,13 @@ impl ApplicationHandler for App {
 
     fn window_event(&mut self, ev: &ActiveEventLoop, _: WindowId, e: WindowEvent) {
         match e {
-            WindowEvent::CloseRequested => ev.exit(),
+            // Closing the launcher kills a running game through the job, with
+            // no chance to save: refuse while one runs. A launcher crash still
+            // takes the game down, which is what the job is for.
+            WindowEvent::CloseRequested => match self.owner().blocked_reason() {
+                None => ev.exit(),
+                Some(b) => self.note = Some(b.to_string()),
+            },
             WindowEvent::Focused(f) => {
                 self.focused = f;
                 if f {
