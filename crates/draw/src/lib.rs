@@ -845,11 +845,12 @@ type AfterSubmit = Box<dyn FnOnce() + Send>;
 /// one, or one still unfinished after [`watch::UNFINISHED`]. Asking for
 /// each submission's own index (not a work-done callback, which wgpu puts
 /// on the queue's latest submission of any thread) keeps the times exact
-/// to [`watch::EVERY`]; a look that `woke_late` times nothing.
+/// to [`watch::LATE_LOOK`]. `before` is when the look before this one
+/// began, which saw the unfinished ones unfinished.
 fn stamp_finished(
     device: &wgpu::Device,
     ring: &Mutex<watch::Ring<wgpu::SubmissionIndex>>,
-    woke_late: bool,
+    before: Instant,
 ) -> Vec<String> {
     let mut out = Vec::new();
     while let Some((seq, index)) = ring.lock().ok().and_then(|r| r.oldest_unfinished()) {
@@ -861,7 +862,8 @@ fn stamp_finished(
             break;
         }
         let Ok(mut r) = ring.lock() else { break };
-        out.extend(r.finished(seq, Instant::now(), woke_late));
+        // Stamped after the poll: a stall inside it makes this finish late.
+        out.extend(r.finished(seq, Instant::now(), before));
     }
     if let Ok(mut r) = ring.lock() {
         out.extend(r.late(Instant::now()));
@@ -4089,12 +4091,11 @@ impl Drawer {
         let _ = std::thread::Builder::new()
             .name("xenon-draw watch".into())
             .spawn(move || {
-                let mut looked = Instant::now();
+                let mut before = Instant::now();
                 while let Some(ring) = ring.upgrade() {
                     let now = Instant::now();
-                    let woke_late = now.duration_since(looked) > watch::LATE_LOOK;
-                    looked = now;
-                    let lines = stamp_finished(&device, &ring, woke_late);
+                    let lines = stamp_finished(&device, &ring, before);
+                    before = now;
                     // Not held while logging or asleep: the drawer may drop.
                     drop(ring);
                     for l in lines {
@@ -4109,7 +4110,7 @@ impl Drawer {
     /// finished. For tests.
     #[doc(hidden)]
     pub fn submissions(&self) -> (u64, usize) {
-        stamp_finished(&self.device, &self.submitter.ring, false);
+        stamp_finished(&self.device, &self.submitter.ring, Instant::now());
         self.submitter.ring.lock().map_or((0, 0), |r| r.counts())
     }
 

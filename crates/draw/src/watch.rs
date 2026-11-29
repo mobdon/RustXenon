@@ -15,13 +15,13 @@ pub(crate) const UNFINISHED: Duration = Duration::from_secs(1);
 /// longest yet.
 pub(crate) const SLOW: Duration = Duration::from_millis(250);
 
-/// How often the watch thread asks the GPU which submissions it finished:
-/// the error of a reported time, well under [`SLOW`].
+/// How often the watch thread asks the GPU which submissions it finished.
 pub(crate) const EVERY: Duration = Duration::from_millis(50);
 
-/// A look at the GPU this long after the one before woke late (the process
-/// stalled): a submission it finds finished may have finished any time
-/// since, so its time says nothing about the GPU.
+/// A finish seen this long after the look before it is late (the process
+/// stalled): the submission may have finished any time since, so only a
+/// lower bound of its time is known. A timed finish is thus exact to this,
+/// well under [`SLOW`].
 pub(crate) const LATE_LOOK: Duration = EVERY.saturating_mul(2);
 
 struct Entry<I> {
@@ -33,8 +33,23 @@ struct Entry<I> {
     jobs: usize,
     buffers: usize,
     done: Option<Instant>,
+    /// For a finish seen late ([`LATE_LOOK`]): the look before, which saw
+    /// it unfinished, so it took at least until then.
+    seen_open: Option<Instant>,
     /// Reported as unfinished already.
     late: bool,
+}
+
+impl<I> Entry<I> {
+    /// How long it took, and whether that is only a lower bound (its finish
+    /// was seen late), once it finished.
+    fn took(&self) -> Option<(Duration, bool)> {
+        let done = self.done?;
+        Some(match self.seen_open {
+            Some(open) => (open.saturating_duration_since(self.at), true),
+            None => (done.saturating_duration_since(self.at), false),
+        })
+    }
 }
 
 /// The last [`KEPT`] submissions, in submission order.
@@ -71,6 +86,7 @@ impl<I: Clone> Ring<I> {
             jobs,
             buffers,
             done: None,
+            seen_open: None,
             late: false,
         });
         self.next += 1;
@@ -82,11 +98,14 @@ impl<I: Clone> Ring<I> {
         Some((e.seq, e.index.clone()))
     }
 
-    /// Marks submission `seq`, and every one before it, finished at `at`.
-    /// Returns the report when it was the longest yet, from [`SLOW`] up;
-    /// never for a look that `woke_late` ([`LATE_LOOK`]), which is no
-    /// measure of the GPU and would hide later slow ones below it.
-    pub(crate) fn finished(&mut self, seq: u64, at: Instant, woke_late: bool) -> Option<String> {
+    /// Marks submission `seq`, and every one before it, seen finished at
+    /// `at` by a look after the one at `before`, which saw them unfinished.
+    /// Returns the report when one took the longest yet, from [`SLOW`] up.
+    /// A finish seen late ([`LATE_LOOK`]) counts only its lower bound, up to
+    /// `before`: the stall's time is no measure of the GPU, and would hide
+    /// later slow submissions below it.
+    pub(crate) fn finished(&mut self, seq: u64, at: Instant, before: Instant) -> Option<String> {
+        let late = at.saturating_duration_since(before) > LATE_LOOK;
         let mut slow = None;
         for e in self
             .entries
@@ -94,8 +113,9 @@ impl<I: Clone> Ring<I> {
             .filter(|e| e.seq <= seq && e.done.is_none())
         {
             e.done = Some(at);
-            let took = at.saturating_duration_since(e.at);
-            if !woke_late && took > self.longest {
+            e.seen_open = late.then_some(before);
+            let Some((took, _)) = e.took() else { continue };
+            if took > self.longest {
                 self.longest = took;
                 slow = (took >= SLOW).then(|| format!("{}, the longest yet", describe(e, at)));
             }
@@ -130,8 +150,9 @@ impl<I: Clone> Ring<I> {
 
 /// One line for a submission, as of `now`.
 fn describe<I>(e: &Entry<I>, now: Instant) -> String {
-    let state = match e.done {
-        Some(d) => format!("took {} ms", d.saturating_duration_since(e.at).as_millis()),
+    let state = match e.took() {
+        Some((took, false)) => format!("took {} ms", took.as_millis()),
+        Some((took, true)) => format!("took at least {} ms (seen late)", took.as_millis()),
         None => format!(
             "unfinished after {} ms",
             now.saturating_duration_since(e.at).as_millis()
@@ -161,7 +182,7 @@ mod tests {
         );
         assert!(r.late(t0 + 2 * UNFINISHED).is_empty(), "once");
         assert_eq!(r.oldest_unfinished(), Some((0, ())));
-        r.finished(0, t0 + 3 * UNFINISHED, false);
+        r.finished(0, t0 + 3 * UNFINISHED, t0 + 3 * UNFINISHED);
         assert_eq!(r.counts(), (1, 0));
         assert_eq!(r.oldest_unfinished(), None);
     }
@@ -173,7 +194,7 @@ mod tests {
         let mut reports = Vec::new();
         for (seq, took) in [100, 300, 260, 400].into_iter().enumerate() {
             r.submitted((), t0, 1, 1);
-            reports.extend(r.finished(seq as u64, t0 + took * MS, false));
+            reports.extend(r.finished(seq as u64, t0 + took * MS, t0 + took * MS - EVERY));
         }
         // 100 ms is the longest yet but fast; 260 is not the longest.
         assert_eq!(
@@ -186,17 +207,40 @@ mod tests {
     }
 
     #[test]
-    fn a_late_look_is_neither_reported_nor_the_longest() {
+    fn a_finish_seen_late_counts_only_up_to_the_look_before() {
         let t0 = Instant::now();
         let mut r = Ring::default();
         r.submitted((), t0, 1, 1);
-        assert_eq!(r.finished(0, t0 + 900 * MS, true), None, "a stall");
+        // Seen unfinished at 100 ms, finished by 900 ms after a stall.
+        assert_eq!(r.finished(0, t0 + 900 * MS, t0 + 100 * MS), None);
         assert_eq!(r.counts(), (1, 0), "finished all the same");
+        assert_eq!(
+            r.dump(t0 + 900 * MS),
+            ["GPU submission 0 (1 batches, 1 command buffers) took at least 100 ms (seen late)"]
+        );
+        // A real slow one after it is still the longest yet.
         r.submitted((), t0, 1, 1);
         assert_eq!(
-            r.finished(1, t0 + 300 * MS, false).as_deref(),
+            r.finished(1, t0 + 300 * MS, t0 + 260 * MS).as_deref(),
             Some("GPU submission 1 (1 batches, 1 command buffers) took 300 ms, the longest yet")
         );
+        // A stall that hides a slow one still reports its lower bound.
+        r.submitted((), t0, 1, 1);
+        assert_eq!(
+            r.finished(2, t0 + 2000 * MS, t0 + 400 * MS).as_deref(),
+            Some(
+                "GPU submission 2 (1 batches, 1 command buffers) took at least 400 ms (seen late), the longest yet"
+            )
+        );
+    }
+
+    #[test]
+    fn a_finish_just_inside_the_late_bound_is_timed() {
+        let t0 = Instant::now();
+        let mut r = Ring::default();
+        r.submitted((), t0, 1, 1);
+        r.finished(0, t0 + LATE_LOOK + 10 * MS, t0 + 10 * MS);
+        assert!(r.dump(t0)[0].ends_with("took 110 ms"), "{:?}", r.dump(t0));
     }
 
     #[test]
@@ -206,7 +250,7 @@ mod tests {
         for i in 0..3 {
             r.submitted(i, t0, 1, 1);
         }
-        r.finished(1, t0 + 10 * MS, false);
+        r.finished(1, t0 + 10 * MS, t0);
         assert_eq!(r.oldest_unfinished(), Some((2, 2)));
         assert_eq!(r.counts(), (3, 1));
     }
@@ -233,7 +277,7 @@ mod tests {
         for i in 0..KEPT {
             r.submitted((), t0, 1, 1);
             if i < 4 {
-                r.finished(i as u64, t0, false);
+                r.finished(i as u64, t0, t0);
             }
         }
         r.submitted((), t0, 1, 1);
