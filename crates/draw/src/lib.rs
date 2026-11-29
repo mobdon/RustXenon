@@ -174,6 +174,7 @@ pub mod resolve;
 mod spans;
 pub mod state;
 mod tick;
+mod watch;
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::hash_map::Entry;
@@ -810,6 +811,8 @@ struct Submitter {
     state: Mutex<SubmitState>,
     /// The submit thread.
     threads: Vec<std::thread::JoinHandle<()>>,
+    /// The last submissions and when the GPU was seen to finish each.
+    ring: Arc<Mutex<watch::Ring<wgpu::SubmissionIndex>>>,
 }
 
 /// Finish time, submit time, the first validation error and the
@@ -837,6 +840,45 @@ type SubmitJob = (
 /// Run on the submit thread once its batch is submitted.
 type AfterSubmit = Box<dyn FnOnce() + Send>;
 
+/// Marks the submissions in `ring` the GPU has finished, oldest first,
+/// without waiting, and returns the reports that are due: a new longest
+/// one, or one still unfinished after [`watch::UNFINISHED`]. Asking for
+/// each submission's own index (not a work-done callback, which wgpu puts
+/// on the queue's latest submission of any thread) keeps the times exact
+/// to [`watch::LATE_LOOK`]. `before` is the time the look before this one
+/// returned (see [`watch::Ring::finished`]). Also returns this look's own
+/// such time: taken just before the poll that found the oldest submission
+/// unfinished, or before the check that found none open.
+fn stamp_finished(
+    device: &wgpu::Device,
+    ring: &Mutex<watch::Ring<wgpu::SubmissionIndex>>,
+    before: Instant,
+) -> (Vec<String>, Instant) {
+    let mut out = Vec::new();
+    let seen = loop {
+        // Before the check and the poll: what they find unfinished was
+        // unfinished then, however long they stall.
+        let asked = Instant::now();
+        let Some((seq, index)) = ring.lock().ok().and_then(|r| r.oldest_unfinished()) else {
+            break asked;
+        };
+        let wait = wgpu::PollType::Wait {
+            submission_index: Some(index),
+            timeout: Some(Duration::ZERO),
+        };
+        if device.poll(wait).is_err() {
+            break asked;
+        }
+        let Ok(mut r) = ring.lock() else { break asked };
+        // Stamped after the poll: a stall inside it makes this finish late.
+        out.extend(r.finished(seq, Instant::now(), before));
+    };
+    if let Ok(mut r) = ring.lock() {
+        out.extend(r.late(Instant::now()));
+    }
+    (out, seen)
+}
+
 /// Takes each frame the drawer made on the GPU (see [`Drawer::present`]),
 /// on the submit thread once the work that writes it is submitted: any
 /// later submission on the drawer's queue sees the whole frame.
@@ -863,6 +905,8 @@ impl Submitter {
         // map callback and the retiring of finished work (a fifteenth of
         // the draw thread when it polled at each swap) happen here.
         let (poll_tx, polls) = std::sync::mpsc::channel::<wgpu::SubmissionIndex>();
+        let ring: Arc<Mutex<watch::Ring<_>>> = Arc::default();
+        let submits = ring.clone();
         let poller = device.clone();
         let poll_thread = std::thread::Builder::new()
             .name("xenon-draw poll".into())
@@ -888,6 +932,7 @@ impl Submitter {
                     // flushes many small batches close together.
                     let mut batch = vec![first];
                     batch.extend(jobs.try_iter().take(SUBMIT_MERGE_MAX - 1));
+                    let merged = batch.len();
                     // Error scopes are per thread.
                     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
                     let mut finished = Vec::with_capacity(batch.len());
@@ -933,7 +978,13 @@ impl Submitter {
                         dones.push((finish, used));
                     }
                     belt.finish();
+                    let (at, buffers) = (Instant::now(), cmds.len());
                     let index = queue.submit(cmds);
+                    if buffers > 0 {
+                        if let Ok(mut r) = submits.lock() {
+                            r.submitted(index.clone(), at, merged, buffers);
+                        }
+                    }
                     belt.recall();
                     for after in afters {
                         after();
@@ -967,6 +1018,7 @@ impl Submitter {
             rx: Mutex::new(rx),
             state: Mutex::new(SubmitState::default()),
             threads: vec![thread, poll_thread],
+            ring,
         }
     }
 
@@ -4025,6 +4077,48 @@ impl Drawer {
             r
         }));
         previous
+    }
+
+    /// Logs through `log` each GPU submission still unfinished after a
+    /// second and each new longest one from 250 ms (see [`watch`]), from a
+    /// thread of its own that asks the GPU which submissions it finished,
+    /// and every kept submission when the device is lost. The thread ends
+    /// with the drawer.
+    pub fn watch_submits(&self, log: fn(&str)) {
+        let ring = Arc::downgrade(&self.submitter.ring);
+        let lost = ring.clone();
+        self.device.set_device_lost_callback(move |reason, why| {
+            log(&format!("[draw] GPU device lost ({reason:?}): {why}"));
+            let Some(ring) = lost.upgrade() else { return };
+            let Ok(r) = ring.lock() else { return };
+            for l in r.dump(Instant::now()) {
+                log(&format!("[draw]   {l}"));
+            }
+        });
+        let device = self.device.clone();
+        let _ = std::thread::Builder::new()
+            .name("xenon-draw watch".into())
+            .spawn(move || {
+                let mut before = Instant::now();
+                while let Some(ring) = ring.upgrade() {
+                    let lines;
+                    (lines, before) = stamp_finished(&device, &ring, before);
+                    // Not held while logging or asleep: the drawer may drop.
+                    drop(ring);
+                    for l in lines {
+                        log(&format!("[draw] {l}"));
+                    }
+                    std::thread::sleep(watch::EVERY);
+                }
+            });
+    }
+
+    /// Submissions so far, and how many of the last ones the GPU has not
+    /// finished. For tests.
+    #[doc(hidden)]
+    pub fn submissions(&self) -> (u64, usize) {
+        stamp_finished(&self.device, &self.submitter.ring, Instant::now());
+        self.submitter.ring.lock().map_or((0, 0), |r| r.counts())
     }
 
     /// The pipeline cache, for pipeline descriptors.
