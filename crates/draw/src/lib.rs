@@ -1457,6 +1457,21 @@ struct PipelineKey {
     textures: u32,
 }
 
+/// The [`Drawer::pipelines`] entry the last draw found, so the next draw
+/// with the same key takes it without a lookup. Its draws stamp `used`, not
+/// the entry: [`Drawer::settle_last_pipeline`] copies it to the entry when
+/// the memo is replaced or before [`Drawer::drop_pipelines`] evicts, and
+/// every change that removes entries drops the memo.
+struct LastPipeline {
+    key: PipelineKey,
+    pipeline: wgpu::RenderPipeline,
+    g1: wgpu::BindGroupLayout,
+    used: u64,
+    /// The stamp the entry holds, so a memo drawn only once is settled
+    /// without hashing its key again.
+    entry_used: u64,
+}
+
 const CLEAR_WGSL: &str = "
 struct ClearValue {
     color: vec4<f32>,
@@ -2174,6 +2189,9 @@ pub struct Drawer {
     /// eviction past `pipeline_cap`, and the texture bind group layout of
     /// its key's slots.
     pipelines: HashMap<PipelineKey, (wgpu::RenderPipeline, u64, wgpu::BindGroupLayout)>,
+    /// The [`Drawer::pipelines`] entry the last draw found (see
+    /// [`LastPipeline`]).
+    last_pipeline: Option<LastPipeline>,
     pipeline_uses: u64,
     pipeline_cap: usize,
     pipeline_drops: u64,
@@ -3852,6 +3870,7 @@ impl Drawer {
             translated: HashMap::default(),
             modules: HashMap::default(),
             pipelines: HashMap::default(),
+            last_pipeline: None,
             pipeline_uses: 0,
             pipeline_cap: PIPELINE_CAP,
             pipeline_drops: 0,
@@ -4034,7 +4053,9 @@ impl Drawer {
         // A queued frame would come out at the old scale.
         self.late_front = None;
         // Pixel shaders that read the pixel position take the scale as a
-        // pipeline constant.
+        // pipeline constant. The memo goes too, settled first so a kept
+        // entry's place in the eviction order counts the memo's draws.
+        self.settle_last_pipeline();
         self.pipelines.retain(|k, _| k.ps_param_gen.is_none());
         self.scale
     }
@@ -4714,6 +4735,10 @@ impl Drawer {
     /// Drops the least recently used draw pipelines past the cap, and the
     /// shader modules and translations no kept pipeline uses.
     fn drop_pipelines(&mut self) {
+        if self.pipelines.len() <= self.pipeline_cap {
+            return;
+        }
+        self.settle_last_pipeline();
         while self.pipelines.len() > self.pipeline_cap {
             let Some(old) = self
                 .pipelines
@@ -5956,6 +5981,42 @@ impl Drawer {
         match self.pipeline_errors.get(key) {
             Some(e) => Cached::Failed(e.clone()),
             None => Cached::Missing,
+        }
+    }
+
+    /// A draw's own pipeline: [`Drawer::cached_pipeline`], or the last
+    /// draw's when its key is the same (compared, not hashed: most draws
+    /// follow one with the same state).
+    fn own_pipeline(&mut self, key: &PipelineKey) -> Cached {
+        if let Some(l) = self.last_pipeline.as_mut().filter(|l| l.key == *key) {
+            l.used = self.pipeline_uses;
+            return Cached::Made(l.pipeline.clone(), l.g1.clone());
+        }
+        let cached = self.cached_pipeline(key);
+        if let Cached::Made(p, g1) = &cached {
+            self.settle_last_pipeline();
+            self.last_pipeline = Some(LastPipeline {
+                key: key.clone(),
+                pipeline: p.clone(),
+                g1: g1.clone(),
+                used: self.pipeline_uses,
+                entry_used: self.pipeline_uses,
+            });
+        }
+        cached
+    }
+
+    /// Takes the memo and copies its draws' stamp to its cache entry (they
+    /// stamped only the memo), so the eviction order sees a run's last draw.
+    fn settle_last_pipeline(&mut self) {
+        let Some(l) = self.last_pipeline.take() else {
+            return;
+        };
+        if l.used != l.entry_used {
+            // Never back: a widened pass may have stamped the entry since.
+            if let Some((_, used, _)) = self.pipelines.get_mut(&l.key) {
+                *used = (*used).max(l.used);
+            }
         }
     }
 
@@ -8562,7 +8623,7 @@ impl Drawer {
         self.pipeline_uses += 1;
         // The key names the modules and the texture layout: a cached
         // pipeline needs neither looked up.
-        let (pipeline, g1_layout) = match self.cached_pipeline(&key) {
+        let (pipeline, g1_layout) = match self.own_pipeline(&key) {
             Cached::Made(p, g1) => (p, g1),
             Cached::Failed(e) => return unsupported(e),
             Cached::Missing if self.async_pipelines => {
