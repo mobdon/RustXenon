@@ -112,6 +112,7 @@ fn shared_env() -> &'static Env {
                 game_dir: game.clone(),
                 data_dir: root.join("data"),
                 update_dir: None,
+                net: kernel::net::NetMode::Offline,
             },
         );
         let rt = rt.share();

@@ -2,6 +2,18 @@
 
 use super::*;
 
+/// An import whose calls `XENON_NET_TRACE` logs (see [`net::traced`]): the
+/// network, session and online user calls. With a buffer and size
+/// argument, the start of the buffer is shown too.
+macro_rules! traced {
+    ($f:path) => {
+        |rt: &Runtime, c: &mut Context| net::traced(rt, c, $f)
+    };
+    ($f:path, $buf:expr, $len:expr) => {
+        |rt: &Runtime, c: &mut Context| net::traced_buffer(rt, c, $f, Some(($buf, $len)))
+    };
+}
+
 pub const XBOXKRNL: &[(u16, &str, GuestFn)] = &[
     (3, "DbgPrint", rtl::dbg_print),
     (
@@ -395,66 +407,86 @@ pub const XBOXKRNL: &[(u16, &str, GuestFn)] = &[
 ];
 
 pub const XAM: &[(u16, &str, GuestFn)] = &[
-    (1, "NetDll_WSAStartup", net::net_wsa_startup),
-    (2, "NetDll_WSACleanup", net::net_wsa_cleanup),
-    (3, "NetDll_socket", net::net_socket),
-    (4, "NetDll_closesocket", net::net_closesocket),
-    (5, "NetDll_shutdown", net::net_shutdown),
-    (6, "NetDll_ioctlsocket", net::net_ioctlsocket),
-    (7, "NetDll_setsockopt", net::net_setsockopt),
-    (9, "NetDll_getsockname", net::net_getsockname),
-    (11, "NetDll_bind", net::net_bind),
-    (12, "NetDll_connect", net::net_connect),
-    (13, "NetDll_listen", net::net_listen),
-    (14, "NetDll_accept", net::net_accept),
-    (15, "NetDll_select", net::net_select),
-    (18, "NetDll_recv", net::net_recv),
-    (20, "NetDll_recvfrom", net::net_recvfrom),
-    (22, "NetDll_send", net::net_send),
-    (24, "NetDll_sendto", net::net_sendto),
-    (26, "NetDll_inet_addr", net::net_inet_addr),
-    (27, "NetDll_WSAGetLastError", net::net_wsa_get_last_error),
-    (51, "NetDll_XNetStartup", net::net_x_net_startup),
-    (52, "NetDll_XNetCleanup", net::net_x_net_cleanup),
+    (1, "NetDll_WSAStartup", traced!(net::net_wsa_startup)),
+    (2, "NetDll_WSACleanup", traced!(net::net_wsa_cleanup)),
+    (3, "NetDll_socket", traced!(net::net_socket)),
+    (4, "NetDll_closesocket", traced!(net::net_closesocket)),
+    (5, "NetDll_shutdown", traced!(net::net_shutdown)),
+    (6, "NetDll_ioctlsocket", traced!(net::net_ioctlsocket)),
+    (7, "NetDll_setsockopt", traced!(net::net_setsockopt)),
+    (9, "NetDll_getsockname", traced!(net::net_getsockname)),
+    (11, "NetDll_bind", traced!(net::net_bind)),
+    (12, "NetDll_connect", traced!(net::net_connect)),
+    (13, "NetDll_listen", traced!(net::net_listen)),
+    (14, "NetDll_accept", traced!(net::net_accept)),
+    (15, "NetDll_select", traced!(net::net_select)),
+    (18, "NetDll_recv", traced!(net::net_recv)),
+    (20, "NetDll_recvfrom", traced!(net::net_recvfrom)),
+    (22, "NetDll_send", traced!(net::net_send)),
+    (24, "NetDll_sendto", traced!(net::net_sendto)),
+    (26, "NetDll_inet_addr", traced!(net::net_inet_addr)),
+    (
+        27,
+        "NetDll_WSAGetLastError",
+        traced!(net::net_wsa_get_last_error),
+    ),
+    (51, "NetDll_XNetStartup", traced!(net::net_x_net_startup)),
+    (52, "NetDll_XNetCleanup", traced!(net::net_x_net_cleanup)),
     (
         57,
         "NetDll_XNetXnAddrToInAddr",
-        net::net_x_net_xn_addr_to_in_addr,
+        traced!(net::net_x_net_xn_addr_to_in_addr),
     ),
     (
         58,
         "NetDll_XNetServerToInAddr",
-        net::net_x_net_server_to_in_addr,
+        traced!(net::net_x_net_server_to_in_addr),
     ),
     (
         63,
         "NetDll_XNetUnregisterInAddr",
-        net::net_x_net_unregister_in_addr,
+        traced!(net::net_x_net_unregister_in_addr),
     ),
     (
         66,
         "NetDll_XNetGetConnectStatus",
-        net::net_x_net_get_connect_status,
+        traced!(net::net_x_net_get_connect_status),
     ),
-    (69, "NetDll_XNetQosListen", net::net_x_net_qos_listen),
-    (70, "NetDll_XNetQosLookup", net::net_x_net_qos_lookup),
-    (72, "NetDll_XNetQosRelease", net::net_x_net_qos_release),
+    (
+        69,
+        "NetDll_XNetQosListen",
+        traced!(net::net_x_net_qos_listen),
+    ),
+    (
+        70,
+        "NetDll_XNetQosLookup",
+        traced!(net::net_x_net_qos_lookup),
+    ),
+    (
+        72,
+        "NetDll_XNetQosRelease",
+        traced!(net::net_x_net_qos_release),
+    ),
     (
         73,
         "NetDll_XNetGetTitleXnAddr",
-        net::net_x_net_get_title_xn_addr,
+        traced!(net::net_x_net_get_title_xn_addr),
     ),
     (
         75,
         "NetDll_XNetGetEthernetLinkStatus",
-        net::net_x_net_get_ethernet_link_status,
+        traced!(net::net_x_net_get_ethernet_link_status),
     ),
     (
         309,
         "XNetLogonGetMachineID",
-        net::x_net_logon_get_machine_id,
+        traced!(net::x_net_logon_get_machine_id),
     ),
-    (310, "XNetLogonGetTitleID", net::x_net_logon_get_title_id),
+    (
+        310,
+        "XNetLogonGetTitleID",
+        traced!(net::x_net_logon_get_title_id),
+    ),
     (
         400,
         "XamInputGetCapabilities",
@@ -484,36 +516,48 @@ pub const XAM: &[(u16, &str, GuestFn)] = &[
     (435, "XamTaskShouldExit", xam::xam_task_should_exit),
     (490, "XamAlloc", xam::xam_alloc),
     (492, "XamFree", xam::xam_free),
-    (500, "XMsgInProcessCall", xam::x_msg_in_process_call),
-    (503, "XMsgStartIORequest", xam::x_msg_start_io_request),
+    (
+        500,
+        "XMsgInProcessCall",
+        traced!(xam::x_msg_in_process_call),
+    ),
+    (
+        503,
+        "XMsgStartIORequest",
+        traced!(xam::x_msg_start_io_request, 3, 4),
+    ),
     (504, "XMsgCancelIORequest", xam::x_msg_cancel_io_request),
-    (508, "XMsgStartIORequestEx", xam::x_msg_start_io_request_ex),
+    (
+        508,
+        "XMsgStartIORequestEx",
+        traced!(xam::x_msg_start_io_request_ex, 3, 4),
+    ),
     (522, "XamUserGetXUID", profile::xam_user_get_xuid),
     (526, "XamUserGetName", profile::xam_user_get_name),
     (
         528,
         "XamUserGetSigninState",
-        profile::xam_user_get_signin_state,
+        traced!(profile::xam_user_get_signin_state),
     ),
     (
         530,
         "XamUserCheckPrivilege",
-        profile::xam_user_check_privilege,
+        traced!(profile::xam_user_check_privilege),
     ),
     (
         531,
         "XamUserAreUsersFriends",
-        xam::xam_user_are_users_friends,
+        traced!(xam::xam_user_are_users_friends),
     ),
     (
         535,
         "XamUserGetMembershipTierFromXUID",
-        xam::xam_user_get_membership_tier_from_xuid,
+        traced!(xam::xam_user_get_membership_tier_from_xuid),
     ),
     (
         536,
         "XamUserGetOnlineCountryFromXUID",
-        xam::xam_user_get_online_country_from_xuid,
+        traced!(xam::xam_user_get_online_country_from_xuid),
     ),
     (
         537,
@@ -528,7 +572,7 @@ pub const XAM: &[(u16, &str, GuestFn)] = &[
     (
         551,
         "XamUserGetSigninInfo",
-        profile::xam_user_get_signin_info,
+        traced!(profile::xam_user_get_signin_info),
     ),
     (
         590,
@@ -568,7 +612,7 @@ pub const XAM: &[(u16, &str, GuestFn)] = &[
     ),
     (651, "XNotifyGetNext", xam::x_notify_get_next),
     (652, "XNotifyPositionUI", xam::x_notify_position_ui),
-    (700, "XamShowSigninUI", xam::xam_show_signin_ui),
+    (700, "XamShowSigninUI", traced!(xam::xam_show_signin_ui)),
     (710, "XamShowPlayerReviewUI", xam::xam_show_player_review_ui),
     (711, "XamShowMarketplaceUI", xam::xam_show_marketplace_ui),
     (
@@ -617,12 +661,12 @@ pub const XAM: &[(u16, &str, GuestFn)] = &[
     (
         790,
         "XamSessionCreateHandle",
-        xam::xam_session_create_handle,
+        traced!(xam::xam_session_create_handle),
     ),
     (
         791,
         "XamSessionRefObjByHandle",
-        xam::xam_session_ref_obj_by_handle,
+        traced!(xam::xam_session_ref_obj_by_handle),
     ),
     (971, "XGetAVPack", xam::x_get_av_pack),
     (972, "XGetGameRegion", xam::x_get_game_region),
