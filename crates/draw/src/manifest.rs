@@ -44,9 +44,47 @@ pub(crate) fn header(used: usize) -> String {
 
 /// How many keys the last run used, when `line` is a header of this
 /// version.
-pub(crate) fn parse_header(line: &str) -> Option<usize> {
+fn parse_header(line: &str) -> Option<usize> {
     let h: Header = serde_json::from_str(line).ok()?;
     (h.v == VERSION).then_some(h.used)
+}
+
+/// The lines after the header of a manifest file's `text`, each with
+/// whether the last run used it: those the header counts (a damaged line
+/// among them too), or every line of a file from before the header.
+pub(crate) fn lines(text: &str) -> impl Iterator<Item = (bool, &str)> {
+    let mut lines = text.lines().peekable();
+    let used = (lines.next_if(|l| parse_header(l).is_some()))
+        .and_then(parse_header)
+        .unwrap_or(usize::MAX);
+    lines.enumerate().map(move |(at, l)| (at < used, l))
+}
+
+/// Which keys count as used at a save, from whether this run drew with
+/// each and whether the last run used it: this run's, and the last run's
+/// too until this run has drawn with as many, so a run that ends early
+/// does not undo what a whole one used.
+pub(crate) fn used(keys: &[(bool, bool)]) -> Vec<bool> {
+    let drawn = keys.iter().filter(|k| k.0).count();
+    let carry = drawn < keys.iter().filter(|k| k.1).count();
+    keys.iter()
+        .map(|&(now, last)| now || (carry && last))
+        .collect()
+}
+
+/// A manifest file's header count and lines from its keys' `lines`, each
+/// with whether it counts as used: the used ones first, each part in its
+/// own order (so a boot's keys stay first), at most `cap` in all.
+pub(crate) fn order<'a>(
+    lines: impl Iterator<Item = (&'a str, bool)> + Clone,
+    cap: usize,
+) -> (usize, Vec<String>) {
+    let part = |used: bool| lines.clone().filter(move |l| l.1 == used).map(|l| l.0);
+    let out: Vec<String> = (part(true).chain(part(false)))
+        .take(cap)
+        .map(str::to_string)
+        .collect();
+    (part(true).count().min(cap), out)
 }
 
 /// Whether `name` has the form [`program_name`] gives: 16 lower-case hex
@@ -101,10 +139,8 @@ pub(crate) fn read_program(shaders: &Path, name: &str) -> Option<Arc<[u32]>> {
 }
 
 /// Writes `programs` into `shaders`, then replaces `file` with a header
-/// for `used` keys and `lines`: a line never names a program that is not
-/// on disk. The file goes through a temporary file of its own, so a crash
-/// or another run saving at once leaves a whole file (the last one
-/// renamed wins).
+/// for `used` keys and `lines` ([`crate::replace_file`]): a line never
+/// names a program that is not on disk.
 pub(crate) fn write(
     file: &Path,
     shaders: &Path,
@@ -122,12 +158,7 @@ pub(crate) fn write(
         text.push_str(l);
         text.push('\n');
     }
-    let tmp = file.with_extension(format!("{}.tmp", std::process::id()));
-    let r = fs::write(&tmp, text).and_then(|()| fs::rename(&tmp, file));
-    if r.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    r
+    crate::replace_file(file, text.as_bytes())
 }
 
 #[cfg(test)]
@@ -165,6 +196,35 @@ mod tests {
         assert_eq!(parse::<Key>(&l[..l.len() - 2]), None, "cut short");
         assert_eq!(parse::<Key>(&l.replace("\"v\":1", "\"v\":2")), None);
         assert_eq!(parse::<Key>(""), None);
+    }
+
+    #[test]
+    fn the_header_counts_the_lines_the_last_run_used() {
+        let text = format!("{}\nkey a\n{{damaged\nkey b\n", header(2));
+        let got: Vec<_> = lines(&text).collect();
+        assert_eq!(got, [(true, "key a"), (true, "{damaged"), (false, "key b")]);
+        // A file from before the header: every line counts as used.
+        let got: Vec<_> = lines("key a\nkey b\n").collect();
+        assert_eq!(got, [(true, "key a"), (true, "key b")]);
+    }
+
+    #[test]
+    fn the_last_run_counts_until_this_run_has_drawn_as_many() {
+        // This run drew with one key, the last run used two others.
+        let keys = [(true, false), (false, true), (false, true), (false, false)];
+        assert_eq!(used(&keys), [true, true, true, false]);
+        // Two drawn now: as many as the last run used.
+        let keys = [(true, false), (true, true), (false, true), (false, false)];
+        assert_eq!(used(&keys), [true, true, false, false]);
+    }
+
+    #[test]
+    fn used_lines_go_first_and_the_cap_cuts_the_rest() {
+        let keys = [("a", false), ("b", true), ("c", false), ("d", true)];
+        let (used, out) = order(keys.iter().copied(), 3);
+        assert_eq!((used, out), (2, vec!["b".into(), "d".into(), "a".into()]));
+        let (used, out) = order(keys.iter().copied(), 1);
+        assert_eq!((used, out), (1, vec!["b".to_string()]));
     }
 
     #[test]

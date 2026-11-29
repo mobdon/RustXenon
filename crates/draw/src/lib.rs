@@ -188,7 +188,7 @@ type HashMap<K, V> =
 type HashSet<K> = std::collections::HashSet<K, std::hash::BuildHasherDefault<rustc_hash::FxHasher>>;
 use std::fmt;
 use std::hash::{Hash, Hasher};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tick::Tick;
@@ -1549,9 +1549,28 @@ const PIPELINE_CAP: usize = 1024;
 /// loaded, so pipelines of old builds would pile up (about 10 MB a build).
 const PIPELINE_CACHE_MAX: u64 = 64 << 20;
 
-/// Removes the temporary files that saves of the pipeline cache at `path`
-/// left behind when the process ended mid-write (see
-/// [`Drawer::save_pipeline_cache`], which names them `<path>.<pid>-<n>.tmp`).
+/// Replaces the file at `path` with `bytes` through a temporary file of its
+/// own, `<path>.<pid>-<n>.tmp`, written to disk before the rename: a crash,
+/// a power cut or another process saving to the same file leaves a whole
+/// file (the last one renamed wins).
+fn replace_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    static SAVES: AtomicU32 = AtomicU32::new(0);
+    let n = SAVES.fetch_add(1, Ordering::Relaxed);
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(format!(".{}-{n}.tmp", std::process::id()));
+    let tmp = std::path::PathBuf::from(tmp);
+    let r = std::fs::File::create(&tmp)
+        .and_then(|mut f| f.write_all(bytes).and_then(|()| f.sync_all()))
+        .and_then(|()| std::fs::rename(&tmp, path));
+    if r.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    r
+}
+
+/// Removes the temporary files that saves of the file at `path` left
+/// behind when the process ended mid-write (see [`replace_file`]).
 fn remove_save_leftovers(path: &std::path::Path) {
     let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
         return;
@@ -1587,17 +1606,19 @@ struct Manifest {
     known: HashSet<PipelineKey>,
     /// Programs in `shaders` or waiting to go into it, by name.
     programs: HashSet<String>,
-    /// Every known key with its line, in file order and then in the order
-    /// this run noted them: a save writes them back, those this run used
-    /// first.
-    entries: Vec<(PipelineKey, String)>,
-    /// Whether keys were noted since the last save.
+    /// Every known key with its line and whether the last run used it, in
+    /// file order and then in the order this run noted them: a save writes
+    /// them back, the used ones first.
+    entries: Vec<(PipelineKey, String, bool)>,
+    /// Whether keys were noted since the last save, or its write failed.
     unsaved: bool,
-    /// Keys this run used at the last save: a save writes the file again
-    /// only when that grows or keys are noted.
+    /// Keys the last save wrote as used: a save writes the file again only
+    /// when that grows, or when `unsaved`.
     saved_used: usize,
-    /// Programs for the next save.
+    /// Programs for the next save, and those the last save's write took
+    /// (given back if it failed).
     new_programs: Vec<(String, Arc<[u32]>)>,
+    writing: Option<Vec<(String, Arc<[u32]>)>>,
     /// Pipelines of earlier runs not made or queued yet, in file order.
     warm: std::collections::VecDeque<(PipelineKey, Program, Program)>,
     /// Pipelines the warm-up queued, so they arrive as least recently used:
@@ -4097,7 +4118,6 @@ impl Drawer {
     /// error), through a temporary file of its own so a crash, or another process saving to the same directory,
     /// leaves a whole file (the last one renamed wins).
     pub fn save_pipeline_cache(&mut self) -> std::io::Result<()> {
-        static SAVES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let Some(c) = &mut self.disk_cache else {
             return Ok(());
         };
@@ -4107,9 +4127,18 @@ impl Drawer {
             w.join()
                 .unwrap_or_else(|_| Err(std::io::Error::other("cache writer panicked")))
         });
+        if let Some(m) = &mut self.manifest {
+            // A failed write is written again, with its programs: their
+            // names are noted, so no later note would write them.
+            if let (Some(sent), true) = (m.writing.take(), previous.is_err()) {
+                m.new_programs.extend(sent);
+                m.unsaved = true;
+            }
+        }
         let manifest = self.manifest_save().and_then(|(used, lines)| {
             let m = self.manifest.as_mut()?;
             let programs = std::mem::take(&mut m.new_programs);
+            m.writing = Some(programs.clone());
             Some((m.file.clone(), m.shaders.clone(), used, lines, programs))
         });
         let Some(c) = &mut self.disk_cache else {
@@ -4120,10 +4149,6 @@ impl Drawer {
         }
         let new_pipelines = c.unsaved > 0;
         c.unsaved = 0;
-        let n = SAVES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let tmp = c
-            .path
-            .with_extension(format!("{}-{n}.tmp", std::process::id()));
         let path = c.path.clone();
         let cache = c.cache.clone();
         // The data is tens of MB (get_data took 12-16 ms for 28 MB): read
@@ -4133,16 +4158,8 @@ impl Drawer {
             // The cache first: a manifest that cannot be written (its folder
             // gone) does not keep the cache from being saved.
             let data = new_pipelines.then(|| cache.get_data()).flatten();
-            let r = data.map_or(Ok(()), |data| {
-                let r = std::fs::write(&tmp, data).and_then(|()| std::fs::rename(&tmp, &path));
-                if r.is_err() {
-                    let _ = std::fs::remove_file(&tmp);
-                }
-                r
-            });
-            // shortcut: a manifest that fails to be written is written
-            // again only once more keys are noted or used; programs of keys
-            // the cap dropped stay in `shaders`.
+            let r = data.map_or(Ok(()), |data| replace_file(&path, &data));
+            // shortcut: programs of keys the cap dropped stay in `shaders`.
             let m = manifest.map_or(Ok(()), |(file, shaders, used, lines, programs)| {
                 manifest::write(&file, &shaders, used, &lines, &programs)
             });
@@ -4220,6 +4237,7 @@ impl Drawer {
         let shaders = dir.join("shaders");
         std::fs::create_dir_all(&shaders)?;
         let file = dir.join(format!("{name}.jsonl"));
+        remove_save_leftovers(&file);
         // Lossy: a damaged byte spoils its line only (lines that do not parse
         // are skipped), not the whole manifest for every later run.
         let text = match std::fs::read(&file) {
@@ -4240,23 +4258,17 @@ impl Drawer {
         let mut known = HashSet::default();
         let mut entries = Vec::new();
         let mut warm = std::collections::VecDeque::new();
-        // Only what the last run used is warmed up (all keys in a file
-        // without a header, from before the header), and at most half the
+        // Only what the last run used is warmed up, and at most half the
         // cap, so the pipelines a run needs that the file lacks fit before
         // eviction reaches warmed ones: warmed pipelines stay resident, at
         // about 1.6 MB each. A replay that makes its own pipelines warms
         // nothing up (it waits for each anyway) but still notes keys.
-        let mut lines = text.lines().peekable();
-        let last_used = lines
-            .next_if(|l| manifest::parse_header(l).is_some())
-            .and_then(manifest::parse_header)
-            .unwrap_or(usize::MAX);
         let most = if self.async_pipelines {
-            (self.pipeline_cap / 2).min(last_used)
+            self.pipeline_cap / 2
         } else {
             0
         };
-        for (at, l) in lines.enumerate() {
+        for (used, l) in manifest::lines(&text) {
             let Some((mut key, vs, ps)) = manifest::parse::<PipelineKey>(l) else {
                 continue;
             };
@@ -4268,8 +4280,8 @@ impl Drawer {
             if !known.insert(key.clone()) {
                 continue;
             }
-            entries.push((key.clone(), l.to_string()));
-            if at < last_used && warm.len() < most {
+            entries.push((key.clone(), l.to_string(), used));
+            if used && warm.len() < most {
                 warm.push_back((key, vs, ps));
             }
         }
@@ -4287,6 +4299,7 @@ impl Drawer {
             unsaved: false,
             saved_used: 0,
             new_programs: Vec::new(),
+            writing: None,
             warm,
             warming: HashSet::default(),
         });
@@ -4306,28 +4319,30 @@ impl Drawer {
             }
             name
         });
-        m.entries.push((key.clone(), manifest::line(key, &vs, &ps)));
+        m.entries
+            .push((key.clone(), manifest::line(key, &vs, &ps), false));
         m.unsaved = true;
     }
 
     /// The manifest's next file, when it changed since the last save: how
-    /// many keys this run used, and the lines, those keys first (each part
-    /// in file order, so a boot's keys stay first) and at most the cap.
+    /// many keys count as used ([`manifest::used`]), and the lines
+    /// ([`manifest::order`]).
     fn manifest_save(&mut self) -> Option<(usize, Vec<String>)> {
         let m = self.manifest.as_mut()?;
         // A pipeline that a draw used has a use stamp; a warmed one keeps 0
         // until a draw uses it.
-        let used = |k: &PipelineKey| self.pipelines.get(k).is_some_and(|p| p.1 != 0);
-        let (first, rest): (Vec<_>, Vec<_>) = m.entries.iter().partition(|(k, _)| used(k));
-        if !m.unsaved && first.len() <= m.saved_used {
+        let this_run = |k: &PipelineKey| self.pipelines.get(k).is_some_and(|p| p.1 != 0);
+        let keys: Vec<(bool, bool)> = (m.entries.iter())
+            .map(|(k, _, last)| (this_run(k), *last))
+            .collect();
+        let used = manifest::used(&keys);
+        let count = used.iter().filter(|&&u| u).count();
+        if !m.unsaved && count <= m.saved_used {
             return None;
         }
-        (m.unsaved, m.saved_used) = (false, first.len());
-        let lines = (first.iter().chain(&rest))
-            .take(self.pipeline_cap)
-            .map(|(_, l)| l.clone())
-            .collect();
-        Some((first.len().min(self.pipeline_cap), lines))
+        (m.unsaved, m.saved_used) = (false, count);
+        let lines = m.entries.iter().zip(used).map(|(e, u)| (e.1.as_str(), u));
+        Some(manifest::order(lines, self.pipeline_cap))
     }
 
     /// Queues the manifest's next pipelines on the workers while some are
@@ -4819,6 +4834,9 @@ impl Drawer {
         for m in &mut self.mirrors {
             m.groups.retain(|(tex, _), _| live(tex));
         }
+        // Again once this replay's draws queued their compiles: warm jobs
+        // take the workers they left idle without waiting a replay.
+        self.warm_up();
         self.timings.edges += t.elapsed();
         // Counts made where only the report is mutable (durations there
         // are zero).
