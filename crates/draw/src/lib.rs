@@ -1507,6 +1507,25 @@ const PIPELINE_CAP: usize = 1024;
 /// loaded, so pipelines of old builds would pile up (about 10 MB a build).
 const PIPELINE_CACHE_MAX: u64 = 64 << 20;
 
+/// Removes the temporary files that saves of the pipeline cache at `path`
+/// left behind when the process ended mid-write (see
+/// [`Drawer::save_pipeline_cache`], which names them `<path>.<pid>-<n>.tmp`).
+fn remove_save_leftovers(path: &std::path::Path) {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        return;
+    };
+    let prefix = format!("{}.", name.to_string_lossy());
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let n = e.file_name().to_string_lossy().into_owned();
+        if n.starts_with(&prefix) && n.ends_with(".tmp") {
+            // shortcut: also removes a save another process of this build is
+            // writing right now; that save then fails and the next one redoes
+            // it. Key the files by a lock if two runs of one build matter.
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
 /// A pipeline cache loaded from and saved to a file.
 struct DiskCache {
     cache: wgpu::PipelineCache,
@@ -3961,6 +3980,7 @@ impl Drawer {
             Group0::Dynamic => dir.join(format!("{key}-dynamic")),
             Group0::Record => dir.join(format!("{key}-record")),
         };
+        remove_save_leftovers(&path);
         let too_big = std::fs::metadata(&path).is_ok_and(|m| m.len() > PIPELINE_CACHE_MAX);
         let data = match std::fs::read(&path) {
             _ if too_big => None,
