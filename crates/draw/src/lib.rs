@@ -584,8 +584,8 @@ pub struct Timings {
     /// Draws that bound a texture bind group found by their fetch
     /// constants, without looking each texture up.
     pub texture_sets_reused: u32,
-    /// Of those, the draws that bound the set of the draw before them,
-    /// found without a lookup.
+    /// Of those, the draws that bound the set of a recent draw (see
+    /// [`RECENT_TEXTURE_SETS`]), found without a lookup.
     pub texture_sets_repeated: u32,
     /// Texture lookups whose guest bytes, read and hashed again after a
     /// write dropped their memo entry, found the texture already cached;
@@ -1433,10 +1433,10 @@ type TextureGroupKey = (u32, Vec<(wgpu::TextureView, wgpu::Sampler)>);
 /// each slot's packed fetch filter overrides ([`pack_filters`]).
 type TextureSetKey = (u32, Vec<([u32; 6], u32)>);
 
-/// The [`Drawer::texture_sets`] entry the last draw bound: the next draw
-/// with the same key binds it without a lookup while the entry is valid
-/// (same memo epoch and kept flag) and its textures were marked used in
-/// this replay.
+/// A [`Drawer::texture_sets`] entry a recent draw bound: a later draw with
+/// the same key binds it without a lookup while the entry is valid (same
+/// memo epoch and kept flag) and its textures were marked used in this
+/// replay.
 struct LastTextureSet {
     key: TextureSetKey,
     group: wgpu::BindGroup,
@@ -1455,6 +1455,11 @@ impl LastTextureSet {
         .then(|| self.group.clone())
     }
 }
+
+/// Texture sets [`Drawer::recent_texture_sets`] keeps: a frame's draws
+/// cycle through a few sets (a mesh's materials), and each one past the
+/// last is compared with every kept key before the lookup.
+const RECENT_TEXTURE_SETS: usize = 8;
 
 /// A [`Drawer::texture_sets`] entry.
 type TextureSet = (
@@ -2009,9 +2014,10 @@ pub struct Drawer {
     /// The fetch constants of a draw's texture set, kept so looking a set
     /// up does not allocate.
     texture_set_key: Vec<([u32; 6], u32)>,
-    /// The last set a draw bound from [`Drawer::texture_sets`] (see
+    /// The last sets draws bound from [`Drawer::texture_sets`], the most
+    /// recent last, at most [`RECENT_TEXTURE_SETS`] (see
     /// [`LastTextureSet`]).
-    last_texture_set: Option<LastTextureSet>,
+    recent_texture_sets: Vec<LastTextureSet>,
     /// Counts the changes that drop all [`Drawer::texture_memo`] entries.
     texture_memo_epoch: u64,
     /// Group 0 bind groups over `arena`, by the sizes of the four slices
@@ -3623,7 +3629,7 @@ impl Drawer {
             texture_sets: HashMap::default(),
             texture_set_flags: HashMap::default(),
             texture_set_key: Vec::new(),
-            last_texture_set: None,
+            recent_texture_sets: Vec::with_capacity(RECENT_TEXTURE_SETS),
             texture_memo_epoch: 0,
             arena_groups: HashMap::default(),
             group0_mode,
@@ -4331,8 +4337,9 @@ impl Drawer {
         let epoch = self.texture_memo_epoch;
         (self.texture_sets)
             .retain(|_, (_, e, kept, ..)| *e == epoch && kept.load(Ordering::Relaxed));
-        // Its group may be one of those; it cannot bind in the next replay.
-        self.last_texture_set = None;
+        // Their groups may be among those; they cannot bind in the next
+        // replay.
+        self.recent_texture_sets.clear();
         self.timings.edges += t.elapsed();
         if !self.watching || done.is_err() {
             self.wrap();
@@ -4537,9 +4544,7 @@ impl Drawer {
         self.memo_near = near;
         for c in gone {
             // The sets that used those textures; the others stay bound.
-            for flag in self.texture_set_flags.remove(&c).into_iter().flatten() {
-                flag.store(false, Ordering::Relaxed);
-            }
+            self.drop_texture_sets_of(&c);
             let m = self.texture_memo.remove(&c).expect("listed above");
             if m.key.is_some() && !m.pages.is_empty() {
                 let mut dirty = Vec::new();
@@ -6729,8 +6734,26 @@ impl Drawer {
         Ok((parts, lo as u32, rebase, None))
     }
 
-    /// Keeps `key`'s set `group`, valid while `kept`, as the last one bound
-    /// (see [`LastTextureSet`]); the kept key's list is reused.
+    /// The group of `key`'s valid set among the recent ones in `replay` at
+    /// `epoch`, made the most recent.
+    fn recent_texture_set(
+        &mut self,
+        key: &TextureSetKey,
+        epoch: u64,
+        replay: u64,
+    ) -> Option<wgpu::BindGroup> {
+        let recent = &mut self.recent_texture_sets;
+        let (i, group) = (recent.iter().enumerate().rev())
+            .find_map(|(i, l)| l.group(key, epoch, replay).map(|g| (i, g)))?;
+        let l = recent.remove(i);
+        recent.push(l);
+        Some(group)
+    }
+
+    /// Keeps `key`'s set `group`, valid while `kept`, as the most recent
+    /// one bound (see [`LastTextureSet`]), in place of the same key's older
+    /// entry or else the least recent past [`RECENT_TEXTURE_SETS`]; the
+    /// replaced entry's key list is reused.
     fn remember_texture_set(
         &mut self,
         key: &TextureSetKey,
@@ -6738,21 +6761,31 @@ impl Drawer {
         kept: Arc<AtomicBool>,
     ) {
         let (epoch, replay) = (self.texture_memo_epoch, self.replays);
-        let mut last_key = self
-            .last_texture_set
-            .take()
-            .map(|l| l.key)
-            .unwrap_or_default();
+        let recent = &mut self.recent_texture_sets;
+        let old = match recent.iter().position(|l| l.key == *key) {
+            Some(i) => Some(recent.remove(i)),
+            None if recent.len() >= RECENT_TEXTURE_SETS => Some(recent.remove(0)),
+            None => None,
+        };
+        let mut last_key = old.map(|l| l.key).unwrap_or_default();
         last_key.0 = key.0;
         last_key.1.clear();
         last_key.1.extend_from_slice(&key.1);
-        self.last_texture_set = Some(LastTextureSet {
+        recent.push(LastTextureSet {
             key: last_key,
             group: group.clone(),
             epoch,
             kept,
             replay,
         });
+    }
+
+    /// Clears the kept flags of the texture sets that use memo entry `c`,
+    /// which is going: they bind no more, and the next prune frees them.
+    fn drop_texture_sets_of(&mut self, c: &[u32; 6]) {
+        for flag in self.texture_set_flags.remove(c).into_iter().flatten() {
+            flag.store(false, Ordering::Relaxed);
+        }
     }
 
     /// The texture bind group of `textures` at the slots of `mask`, from
@@ -6975,9 +7008,7 @@ impl Drawer {
             keep
         });
         for c in gone {
-            for flag in self.texture_set_flags.remove(&c).into_iter().flatten() {
-                flag.store(false, Ordering::Relaxed);
-            }
+            self.drop_texture_sets_of(&c);
         }
     }
 
@@ -7665,17 +7696,15 @@ impl Drawer {
             keep
         });
         for c in dropped {
-            for flag in self.texture_set_flags.remove(&c).into_iter().flatten() {
-                flag.store(false, Ordering::Relaxed);
-            }
+            self.drop_texture_sets_of(&c);
         }
         (self.texture_suspect).retain(|_, (m, _)| !gone.contains(&m.view));
         // Sets of an older memo epoch can never bind again but would pin their views.
         let epoch = self.texture_memo_epoch;
         (self.texture_sets)
             .retain(|_, (_, e, kept, ..)| *e == epoch && kept.load(Ordering::Relaxed));
-        // It may hold an evicted view; the next draw looks its set up.
-        self.last_texture_set = None;
+        // They may hold an evicted view; the next draws look their sets up.
+        self.recent_texture_sets.clear();
         (self.texture_groups).retain(|(_, slots), _| !slots.iter().any(|(v, _)| gone.contains(v)));
     }
 
@@ -8323,10 +8352,10 @@ impl Drawer {
                 .filter(|n| tex_mask & (1 << n) != 0)
                 .map(|n| (regs.fetch_constant(n), pack_filters(filters(n)))),
         );
-        // Consecutive draws often bind one set: the last draw's, compared
-        // without hashing.
+        // Draws close together often bind one set: a recent draw's,
+        // compared without hashing.
         let (epoch, replay) = (self.texture_memo_epoch, self.replays);
-        let repeated = (self.last_texture_set.as_ref()).and_then(|l| l.group(&key, epoch, replay));
+        let repeated = self.recent_texture_set(&key, epoch, replay);
         self.timings.texture_sets_repeated += u32::from(repeated.is_some());
         let set = repeated.or_else(|| {
             let (g, _, kept, keys, used) = (self.texture_sets.get_mut(&key))
@@ -8422,8 +8451,8 @@ impl Drawer {
             if self.texture_sets.len() >= TEXTURE_GROUP_CAP {
                 self.texture_sets.clear();
                 self.texture_set_flags.clear();
-                // Its kept flag is no longer cleared by guest writes.
-                self.last_texture_set = None;
+                // Their kept flags are no longer cleared by guest writes.
+                self.recent_texture_sets.clear();
             }
             let constants: Vec<([u32; 6], u32)> = (0..32)
                 .filter(|n| tex_mask & (1 << n) != 0)
