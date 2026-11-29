@@ -10611,17 +10611,23 @@ mod tests {
             d.target(key(base), 64, 0, &mut report).unwrap();
             d.mark_written(key(base), 64, 0);
         }
-        // 64 x 2048 x 4 bytes each.
-        d.target_cap = 2 << 20;
+        // 64 x 2048 x 4 bytes each at scale 1; a target holds scale^2 host
+        // pixels per guest pixel, and the drawer's own cap scales the same.
+        let s2 = u64::from(d.scale() * d.scale());
+        d.target_cap = (2 << 20) * s2;
         d.drop_targets(&mut report);
         assert!(report.warnings.is_empty(), "{report:?}");
-        d.target_cap = 1 << 20;
+        d.target_cap = (1 << 20) * s2;
         d.drop_targets(&mut report);
         let mut left = d.render_targets();
         left.sort_by_key(|k| k.base_tiles);
         assert_eq!(left, [key(100), key(200)]);
         assert!(!d.written.contains_key(&key(0)));
-        assert!(d.memory_line().contains("targets 1 MB in 2, 1 dropped,"));
+        let m = d.memory_line();
+        assert!(
+            m.contains(&format!("targets {s2} MB in 2, 1 dropped,")),
+            "{m}"
+        );
         assert_eq!(report.warnings.len(), 1, "{report:?}");
     }
 
@@ -10676,8 +10682,9 @@ mod tests {
             d.spare_targets
                 .put(spare_key(&tex), texture_bytes(&tex), tex);
         }
-        // 64 x 2048 x 4 bytes each: three live and two spare are 2.5 MB.
-        d.target_cap = 2 << 20;
+        // 64 x 2048 x 4 bytes each at scale 1 (scale^2 times that above):
+        // three live and two spare are 2.5 MB.
+        d.target_cap = (2 << 20) * u64::from(d.scale() * d.scale());
         d.drop_targets(&mut report);
         assert_eq!(d.render_targets().len(), 3);
         assert_eq!(d.spare_targets.items.len(), 1);
@@ -10702,10 +10709,11 @@ mod tests {
         d.flush().unwrap();
         d.queue.write_texture(
             tex.as_image_copy(),
-            &vec![0xAB; 64 * 4 * tex.height() as usize],
+            // The texture's own width: 64 guest pixels at the drawer's scale.
+            &vec![0xAB; (tex.width() * 4 * tex.height()) as usize],
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(64 * 4),
+                bytes_per_row: Some(tex.width() * 4),
                 rows_per_image: None,
             },
             tex.size(),
