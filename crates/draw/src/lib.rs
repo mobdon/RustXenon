@@ -3049,6 +3049,9 @@ fn alpha_test_wgsl(ps: &str, extra: u16) -> Result<String, String> {
         // shortcut: the single-sample thresholds also for 2x and 4x guest
         // surfaces, which the drawer draws single-sampled; use Xenia's
         // per-sample ones if the drawer gets host MSAA.
+        // Above drawing scale 1 the quad is in host pixels, so each guest
+        // pixel holds a whole quad and is partly covered: the smoother edge
+        // a higher drawing scale is for.
         let pos = if ps.contains(FRAG_COORD_MEMBER) {
             "input.xe_frag_coord"
         } else {
@@ -11074,6 +11077,26 @@ mod tests {
         assert!(!ps.contains("xe_a2m_pos"), "{ps}");
         assert!(ps.contains("vec2<u32>(input.xe_frag_coord.xy)"));
         assert!(alpha_test_wgsl(store, mask).is_err(), "no entry point");
+        // The same on what the translator writes for a pixel shader with
+        // parameter generation: its text still holds PS_ENTRY and
+        // FRAG_COORD_MEMBER, so alpha to mask adds no second position input
+        // (WGSL refuses two).
+        use xenon_shader::asm;
+        use xenon_shader::ucode::{AluInstr, AluSrc, CfInstr, Exec, Instr, VectorOp};
+        let r1 = AluSrc::temp(1, asm::SWZ_XYZW);
+        let export = AluInstr::vector(VectorOp::Max, 0, asm::mask("xyzw"), &[r1, r1]);
+        let words = asm::assemble(
+            &[CfInstr::Exec(Exec::new(0, 1, true))],
+            &[Instr::Alu(export.exported(0))],
+        );
+        let param_gen = ParamGen {
+            register: 1,
+            primitive: ParamGenPrimitive::Other,
+        };
+        let t = translate_words(&words, false, Some(param_gen)).unwrap();
+        let ps = alpha_test_wgsl(&t.wgsl, mask).unwrap();
+        assert!(ps.contains("vec2<u32>(input.xe_frag_coord.xy)"), "{ps}");
+        assert!(!ps.contains(A2M_POS_PARAM), "{ps}");
         assert!(alpha_test_wgsl(
             "    out.c1 = o_col[1];
 ",
