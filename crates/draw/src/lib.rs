@@ -174,6 +174,7 @@ pub mod resolve;
 mod spans;
 pub mod state;
 mod tick;
+mod watch;
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::hash_map::Entry;
@@ -810,6 +811,8 @@ struct Submitter {
     state: Mutex<SubmitState>,
     /// The submit thread.
     threads: Vec<std::thread::JoinHandle<()>>,
+    /// The last submissions and when the GPU finished each.
+    ring: Arc<Mutex<watch::Ring>>,
 }
 
 /// Finish time, submit time, the first validation error and the
@@ -863,6 +866,8 @@ impl Submitter {
         // map callback and the retiring of finished work (a fifteenth of
         // the draw thread when it polled at each swap) happen here.
         let (poll_tx, polls) = std::sync::mpsc::channel::<wgpu::SubmissionIndex>();
+        let ring = Arc::new(Mutex::new(watch::Ring::default()));
+        let submits = ring.clone();
         let poller = device.clone();
         let poll_thread = std::thread::Builder::new()
             .name("xenon-draw poll".into())
@@ -888,6 +893,7 @@ impl Submitter {
                     // flushes many small batches close together.
                     let mut batch = vec![first];
                     batch.extend(jobs.try_iter().take(SUBMIT_MERGE_MAX - 1));
+                    let merged = batch.len();
                     // Error scopes are per thread.
                     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
                     let mut finished = Vec::with_capacity(batch.len());
@@ -933,6 +939,23 @@ impl Submitter {
                         dones.push((finish, used));
                     }
                     belt.finish();
+                    // The done stamp goes on this submission's own buffer:
+                    // the queue's callback would take the latest submission
+                    // of any thread (the window presents on this queue).
+                    if let Some(last) = cmds.last() {
+                        let at = Instant::now();
+                        if let Ok(seq) = submits
+                            .lock()
+                            .map(|mut r| r.submitted(at, merged, cmds.len()))
+                        {
+                            let ring = submits.clone();
+                            last.on_submitted_work_done(move || {
+                                if let Ok(mut r) = ring.lock() {
+                                    r.finished(seq, Instant::now());
+                                }
+                            });
+                        }
+                    }
                     let index = queue.submit(cmds);
                     belt.recall();
                     for after in afters {
@@ -967,6 +990,7 @@ impl Submitter {
             rx: Mutex::new(rx),
             state: Mutex::new(SubmitState::default()),
             threads: vec![thread, poll_thread],
+            ring,
         }
     }
 
@@ -4025,6 +4049,49 @@ impl Drawer {
             r
         }));
         previous
+    }
+
+    /// Logs through `log` each GPU submission still unfinished after a
+    /// second and each new longest one from 250 ms (see [`watch`]), from a
+    /// thread of its own that polls the device so the GPU's done stamps
+    /// come in while nothing submits or maps, and every kept submission
+    /// when the device is lost. The thread ends with the drawer.
+    pub fn watch_submits(&self, log: fn(&str)) {
+        let ring = Arc::downgrade(&self.submitter.ring);
+        let lost = ring.clone();
+        self.device.set_device_lost_callback(move |reason, why| {
+            log(&format!("[draw] GPU device lost ({reason:?}): {why}"));
+            let Some(ring) = lost.upgrade() else { return };
+            let Ok(r) = ring.lock() else { return };
+            for l in r.dump(Instant::now()) {
+                log(&format!("[draw]   {l}"));
+            }
+        });
+        let device = self.device.clone();
+        let _ = std::thread::Builder::new()
+            .name("xenon-draw watch".into())
+            .spawn(move || {
+                while let Some(ring) = ring.upgrade() {
+                    let _ = device.poll(wgpu::PollType::Poll);
+                    let lines = (ring.lock())
+                        .map(|mut r| r.check(Instant::now()))
+                        .unwrap_or_default();
+                    // Not held while logging or asleep: the drawer may drop.
+                    drop(ring);
+                    for l in lines {
+                        log(&format!("[draw] {l}"));
+                    }
+                    std::thread::sleep(watch::EVERY);
+                }
+            });
+    }
+
+    /// Submissions so far, and how many of the last ones the GPU has not
+    /// finished, after a poll. For tests.
+    #[doc(hidden)]
+    pub fn submissions(&self) -> (u64, usize) {
+        let _ = self.device.poll(wgpu::PollType::Poll);
+        self.submitter.ring.lock().map_or((0, 0), |r| r.counts())
     }
 
     /// The pipeline cache, for pipeline descriptors.
