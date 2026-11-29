@@ -2236,11 +2236,16 @@ fn manifest_pipelines_are_made_before_the_next_drawer_draws() {
         2,
         "one per program"
     );
+    // A line a crash or a bad disk damaged is skipped, not the file.
+    let mut damaged = std::fs::read(&lines[0]).unwrap();
+    damaged.extend_from_slice(b"{\"v\":1,\"vs\":\"\xff\xfe\n");
+    std::fs::write(&lines[0], &damaged).unwrap();
     {
         let mut d = drawer().unwrap();
         d.set_pipeline_cache_dir(&dir).unwrap();
-        assert_eq!(d.set_manifest_dir(&manifest).unwrap(), Some(1));
+        // As the host does: warming up needs the workers.
         d.async_pipelines = true;
+        assert_eq!(d.set_manifest_dir(&manifest).unwrap(), Some(1));
         // Replays with nothing to draw move the warm-up on: translations,
         // then the pipeline.
         for _ in 0..2 {
@@ -2256,10 +2261,7 @@ fn manifest_pipelines_are_made_before_the_next_drawer_draws() {
         );
     }
     // Known keys are not written again.
-    assert_eq!(
-        std::fs::read_to_string(&lines[0]).unwrap().lines().count(),
-        1
-    );
+    assert_eq!(std::fs::read(&lines[0]).unwrap(), damaged);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
