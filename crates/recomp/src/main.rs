@@ -49,8 +49,9 @@ unpack  Copies every file of the player's own disc image into <dir> (the
 
 The console key for encrypted executables comes from --key or the
 XENON_CONSOLE_KEY environment variable; it is never stored in this repository.
-Without --hooks, games/<sha256>/hooks.toml under --games (default ./games) is
-used when it exists. The SHA-256 is of the executable as loaded (patched).";
+Without --hooks, <sha256>/hooks.toml in the --games folder (default: this
+repository's games folder) is used when it exists; both commands print which.
+The SHA-256 is of the executable as loaded (patched).";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -176,7 +177,7 @@ fn num(args: &[String], name: &str, default: u64) -> Result<u64, String> {
 
 fn build(exe: &str, args: &[String]) -> Result<(), String> {
     let out = opt(args, "--out").ok_or("build needs --out <dir>")?;
-    let (sha, img, _, a) = load(exe, args)?;
+    let (sha, img, a) = load(exe, args)?;
     let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
     let range = num(args, "--range", codegen::DEFAULT_RANGE as u64)? as u32;
     if range == 0 || range % 4 != 0 {
@@ -190,7 +191,6 @@ fn build(exe: &str, args: &[String]) -> Result<(), String> {
         sha256: sha.clone(),
     };
     let st = codegen::write(&img, &a, Path::new(out), &o).map_err(|e| format!("{out}: {e}"))?;
-    println!("sha256      {sha}");
     println!(
         "generated   {} crates, {} functions ({} split), {} instructions",
         st.crates, st.functions, st.split, st.instructions
@@ -202,10 +202,20 @@ fn build(exe: &str, args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn load(
-    exe: &str,
-    args: &[String],
-) -> Result<(String, xex::Image, Option<PathBuf>, analysis::Analysis), String> {
+/// The repository's `games` folder, the one the host bakes hook files from
+/// (`crates/host/build.rs`), so a build run from any folder finds the same
+/// hook file the host overrides from.
+fn default_games() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .expect("crates/recomp sits two folders below the repository root")
+        .join("games")
+}
+
+/// Loads the executable, its hook file and the analysis, and prints the
+/// SHA-256 and which hook file was used.
+fn load(exe: &str, args: &[String]) -> Result<(String, xex::Image, analysis::Analysis), String> {
     let env_key = std::env::var("XENON_CONSOLE_KEY").ok();
     let keys = match opt(args, "--key").or(env_key.as_deref()) {
         Some(k) => vec![parse_key(k)?],
@@ -224,7 +234,7 @@ fn load(
     let hooks_path = match opt(args, "--hooks") {
         Some(p) => Some(PathBuf::from(p)),
         None => Some(Hooks::path(
-            Path::new(opt(args, "--games").unwrap_or("games")),
+            &opt(args, "--games").map_or_else(default_games, PathBuf::from),
             &sha,
         ))
         .filter(|p| p.exists()),
@@ -236,17 +246,17 @@ fn load(
         }
         None => Hooks::default(),
     };
-    let a = analysis::analyze(&img, &hooks);
-    Ok((sha, img, hooks_path, a))
-}
-
-fn scan(exe: &str, args: &[String]) -> Result<(), String> {
-    let (sha, img, hooks_path, a) = load(exe, args)?;
     println!("sha256      {sha}");
     println!(
         "hooks       {}",
         hooks_path.map_or("none".into(), |p| p.display().to_string())
     );
+    let a = analysis::analyze(&img, &hooks);
+    Ok((sha, img, a))
+}
+
+fn scan(exe: &str, args: &[String]) -> Result<(), String> {
+    let (_, img, a) = load(exe, args)?;
     println!(
         "base        {:#010x}  entry {:#010x}  size {:#x}",
         img.base,
@@ -328,7 +338,13 @@ fn scan(exe: &str, args: &[String]) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_key;
+    use super::{default_games, parse_key};
+
+    #[test]
+    fn default_games_is_the_repository_games_folder() {
+        // The folder that documents the hook file format, whatever the cwd.
+        assert!(default_games().join("README.md").is_file());
+    }
 
     #[test]
     fn parse_key_rejects_bad_input_without_panicking() {
