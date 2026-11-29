@@ -75,7 +75,8 @@
 //! At the end of a replay a target is dropped when a newer one on the same
 //! tiles, whose words transfer to it, has written all its rows: used again,
 //! it is made anew and takes that newer target's words. Past a bound on
-//! their host memory the least recently written targets are dropped too.
+//! their host memory the least recently used targets are dropped too (drawn
+//! or written, but not cleared as another format's alias).
 //!
 //! Colour targets ([`TargetFormat`]; formats with one bit layout share a
 //! key):
@@ -6029,8 +6030,10 @@ impl Drawer {
                 self.timings.transfer += t.elapsed();
                 // Both now hold the same words: the source's stamp, so
                 // using the source again does not transfer them back.
+                // A use of `key` too: its age moves up with the stamp.
                 let own = self.written.entry(key).or_default();
                 own.stamp = w.stamp;
+                own.age = own.age.max(w.stamp);
                 own.rows = own.rows.max(rows);
                 own.msaa = msaa;
             } else {
@@ -6085,8 +6088,8 @@ impl Drawer {
     /// their next use takes that target's words (or newer ones) as it
     /// would without the drop; their textures are kept as spares for new
     /// targets. Then frees the oldest spares past the cap on targets and
-    /// spares together, and past it on targets alone drops the
-    /// least recently written targets; one still holding the newest
+    /// spares together, and past it on targets alone drops the least
+    /// recently used targets (by `age`); one still holding the newest
     /// pixels of its tiles comes back cleared, as EDRAM garbage would, and
     /// is reported. Runs with no batch recorded.
     // shortcut: a dropped target used again at another MSAA mode (no
@@ -6137,8 +6140,8 @@ impl Drawer {
             .keys()
             .map(|&k| (self.written.get(&k).map_or(0, |w| w.age), k))
             .collect();
-        // Ties (a transfer shares its stamp) in a fixed order.
-        by_age.sort_unstable_by_key(|&(stamp, k)| (stamp, k.base_tiles, k.pitch, k.format as u8));
+        // Ties (a transfer shares its stamp, and so its age) in a fixed order.
+        by_age.sort_unstable_by_key(|&(age, k)| (age, k.base_tiles, k.pitch, k.format as u8));
         for (_, k) in by_age {
             if total <= self.target_cap {
                 break;
@@ -8812,8 +8815,9 @@ impl Drawer {
     /// Clears colour target `k`, drawn with `msaa`, which is on the words of
     /// a resolve's cleared target, to the clear `value` read in its own
     /// format. Its words change but no draw uses it: it keeps its age, so it
-    /// can still leave under the target cap. Each such clear takes a pass of
-    /// its own (and the resolve's own clear another, when its pass was open).
+    /// can still leave under the target cap. It joins the open pass when that
+    /// holds `k`; else it takes a pass of its own (and the resolve's own clear
+    /// then another, when its pass was open).
     fn clear_alias(
         &mut self,
         (k, msaa): (RenderTargetKey, u32),
@@ -10878,6 +10882,36 @@ mod tests {
             "{m}"
         );
         assert_eq!(report.warnings.len(), 1, "{report:?}");
+    }
+
+    /// A transfer into a target is a use of it: it takes the source's
+    /// stamp as its age, so an older target leaves first under the cap.
+    #[test]
+    fn a_transfer_moves_the_target_age_up() {
+        let Some(mut d) = gpu() else { return };
+        let at = |base_tiles, format| RenderTargetKey {
+            base_tiles,
+            pitch: 64,
+            format,
+        };
+        let older = at(100, TargetFormat::Rgba8);
+        let depth = at(0, TargetFormat::D24S8);
+        let colour = at(0, TargetFormat::Rgba8);
+        let mut report = Report::default();
+        for k in [older, depth] {
+            d.target(k, 64, 0, &mut report).unwrap();
+            d.mark_written(k, 64, 0);
+        }
+        // Made current on the depth target's words: a transfer, no write.
+        d.target(colour, 64, 0, &mut report).unwrap();
+        assert!(report.warnings.is_empty(), "{report:?}");
+        assert_eq!(d.written[&colour].age, d.written[&depth].stamp);
+        let total: u64 = d.targets.values().map(texture_bytes).sum();
+        d.target_cap = total - 1;
+        d.drop_targets(&mut report);
+        let left = d.render_targets();
+        assert!(!left.contains(&older), "{left:?}");
+        assert!(left.contains(&colour) && left.contains(&depth), "{left:?}");
     }
 
     /// A resolve's clear of another format on its words is no use of that
