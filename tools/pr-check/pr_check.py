@@ -29,6 +29,8 @@ MAX_FILE_BYTES = 1024 * 1024
 # is cut and the check cannot see every path.
 API_FILE_LIMIT = 3000
 FILES_PER_PAGE = 100
+# The same for commits: the API lists at most 250 of a pull request.
+API_COMMIT_LIMIT = 250
 
 HASH_LIST = os.path.join(os.path.dirname(os.path.abspath(__file__)), "denied-word-hashes.txt")
 
@@ -164,13 +166,18 @@ def word_problems(where, text, hashes):
     return [f"{where}: contains a denied word (sha256 {word_hash(w)[:12]}...)" for w in hits]
 
 
-def check(pr, files, sizes, hashes):
+def check(pr, files, sizes, messages, hashes):
     """Applies every rule to one pull request; returns the problem list.
 
-    `pr` is the API pull request object, `files` the API file list and
-    `sizes` maps a path at the head commit to its byte size.
+    `pr` is the API pull request object, `files` the API file list,
+    `sizes` maps a path at the head commit to its byte size and `messages`
+    are the commit messages (they stay in main's history after a merge).
     """
     problems = section_problems(pr.get("body"))
+    if len(messages) >= API_COMMIT_LIMIT:
+        problems.append(f"pull request has {API_COMMIT_LIMIT} or more commits; the API cannot list them all")
+    for number, message in enumerate(messages, 1):
+        problems += word_problems(f"commit message {number}", message, hashes)
     problems += word_problems("title", pr.get("title"), hashes)
     problems += word_problems("body", pr.get("body"), hashes)
     problems += word_problems("branch name", pr.get("head", {}).get("ref"), hashes)
@@ -218,7 +225,8 @@ def api_getter(api, token):
 
 
 def fetch(get, repo, number):
-    """Reads the pull request, its files and the head commit's blob sizes."""
+    """Reads the pull request, its files, the head commit's blob sizes and
+    the commit messages."""
     pr = get(f"/repos/{repo}/pulls/{number}")
     if not isinstance(pr, dict) or "head" not in pr:
         raise CheckError("GitHub API returned no pull request")
@@ -232,11 +240,21 @@ def fetch(get, repo, number):
         if len(batch) < FILES_PER_PAGE or len(files) >= API_FILE_LIMIT:
             break
         page += 1
+    messages = []
+    page = 1
+    while True:
+        batch = get(f"/repos/{repo}/pulls/{number}/commits?per_page={FILES_PER_PAGE}&page={page}")
+        if not isinstance(batch, list):
+            raise CheckError("GitHub API returned no commit list")
+        messages += [c["commit"]["message"] for c in batch]
+        if len(batch) < FILES_PER_PAGE or len(messages) >= API_COMMIT_LIMIT:
+            break
+        page += 1
     tree = get(f"/repos/{repo}/git/trees/{pr['head']['sha']}?recursive=1")
     if not isinstance(tree, dict) or tree.get("truncated") or "tree" not in tree:
         raise CheckError("GitHub API returned no complete tree of the head commit")
     sizes = {e["path"]: e.get("size") for e in tree["tree"] if e.get("type") == "blob"}
-    return pr, files, sizes
+    return pr, files, sizes, messages
 
 
 def main(environ, get=None):

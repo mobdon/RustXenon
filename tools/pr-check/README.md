@@ -13,7 +13,8 @@ request:
   other than a `docs/` PNG image;
 - has a body without text under each of the headings `Compiled`,
   `Unit tested`, `Run in game` and `Seen by a person`;
-- has a word in its title, body, branch name, changed paths or added lines
+- has a word in its title, body, branch name, commit messages, changed paths
+  or added lines
   whose SHA-256 (lowercased) is in `denied-word-hashes.txt`.
 
 If the GitHub API fails or returns something unexpected, the check fails

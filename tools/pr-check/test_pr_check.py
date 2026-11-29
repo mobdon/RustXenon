@@ -39,11 +39,11 @@ def changed(path, patch="+fn main() {}", status="modified"):
     return {"filename": path, "status": status, "patch": patch}
 
 
-def run_check(pull=None, files=(), sizes=None, hashes=frozenset()):
+def run_check(pull=None, files=(), sizes=None, hashes=frozenset(), messages=("draw: fewer copies",)):
     files = list(files)
     if sizes is None:
         sizes = {f["filename"]: 10 for f in files}
-    return pr_check.check(pull or pr(), files, sizes, hashes)
+    return pr_check.check(pull or pr(), files, sizes, list(messages), hashes)
 
 
 class PathRules(unittest.TestCase):
@@ -85,6 +85,10 @@ class PathRules(unittest.TestCase):
         files = [changed(f"crates/x/f{i}.rs") for i in range(pr_check.API_FILE_LIMIT)]
         self.assertTrue(any("files" in p for p in run_check(files=files)))
 
+    def test_too_many_commits_fails(self):
+        messages = ["x"] * pr_check.API_COMMIT_LIMIT
+        self.assertTrue(any("commits" in p for p in run_check(messages=messages)))
+
 
 class SizeRule(unittest.TestCase):
     def test_limit_is_inclusive(self):
@@ -100,7 +104,7 @@ class SizeRule(unittest.TestCase):
 
     def test_blob_without_size_fails_closed(self):
         tree = {"truncated": False, "tree": [{"path": "a.rs", "type": "blob"}]}
-        _, files, sizes = pr_check.fetch(Main.fake_get(None, [changed("a.rs")], tree=tree), "o/r", "7")
+        _, files, sizes, _ = pr_check.fetch(Main.fake_get(None, [changed("a.rs")], tree=tree), "o/r", "7")
         self.assertIn("size unknown", run_check(files=files, sizes=sizes)[0])
 
 
@@ -155,6 +159,7 @@ class WordRule(unittest.TestCase):
             "branch name": run_check(pull=pr(branch=f"claude/{SECRET}-fix"), hashes=self.HASHES),
             "path": run_check(files=[changed(f"crates/{SECRET}/a.rs")], hashes=self.HASHES),
             "added lines": run_check(files=[changed("a.rs", patch=f"+// {SECRET}_mode")], hashes=self.HASHES),
+            "commit message": run_check(messages=["ok", f"fix\n\nfor {SECRET}"], hashes=self.HASHES),
         }
         for place, problems in places.items():
             with self.subTest(place=place):
@@ -202,6 +207,8 @@ class Main(unittest.TestCase):
                 return pull if pull is not None else pr()
             if "/files?" in path:
                 return files if path.endswith("page=1") else []
+            if "/commits?" in path:
+                return [{"commit": {"message": "draw: fewer copies"}}] if path.endswith("page=1") else []
             if "/git/trees/headsha" in path:
                 return tree
             raise AssertionError(path)
@@ -236,6 +243,12 @@ class Main(unittest.TestCase):
     def test_unexpected_api_shape_fails_closed(self):
         self.assertEqual(self.quiet_main(self.ENV, self.fake_get([], pull={"message": "Not Found"})), 2)
         self.assertEqual(self.quiet_main(self.ENV, lambda path: {"message": "bad"} if "files" in path else pr()), 2)
+        commits_bad = self.fake_get([])
+
+        def get(path):
+            return [{"sha": "no commit object"}] if "/commits?" in path else commits_bad(path)
+
+        self.assertEqual(self.quiet_main(self.ENV, get), 2)
 
     def test_missing_environment_fails_closed(self):
         self.assertEqual(self.quiet_main({}, self.fake_get([])), 2)
