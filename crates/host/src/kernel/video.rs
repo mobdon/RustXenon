@@ -206,7 +206,7 @@ fn raise(rt: &Runtime, irq: &Mutex<Context>, source: u32, cpu: u32) {
         super::gpu::RAISED.fetch_add(1, Ordering::Relaxed);
         crate::cpu_profile::interrupt(|| rt.call(&mut c, f));
         // The callback retires frames; wake a thread waiting on that.
-        xenon_rt::sync::signal_any();
+        crate::frame_wait::frames_retired();
     }
 }
 

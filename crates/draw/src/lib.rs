@@ -580,6 +580,9 @@ pub struct Timings {
     /// Draws that bound a texture bind group found by their fetch
     /// constants, without looking each texture up.
     pub texture_sets_reused: u32,
+    /// Of those, the draws that bound the set of the draw before them,
+    /// found without a lookup.
+    pub texture_sets_repeated: u32,
     /// Texture lookups whose guest bytes, read and hashed again after a
     /// write dropped their memo entry, found the texture already cached;
     /// and the bytes they hashed.
@@ -665,6 +668,7 @@ impl std::ops::AddAssign<&Timings> for Timings {
         self.indices_reused += t.indices_reused;
         self.texture_groups_reused += t.texture_groups_reused;
         self.texture_sets_reused += t.texture_sets_reused;
+        self.texture_sets_repeated += t.texture_sets_repeated;
         self.rehash_hits += t.rehash_hits;
         self.rehash_hit_bytes += t.rehash_hit_bytes;
         self.gap_writes += t.gap_writes;
@@ -1414,6 +1418,29 @@ type TextureGroupKey = (u32, Vec<(wgpu::TextureView, wgpu::Sampler)>);
 /// each slot's packed fetch filter overrides ([`pack_filters`]).
 type TextureSetKey = (u32, Vec<([u32; 6], u32)>);
 
+/// The [`Drawer::texture_sets`] entry the last draw bound: the next draw
+/// with the same key binds it without a lookup while the entry is valid
+/// (same memo epoch and kept flag) and its textures were marked used in
+/// this replay.
+struct LastTextureSet {
+    key: TextureSetKey,
+    group: wgpu::BindGroup,
+    epoch: u64,
+    kept: Arc<AtomicBool>,
+    replay: u64,
+}
+
+impl LastTextureSet {
+    /// The group, when this is `key`'s valid entry in `replay` at `epoch`.
+    fn group(&self, key: &TextureSetKey, epoch: u64, replay: u64) -> Option<wgpu::BindGroup> {
+        (self.key == *key
+            && self.epoch == epoch
+            && self.replay == replay
+            && self.kept.load(Ordering::Relaxed))
+        .then(|| self.group.clone())
+    }
+}
+
 /// A [`Drawer::texture_sets`] entry.
 type TextureSet = (
     wgpu::BindGroup,
@@ -1444,6 +1471,18 @@ fn module_keys(k: &PipelineKey) -> [ModuleKey; 2] {
         (k.vs, true, k.vs_extra, k.vs_variant, None),
         (k.ps, false, k.ps_extra, k.ps_variant, k.ps_param_gen),
     ]
+}
+
+/// The draw's use of translation `t` of a `vertex` (else pixel) shader:
+/// the translation, or why it failed.
+fn translated(t: &Translation, vertex: bool) -> Result<Option<Arc<Translated>>, Skip> {
+    match t {
+        Ok(t) => Ok(Some(t.clone())),
+        Err(e) => unsupported(format!(
+            "{} shader: {e}",
+            if vertex { "vertex" } else { "pixel" }
+        )),
+    }
 }
 
 /// Translates shader microcode `words`.
@@ -1946,6 +1985,9 @@ pub struct Drawer {
     /// The fetch constants of a draw's texture set, kept so looking a set
     /// up does not allocate.
     texture_set_key: Vec<([u32; 6], u32)>,
+    /// The last set a draw bound from [`Drawer::texture_sets`] (see
+    /// [`LastTextureSet`]).
+    last_texture_set: Option<LastTextureSet>,
     /// Counts the changes that drop all [`Drawer::texture_memo`] entries.
     texture_memo_epoch: u64,
     /// Group 0 bind groups over `arena`, by the sizes of the four slices
@@ -1995,7 +2037,7 @@ pub struct Drawer {
     /// skip visiting them all.
     index_memo_span: (u64, u64),
     /// See [`Drawer::transfer_setup`].
-    transfer_setups: HashMap<(RenderTargetKey, u32, RenderTargetKey, u32), Arc<TransferSetup>>,
+    transfer_setups: HashMap<TransferKey, Arc<TransferSetup>>,
     /// The last `Consts` block staged in the arena, as prefix and suffix,
     /// and its (offset, size), bound again by a draw with the same bytes.
     /// Cleared with `window_memo` when the arena wraps or grows.
@@ -2262,6 +2304,20 @@ struct Bound {
     scissor: Option<(u32, u32, u32, u32)>,
     stencil: Option<u32>,
     blend: Option<[u32; 4]>,
+}
+
+/// What a [`TransferSetup`] is made from. Textures, not target keys: a
+/// dropped target's texture comes back from the spares for the same key,
+/// about nine times a frame, and its setup with it.
+#[derive(PartialEq, Eq, Hash)]
+struct TransferKey {
+    src: wgpu::Texture,
+    src_msaa: u32,
+    src_format: TargetFormat,
+    src_pitch: u32,
+    dst: wgpu::Texture,
+    dst_msaa: u32,
+    dst_format: TargetFormat,
 }
 
 /// What [`Drawer::transfer`] records for one pair of targets.
@@ -3384,6 +3440,7 @@ impl Drawer {
             texture_sets: HashMap::default(),
             texture_set_flags: HashMap::default(),
             texture_set_key: Vec::new(),
+            last_texture_set: None,
             texture_memo_epoch: 0,
             arena_groups: HashMap::default(),
             clear_group: None,
@@ -4077,6 +4134,8 @@ impl Drawer {
         let epoch = self.texture_memo_epoch;
         (self.texture_sets)
             .retain(|_, (_, e, kept, ..)| *e == epoch && kept.load(Ordering::Relaxed));
+        // Its group may be one of those; it cannot bind in the next replay.
+        self.last_texture_set = None;
         self.timings.edges += t.elapsed();
         if !self.watching || done.is_err() {
             self.wrap();
@@ -4087,11 +4146,16 @@ impl Drawer {
         kept?;
         let t = Instant::now();
         self.drop_targets(&mut report);
-        // Views and resolve groups hold their textures and buffers: only
-        // those of kept targets and kept resolves stay.
+        // Views, transfer setups and resolve groups hold their textures and
+        // buffers: only those of kept targets and kept resolves stay, and
+        // views and setups of spares, which come back as targets.
         let targets = &self.targets;
         let live = |tex: &wgpu::Texture| targets.values().any(|t| t == tex);
-        self.target_views.retain(|t, _| live(t));
+        let spares = &self.spare_targets.items;
+        let target_or_spare =
+            |tex: &wgpu::Texture| live(tex) || spares.iter().any(|(_, _, t)| t == tex);
+        self.target_views.retain(|t, _| target_or_spare(t));
+        (self.transfer_setups).retain(|k, _| target_or_spare(&k.src) && target_or_spare(&k.dst));
         for m in &mut self.mirrors {
             m.groups.retain(|(tex, _), _| live(tex));
         }
@@ -5152,17 +5216,28 @@ impl Drawer {
     /// `key`'s pipeline from the cache, stamped as used now, after taking
     /// in what the workers made; or why it could not be made.
     fn cached_pipeline(&mut self, key: &PipelineKey) -> Cached {
-        if !self.pipelines.contains_key(key) && self.async_pipelines {
-            self.take_made();
+        // Looked up again only on a miss, after taking in the workers'
+        // pipelines: a hit (almost every draw) hashes the key once.
+        if let Some(c) = self.pipeline_hit(key) {
+            return c;
         }
-        if let Some((p, used, g1)) = self.pipelines.get_mut(key) {
-            *used = self.pipeline_uses;
-            return Cached::Made(p.clone(), g1.clone());
+        if self.async_pipelines {
+            self.take_made();
+            if let Some(c) = self.pipeline_hit(key) {
+                return c;
+            }
         }
         match self.pipeline_errors.get(key) {
             Some(e) => Cached::Failed(e.clone()),
             None => Cached::Missing,
         }
+    }
+
+    /// `key`'s pipeline when the cache holds it, stamped as used now.
+    fn pipeline_hit(&mut self, key: &PipelineKey) -> Option<Cached> {
+        let (p, used, g1) = self.pipelines.get_mut(key)?;
+        *used = self.pipeline_uses;
+        Some(Cached::Made(p.clone(), g1.clone()))
     }
 
     /// Keeps why `key`'s pipeline could not be made, so it is not tried
@@ -5743,7 +5818,6 @@ impl Drawer {
             if let Some(t) = self.targets.remove(&k) {
                 self.spare_targets.put(spare_key(&t), texture_bytes(&t), t);
             }
-            self.transfer_setups.retain(|t, _| t.0 != k && t.2 != k);
             self.target_drops += 1;
         }
         let mut total: u64 = self.targets.values().map(texture_bytes).sum();
@@ -5766,7 +5840,6 @@ impl Drawer {
                 break;
             }
             total -= self.targets.remove(&k).as_ref().map_or(0, texture_bytes);
-            self.transfer_setups.retain(|t, _| t.0 != k && t.2 != k);
             self.target_drops += 1;
             if self.written.remove(&k).is_some() {
                 report.warn(
@@ -5962,19 +6035,28 @@ impl Drawer {
     }
 
     /// The pipelines, bind groups and `dst` view of a transfer from `src`
-    /// to `dst`, made once per pair of targets and kept until a target is
-    /// dropped (their textures go with it).
+    /// to `dst`, made once per pair of textures (see [`TransferKey`]) and
+    /// kept while both textures are targets or spares (the setup holds
+    /// views of them; see [`Drawer::replay`]).
     fn transfer_setup(
         &mut self,
         (src, src_msaa): (RenderTargetKey, u32),
         (dst, dst_msaa): (RenderTargetKey, u32),
         dst_tex: &wgpu::Texture,
     ) -> Result<Arc<TransferSetup>, Skip> {
-        let key = (src, src_msaa, dst, dst_msaa);
+        let src_tex = self.targets[&src].clone();
+        let key = TransferKey {
+            src: src_tex.clone(),
+            src_msaa,
+            src_format: src.format,
+            src_pitch: src.pitch,
+            dst: dst_tex.clone(),
+            dst_msaa,
+            dst_format: dst.format,
+        };
         if let Some(setup) = self.transfer_setups.get(&key) {
             return Ok(setup.clone());
         }
-        let src_tex = self.targets[&src].clone();
         let (sf, df) = (self.host_format(src.format), self.host_format(dst.format));
         let to_depth = df.is_depth_stencil_format();
         // Without a source stencil the depth pass's stencil 0 is the word's.
@@ -6092,7 +6174,12 @@ impl Drawer {
     ) -> Result<Option<Arc<Translated>>, Skip> {
         let vertex = stage == ShaderStage::Vertex;
         let key = (p.hash, vertex, param_gen);
-        if !self.translated.contains_key(&key) && self.async_pipelines {
+        // One lookup for the common case, a translation made earlier: this
+        // runs twice a draw.
+        if let Some(t) = self.translated.get(&key) {
+            return translated(t, vertex);
+        }
+        if self.async_pipelines {
             self.take_made();
             if !self.translated.contains_key(&key) {
                 let c = self.compiler();
@@ -6115,13 +6202,7 @@ impl Drawer {
         let t = (self.translated)
             .entry(key)
             .or_insert_with(|| translate_words(&p.words, vertex, param_gen));
-        match t {
-            Ok(t) => Ok(Some(t.clone())),
-            Err(e) => unsupported(format!(
-                "{} shader: {e}",
-                if vertex { "vertex" } else { "pixel" }
-            )),
-        }
+        translated(t, vertex)
     }
 
     /// The pipeline workers, started at first use.
@@ -6410,6 +6491,32 @@ impl Drawer {
             self.sync(mem, lo, hi)?;
         }
         Ok((parts, lo as u32, rebase, None))
+    }
+
+    /// Keeps `key`'s set `group`, valid while `kept`, as the last one bound
+    /// (see [`LastTextureSet`]); the kept key's list is reused.
+    fn remember_texture_set(
+        &mut self,
+        key: &TextureSetKey,
+        group: &wgpu::BindGroup,
+        kept: Arc<AtomicBool>,
+    ) {
+        let (epoch, replay) = (self.texture_memo_epoch, self.replays);
+        let mut last_key = self
+            .last_texture_set
+            .take()
+            .map(|l| l.key)
+            .unwrap_or_default();
+        last_key.0 = key.0;
+        last_key.1.clear();
+        last_key.1.extend_from_slice(&key.1);
+        self.last_texture_set = Some(LastTextureSet {
+            key: last_key,
+            group: group.clone(),
+            epoch,
+            kept,
+            replay,
+        });
     }
 
     /// The texture bind group of `textures` at the slots of `mask`, from
@@ -7331,6 +7438,8 @@ impl Drawer {
         let epoch = self.texture_memo_epoch;
         (self.texture_sets)
             .retain(|_, (_, e, kept, ..)| *e == epoch && kept.load(Ordering::Relaxed));
+        // It may hold an evicted view; the next draw looks its set up.
+        self.last_texture_set = None;
         (self.texture_groups).retain(|(_, slots), _| !slots.iter().any(|(v, _)| gone.contains(v)));
     }
 
@@ -7983,22 +8092,27 @@ impl Drawer {
                 .filter(|n| tex_mask & (1 << n) != 0)
                 .map(|n| (regs.fetch_constant(n), pack_filters(filters(n)))),
         );
-        let set = (self.texture_sets.get_mut(&key))
-            .filter(|(_, epoch, kept, _, _)| {
-                *epoch == self.texture_memo_epoch && kept.load(Ordering::Relaxed)
-            })
-            .map(|(g, _, _, keys, used)| {
-                // Once a replay: eviction would take its textures for old ones.
-                if *used != self.replays {
-                    *used = self.replays;
-                    for k in keys.iter() {
-                        if let Some((_, _, u)) = self.texture_cache.get_mut(k) {
-                            *u = self.replays;
-                        }
+        // Consecutive draws often bind one set: the last draw's, compared
+        // without hashing.
+        let (epoch, replay) = (self.texture_memo_epoch, self.replays);
+        let repeated = (self.last_texture_set.as_ref()).and_then(|l| l.group(&key, epoch, replay));
+        self.timings.texture_sets_repeated += u32::from(repeated.is_some());
+        let set = repeated.or_else(|| {
+            let (g, _, kept, keys, used) = (self.texture_sets.get_mut(&key))
+                .filter(|(_, e, kept, _, _)| *e == epoch && kept.load(Ordering::Relaxed))?;
+            // Once a replay: eviction would take its textures for old ones.
+            if *used != replay {
+                *used = replay;
+                for k in keys.iter() {
+                    if let Some((_, _, u)) = self.texture_cache.get_mut(k) {
+                        *u = replay;
                     }
                 }
-                g.clone()
-            });
+            }
+            let (g, kept) = (g.clone(), kept.clone());
+            self.remember_texture_set(&key, &g, kept);
+            Some(g)
+        });
         self.texture_set_key = key.1;
         let mut textures = Vec::new();
         if set.is_none() {
@@ -8059,6 +8173,8 @@ impl Drawer {
             if self.texture_sets.len() >= TEXTURE_GROUP_CAP {
                 self.texture_sets.clear();
                 self.texture_set_flags.clear();
+                // Its kept flag is no longer cleared by guest writes.
+                self.last_texture_set = None;
             }
             let constants: Vec<([u32; 6], u32)> = (0..32)
                 .filter(|n| tex_mask & (1 << n) != 0)
@@ -8092,6 +8208,7 @@ impl Drawer {
                     .collect();
                 let epoch = self.texture_memo_epoch;
                 let key = (tex_mask, constants);
+                self.remember_texture_set(&key, &g, kept.clone());
                 let set = (g.clone(), epoch, kept, keys, self.replays);
                 (self.texture_sets).insert(key, set);
             }
