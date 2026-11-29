@@ -138,9 +138,13 @@ impl Span {
 const SPARE_COMMAND_LISTS: usize = 4;
 
 /// Lists holding more than this are freed, not kept: a rare huge span (a
-/// loading screen) would otherwise hold its memory for good. The spares so
-/// hold at most 32 MB; by the copying they cost, a heavy street's lists
-/// come to about 3 MB a frame.
+/// loading screen) would otherwise hold its memory for good. A kept list is
+/// never shrunk, so every list going round keeps the largest capacity it
+/// grew to, up to this: the spares, the recorder's, and those queued for or
+/// being replayed (about two frames of spans at the default
+/// `XENON_DRAW_AHEAD=1`, more when set higher), some 13 lists or 100 MB at
+/// worst. By the copying they cost, a heavy street's lists come to about
+/// 3 MB a frame.
 const MAX_SPARE_COMMAND_BYTES: usize = 8 << 20;
 
 /// The "draw free" thread: drops each replayed span's commands, so their
