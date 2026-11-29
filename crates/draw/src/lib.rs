@@ -60,6 +60,9 @@
 //! depth (Xenos stores depth tiles with their halves swapped). Depth
 //! destinations take `frag_depth`, then, without
 //! shader stencil export, the stencil one bit per pass as Xenia does.
+//! A resolve's colour clear also clears the colour targets of other
+//! formats on the same words (one base, pitch, sample count and sample
+//! size), each in its own format, before the resolve's own target.
 //! Other aliasing is not modelled: each key keeps its own pixels. A newer
 //! target on the same tiles that cannot be transferred (a colour format
 //! other than `k_8_8_8_8`), a newer target at the same base and pitch
@@ -72,7 +75,8 @@
 //! At the end of a replay a target is dropped when a newer one on the same
 //! tiles, whose words transfer to it, has written all its rows: used again,
 //! it is made anew and takes that newer target's words. Past a bound on
-//! their host memory the least recently written targets are dropped too.
+//! their host memory the least recently written targets are dropped too
+//! (see `Written::age`).
 //!
 //! Colour targets ([`TargetFormat`]; formats with one bit layout share a
 //! key):
@@ -1446,6 +1450,12 @@ struct Written {
     rows: u32,
     /// RB_SURFACE_INFO msaa_samples of that write (0 1x, 1 2x, 2 4x).
     msaa: u32,
+    /// The clock at the last write, by which the target cap drops targets.
+    /// A draw or clear of the target sets it, and a transfer into it sets
+    /// its source's; a draw that only reads the target does not, and nor
+    /// does a resolve's clear of it as another format on the resolve's
+    /// words ([`Drawer::clear_alias`]), which writes them without a use.
+    age: u64,
 }
 
 /// Samples per pixel across and down for RB_SURFACE_INFO msaa_samples
@@ -1484,6 +1494,19 @@ fn edram_range(k: RenderTargetKey, rows: u32, msaa: u32) -> (u32, u32) {
 fn transferable(a: TargetFormat, b: TargetFormat) -> bool {
     let word = |f: TargetFormat| f == TargetFormat::Rgba8 || f.is_depth();
     word(a) && word(b)
+}
+
+/// Whether colour targets `a` and `b`, each with its msaa_samples, are one
+/// set of EDRAM words pixel for pixel: one base, pitch, sample count and
+/// sample size, in two formats. A clear of one writes the other's words.
+fn shares_words((a, a_msaa): (RenderTargetKey, u32), (b, b_msaa): (RenderTargetKey, u32)) -> bool {
+    a != b
+        && !a.format.is_depth()
+        && !b.format.is_depth()
+        && a.base_tiles == b.base_tiles
+        && a.pitch == b.pitch
+        && a_msaa == b_msaa
+        && row_width(a, a_msaa) == row_width(b, b_msaa)
 }
 
 /// Draw pipelines kept: a long run made about 300, each with its shaders
@@ -1893,7 +1916,7 @@ fn texture_bytes(t: &wgpu::Texture) -> u64 {
 
 /// Bound on the host memory of render targets (EDRAM is 10 MB; host
 /// targets are 2048 rows and wider texels): past it the least recently
-/// written ones are dropped at the end of a replay.
+/// written ones (by `Written::age`) are dropped at the end of a replay.
 const TARGET_CAP: u64 = 256 << 20;
 
 /// Bounds on the spare render target textures kept for reuse (see
@@ -5969,8 +5992,9 @@ impl Drawer {
             let same_tiles = row_width(k, w.msaa) == row_width(key, msaa);
             if k.base_tiles == key.base_tiles && (k.pitch == key.pitch || same_tiles) {
                 // shortcut: colour targets of different formats at one base
-                // and pitch keep their own pixels, silently; transfer them
-                // too if a capture reinterprets colour in place.
+                // and pitch keep their own pixels, silently, but for resolve
+                // clears (`shares_words`); transfer them too if a capture
+                // reinterprets drawn colour in place.
                 let with_depth = k.format.is_depth() || key.format.is_depth();
                 if k.pitch == key.pitch && !with_depth {
                     continue;
@@ -6008,8 +6032,10 @@ impl Drawer {
                 self.timings.transfer += t.elapsed();
                 // Both now hold the same words: the source's stamp, so
                 // using the source again does not transfer them back.
+                // A use of `key` too: its age moves up with the stamp.
                 let own = self.written.entry(key).or_default();
                 own.stamp = w.stamp;
+                own.age = own.age.max(w.stamp);
                 own.rows = own.rows.max(rows);
                 own.msaa = msaa;
             } else {
@@ -6064,10 +6090,10 @@ impl Drawer {
     /// their next use takes that target's words (or newer ones) as it
     /// would without the drop; their textures are kept as spares for new
     /// targets. Then frees the oldest spares past the cap on targets and
-    /// spares together, and past it on targets alone drops the
-    /// least recently written targets; one still holding the newest
-    /// pixels of its tiles comes back cleared, as EDRAM garbage would, and
-    /// is reported. Runs with no batch recorded.
+    /// spares together, and past it on targets alone drops the least
+    /// recently written targets (by `Written::age`); one still holding
+    /// the newest pixels of its tiles comes back cleared, as EDRAM garbage
+    /// would, and is reported. Runs with no batch recorded.
     // shortcut: a dropped target used again at another MSAA mode (no
     // transfer then), or after a newer target that wrote fewer rows,
     // starts cleared where it kept its own stale pixels before; track
@@ -6114,10 +6140,10 @@ impl Drawer {
         let mut by_age: Vec<(u64, RenderTargetKey)> = self
             .targets
             .keys()
-            .map(|&k| (self.written.get(&k).map_or(0, |w| w.stamp), k))
+            .map(|&k| (self.written.get(&k).map_or(0, |w| w.age), k))
             .collect();
-        // Ties (a transfer shares its stamp) in a fixed order.
-        by_age.sort_unstable_by_key(|&(stamp, k)| (stamp, k.base_tiles, k.pitch, k.format as u8));
+        // Ties (a transfer shares its stamp, and so its age) in a fixed order.
+        by_age.sort_unstable_by_key(|&(age, k)| (age, k.base_tiles, k.pitch, k.format as u8));
         for (_, k) in by_age {
             if total <= self.target_cap {
                 break;
@@ -6142,7 +6168,7 @@ impl Drawer {
     /// draw.
     fn stamp_written(&mut self, key: RenderTargetKey, rows: u32, msaa: u32) {
         let w = self.written.entry(key).or_default();
-        w.stamp = self.clock;
+        (w.stamp, w.age) = (self.clock, self.clock);
         w.rows = w.rows.max(rows);
         w.msaa = msaa;
     }
@@ -8788,8 +8814,32 @@ impl Drawer {
         Ok(())
     }
 
+    /// Clears colour target `k`, drawn with `msaa`, which is on the words of
+    /// a resolve's cleared target, to the clear `value` read in its own
+    /// format. Its words change but no draw uses it: it keeps its age, so it
+    /// can still leave under the target cap. It joins the open pass when that
+    /// holds `k`; else it takes a pass of its own (and the resolve's own clear
+    /// then another, when its pass was open).
+    fn clear_alias(
+        &mut self,
+        (k, msaa): (RenderTargetKey, u32),
+        rect: resolve::Rect,
+        value: u64,
+        report: &mut Report,
+    ) -> Result<(), Skip> {
+        let age = self.written.get(&k).map_or(0, |w| w.age);
+        let color = formats::clear_color(k.format, value);
+        let with = ([Some(k), None, None, None], None);
+        self.clear((k, msaa), rect, color, 0.0, 0, with, report)?;
+        if let Some(w) = self.written.get_mut(&k) {
+            w.age = age;
+        }
+        Ok(())
+    }
+
     /// Performs a resolve: copy, then the colour and depth clears (also when
-    /// the copy is unsupported). Ok(false) when the rectangle is empty.
+    /// the copy is unsupported); the colour clear reaches the targets of
+    /// other formats on its words too. Ok(false) when the rectangle is empty.
     ///
     /// Copy commands: `Raw` and `Convert` both convert from the source to
     /// the destination format, as in Xenia, whose resolve shaders do not
@@ -8851,8 +8901,22 @@ impl Drawer {
             colors[r.src_select as usize] = Some(key);
             let value = formats::clear_value(r.color_clear, r.color_clear_lo);
             let t = Instant::now();
+            // Targets of other formats on the same words take the clear in
+            // their format, else a pass drawing only part of one keeps its
+            // older image in the rest. Before `key`, so `key` stays the
+            // newest write a transfer to depth reads.
+            let cleared = (key, r.msaa_samples);
+            let aliases: Vec<_> = self
+                .targets
+                .keys()
+                .map(|&k| (k, self.written.get(&k).map_or(0, |w| w.msaa)))
+                .filter(|&other| shares_words(cleared, other))
+                .collect();
+            for alias in aliases {
+                self.clear_alias(alias, rect, value, report)?;
+            }
             self.clear(
-                (key, r.msaa_samples),
+                cleared,
                 rect,
                 formats::clear_color(key.format, value),
                 0.0,
@@ -10181,6 +10245,36 @@ fn host_texture_format(
 mod tests {
     use super::*;
 
+    /// A colour clear reaches the other targets on its EDRAM words only:
+    /// one base, pitch, sample count and sample size, another format.
+    #[test]
+    fn clears_share_words_at_one_base_pitch_and_sample() {
+        let at = |base_tiles, pitch, format| RenderTargetKey {
+            base_tiles,
+            pitch,
+            format,
+        };
+        use TargetFormat::*;
+        let rgba8 = (at(720, 1280, Rgba8), 0);
+        for other in [(at(720, 1280, Float7e3), 0), (at(720, 1280, Float32), 0)] {
+            assert!(shares_words(rgba8, other), "{other:?}");
+        }
+        // Itself; another base, pitch or sample count; 64-bit samples; depth.
+        for other in [
+            rgba8,
+            (at(721, 1280, Float7e3), 0),
+            (at(720, 640, Float7e3), 0),
+            (at(720, 1280, Float7e3), 1),
+            (at(720, 1280, Rgba16Float), 0),
+            (at(720, 1280, D24S8), 0),
+        ] {
+            assert!(!shares_words(rgba8, other), "{other:?}");
+        }
+        // 64-bit samples share with each other, at 4x too.
+        let rgba16f = (at(0, 640, Rgba16Float), 2);
+        assert!(shares_words(rgba16f, (at(0, 640, Rg32Float), 2)));
+    }
+
     /// A full memo loses its least recently used entries only: those of
     /// the replays still drawing stay.
     #[test]
@@ -10790,6 +10884,68 @@ mod tests {
             "{m}"
         );
         assert_eq!(report.warnings.len(), 1, "{report:?}");
+    }
+
+    /// A transfer into a target is a use of it: it takes the source's
+    /// stamp as its age, so an older target leaves first under the cap.
+    #[test]
+    fn a_transfer_moves_the_target_age_up() {
+        let Some(mut d) = gpu() else { return };
+        let at = |base_tiles, format| RenderTargetKey {
+            base_tiles,
+            pitch: 64,
+            format,
+        };
+        let older = at(100, TargetFormat::Rgba8);
+        let depth = at(0, TargetFormat::D24S8);
+        let colour = at(0, TargetFormat::Rgba8);
+        let mut report = Report::default();
+        for k in [older, depth] {
+            d.target(k, 64, 0, &mut report).unwrap();
+            d.mark_written(k, 64, 0);
+        }
+        // Made current on the depth target's words: a transfer, no write.
+        d.target(colour, 64, 0, &mut report).unwrap();
+        assert!(report.warnings.is_empty(), "{report:?}");
+        assert_eq!(d.written[&colour].age, d.written[&depth].stamp);
+        let total: u64 = d.targets.values().map(texture_bytes).sum();
+        d.target_cap = total - 1;
+        d.drop_targets(&mut report);
+        let left = d.render_targets();
+        assert!(!left.contains(&older), "{left:?}");
+        assert!(left.contains(&colour) && left.contains(&depth), "{left:?}");
+    }
+
+    /// A resolve's clear of another format on its words is no use of that
+    /// target: it keeps its age and still leaves first under the cap.
+    #[test]
+    fn an_alias_clear_keeps_the_target_age() {
+        let Some(mut d) = gpu() else { return };
+        let at = |base_tiles, format| RenderTargetKey {
+            base_tiles,
+            pitch: 64,
+            format,
+        };
+        let (alias, newer) = (at(0, TargetFormat::Float7e3), at(100, TargetFormat::Rgba8));
+        let mut report = Report::default();
+        for k in [alias, newer] {
+            d.target(k, 64, 0, &mut report).unwrap();
+            d.mark_written(k, 64, 0);
+        }
+        let rect = resolve::Rect {
+            x0: 0,
+            y0: 0,
+            x1: 64,
+            y1: 64,
+        };
+        d.clear_alias((alias, 0), rect, 0, &mut report).unwrap();
+        assert!(report.unsupported.is_empty(), "{report:?}");
+        assert_eq!(d.written[&alias].stamp, d.clock, "its words are newest");
+        // 1 MB at scale 1: the alias (8 bytes a pixel, 64 x 2048) and the
+        // newer target (4 bytes a pixel) do not both fit.
+        d.target_cap = (1 << 20) * u64::from(d.scale() * d.scale());
+        d.drop_targets(&mut report);
+        assert_eq!(d.render_targets(), [newer]);
     }
 
     #[test]

@@ -15,6 +15,7 @@ const PRIM_TRI_LIST: u32 = 4;
 const PRIM_RECT_LIST: u32 = 8;
 
 /// `xenos::ColorRenderTargetFormat` values.
+const RT_8_8_8_8: u32 = 0;
 const RT_2_10_10_10: u32 = 2;
 const RT_16_16: u32 = 4;
 const RT_16_16_16_16: u32 = 5;
@@ -23,6 +24,13 @@ const RT_16_16_16_16_FLOAT: u32 = 7;
 const RT_2_10_10_10_FLOAT_AS_16_16_16_16: u32 = 12;
 const RT_32_FLOAT: u32 = 14;
 const RT_32_32_FLOAT: u32 = 15;
+
+/// An RB_COLOR_CLEAR word that a 7e3 target reads as 2.0, 0.375, 0.125 (a
+/// 7e3 denormal) and alpha 1 of 3.
+const CLEAR_7E3: u32 = 0x200 | (0x0C0 << 10) | (0x040 << 20) | (1 << 30);
+
+/// [`CLEAR_7E3`] as the halves a 7e3 target holds (1/3 is 0x3555).
+const CLEAR_7E3_HALVES: [u16; 4] = [0x4000, 0x3600, 0x3000, 0x3555];
 
 /// `xenos::ColorFormat` destination values.
 const DEST_8_8_8_8: u32 = 6;
@@ -135,8 +143,6 @@ fn float7e3_target_draw_and_resolve() {
 fn float7e3_target_clear_and_resolve() {
     let Some(mut d) = drawer() else { return };
     let mut mem = memory();
-    // 2.0, 0.375, 0.125 (a 7e3 denormal), alpha 1 of 3.
-    let clear = 0x200 | (0x0C0 << 10) | (0x040 << 20) | (1 << 30);
     let mut s = Stream::default();
     s.setup()
         .regs(RB_COLOR_INFO, &[RT_2_10_10_10_FLOAT_AS_16_16_16_16 << 16])
@@ -145,7 +151,7 @@ fn float7e3_target_clear_and_resolve() {
             (W, H),
             COPY_NULL | CLEAR_COLOR,
             (DEST, W | (H << 16), dest_info(DEST_8_8_8_8, 0, false)),
-            [0, clear, 0xFFFF_FFFF],
+            [0, CLEAR_7E3, 0xFFFF_FFFF],
         )
         .resolve_with(
             &mut mem,
@@ -160,12 +166,109 @@ fn float7e3_target_clear_and_resolve() {
     let raw = d
         .read_render_target_raw(key(TargetFormat::Float7e3), 0, 0, W, H)
         .unwrap();
-    // 1/3 as a half is 0x3555.
-    assert!(raw
-        .chunks_exact(8)
-        .all(|t| halves(t) == [0x4000, 0x3600, 0x3000, 0x3555]));
+    assert!(raw.chunks_exact(8).all(|t| halves(t) == CLEAR_7E3_HALVES));
     let img = detiled(&mem, DEST, W, H, W, 4);
     assert!(img.chunks_exact(4).all(|p| p == [255, 96, 32, 85]));
+}
+
+/// A resolve clear of a k_8_8_8_8 target writes the EDRAM words that a 7e3
+/// target at the same base and pitch holds: a pass that then draws only
+/// part of the 7e3 target finds the clear in the rest, not the target's
+/// older image.
+#[test]
+fn clear_through_8_8_8_8_reaches_the_7e3_target_on_its_words() {
+    let Some(mut d) = drawer() else { return };
+    let mut mem = memory();
+    mem.write_words(
+        VERTS,
+        &[corner_triangle(128.0), corner_triangle(16.0)].concat(),
+    );
+    let mut s = Stream::default();
+    s.setup()
+        .regs(RB_COLOR_INFO, &[RT_2_10_10_10_FLOAT_AS_16_16_16_16 << 16])
+        .shader(false, &vs_color())
+        .shader(true, &ps_const())
+        .vertex_fetch(0, VERTS, 24);
+    // The older image, over the whole target.
+    c0(&mut s, [0.75, 0.25, 0.125, 0.5]).draw_auto(PRIM_TRI_LIST, 3);
+    s.regs(RB_COLOR_INFO, &[RT_8_8_8_8 << 16]).resolve_with(
+        &mut mem,
+        (W, H),
+        COPY_NULL | CLEAR_COLOR,
+        (DEST, W | (H << 16), dest_info(DEST_8_8_8_8, 0, false)),
+        [0, CLEAR_7E3, 0xFFFF_FFFF],
+    );
+    // The next pass draws the corner only.
+    s.regs(RB_COLOR_INFO, &[RT_2_10_10_10_FLOAT_AS_16_16_16_16 << 16])
+        .vertex_fetch(0, VERTS + 48, 12);
+    c0(&mut s, [0.5, 0.5, 0.5, 1.0]).draw_auto(PRIM_TRI_LIST, 3);
+    let report = run(&mut d, &s, &mut mem);
+    assert_eq!((report.draws, report.resolves), (2, 1), "{report:?}");
+    assert!(report.unsupported.is_empty(), "{report:?}");
+    // The 7e3 clear joins the first draw's open pass: no pass is added for
+    // it (the k_8_8_8_8 clear has its own, as before).
+    let t = &report.timings;
+    assert_eq!((t.render_passes, t.clear_passes), (3, 1), "{t:?}");
+
+    let raw = d
+        .read_render_target_raw(key(TargetFormat::Float7e3), 0, 0, W, H)
+        .unwrap();
+    // The clear, then the corner's 0.5s and 1.
+    assert_eq!(halves(&texel(&raw, W, 8, 40, 40)), CLEAR_7E3_HALVES);
+    assert_eq!(
+        halves(&texel(&raw, W, 8, 2, 2)),
+        [0x3800, 0x3800, 0x3800, 0x3C00]
+    );
+    // The k_8_8_8_8 target holds the same word, a byte per channel.
+    let img = d
+        .read_render_target(key(TargetFormat::Rgba8), 0, 0, W, H)
+        .unwrap();
+    assert!(img.chunks_exact(4).all(|p| p == CLEAR_7E3.to_le_bytes()));
+}
+
+/// The same clear while the k_8_8_8_8 target's own pass is open: the 7e3
+/// clear ends it and takes a pass of its own, and the k_8_8_8_8 clear then
+/// opens another, two passes more than without the 7e3 target.
+#[test]
+fn clear_through_an_open_8_8_8_8_pass_reaches_the_7e3_target() {
+    let Some(mut d) = drawer() else { return };
+    let mut mem = memory();
+    mem.write_words(
+        VERTS,
+        &[corner_triangle(128.0), corner_triangle(16.0)].concat(),
+    );
+    let mut s = Stream::default();
+    s.setup()
+        .regs(RB_COLOR_INFO, &[RT_2_10_10_10_FLOAT_AS_16_16_16_16 << 16])
+        .shader(false, &vs_color())
+        .shader(true, &ps_const())
+        .vertex_fetch(0, VERTS, 24);
+    // The older 7e3 image, then a draw that opens the k_8_8_8_8 pass.
+    c0(&mut s, [0.75, 0.25, 0.125, 0.5]).draw_auto(PRIM_TRI_LIST, 3);
+    s.regs(RB_COLOR_INFO, &[RT_8_8_8_8 << 16])
+        .vertex_fetch(0, VERTS + 48, 12);
+    c0(&mut s, [0.5, 0.5, 0.5, 1.0]).draw_auto(PRIM_TRI_LIST, 3);
+    s.resolve_with(
+        &mut mem,
+        (W, H),
+        COPY_NULL | CLEAR_COLOR,
+        (DEST, W | (H << 16), dest_info(DEST_8_8_8_8, 0, false)),
+        [0, CLEAR_7E3, 0xFFFF_FFFF],
+    );
+    let report = run(&mut d, &s, &mut mem);
+    assert_eq!((report.draws, report.resolves), (2, 1), "{report:?}");
+    assert!(report.unsupported.is_empty(), "{report:?}");
+    // The two draws' passes, the 7e3 clear's and the k_8_8_8_8 clear's.
+    let t = &report.timings;
+    assert_eq!((t.render_passes, t.clear_passes), (4, 2), "{t:?}");
+    let raw = d
+        .read_render_target_raw(key(TargetFormat::Float7e3), 0, 0, W, H)
+        .unwrap();
+    assert!(raw.chunks_exact(8).all(|t| halves(t) == CLEAR_7E3_HALVES));
+    let img = d
+        .read_render_target(key(TargetFormat::Rgba8), 0, 0, W, H)
+        .unwrap();
+    assert!(img.chunks_exact(4).all(|p| p == CLEAR_7E3.to_le_bytes()));
 }
 
 /// Blending on a 7e3 target works in float: an additive blend goes above
