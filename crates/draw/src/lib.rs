@@ -11122,15 +11122,21 @@ mod tests {
     /// last, none at all).
     #[test]
     fn windows_met_agrees_with_meets() {
+        // A fixed-seed LCG (Knuth's MMIX constants): the same windows each run.
+        const LCG_MUL: u64 = 6364136223846793005;
+        const LCG_INC: u64 = 1442695040888963407;
+        const WINDOWS: usize = 400;
+        // Starts run past the last range's end (70); lengths up to this.
+        const STARTS: u64 = 90;
+        const MAX_LEN: u64 = 25;
         let ranges = merge_ranges(vec![(10, 20), (30, 31), (50, 70)]);
         let mut memo = BTreeMap::new();
         let mut seed = 7u64;
-        for _ in 0..400 {
-            seed = seed
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            let a = (seed >> 33) % 90;
-            let len = 1 + (seed >> 20) % 25;
+        for _ in 0..WINDOWS {
+            seed = seed.wrapping_mul(LCG_MUL).wrapping_add(LCG_INC);
+            // High bits: an LCG's low bits repeat with a short period.
+            let a = (seed >> 33) % STARTS;
+            let len = 1 + (seed >> 20) % MAX_LEN;
             memo.insert(a, (a + len, ()));
         }
         let want: Vec<u64> = (memo.iter())
