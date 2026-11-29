@@ -366,6 +366,12 @@ struct Scaled {
 /// Bytes of [`Scaled`] copies kept, over every kept resolve.
 const SCALED_LIMIT: u64 = 512 << 20;
 
+/// Bounds on the buffers of dropped [`Scaled`] copies kept for reuse (see
+/// [`Drawer::spare_scaled`]): a frame drops and remakes about ten, some
+/// for a resolve of another size into the same surface.
+const SPARE_SCALED: usize = 32;
+const SPARE_SCALED_BYTES: u64 = 128 << 20;
+
 /// One compute decode of [`Drawer::kept_texture`]: `rows` rows of `w`
 /// texels into mip level `level` from its row `to_y`, out of tiled guest
 /// bytes in `src` (`pitch` texels, from word `offset`). Each texel read
@@ -2280,6 +2286,11 @@ pub struct Drawer {
     pub sharp_front: bool,
     /// Counts [`Scaled`] copies made, for their stamps.
     scaled_clock: u64,
+    /// Buffers of dropped [`Scaled`] copies by size, for new copies
+    /// instead of making (allocating and clearing) them each frame.
+    spare_scaled: Spares<u64, wgpu::Buffer>,
+    /// Buffers made for [`Scaled`] copies so far, spares aside.
+    scaled_buffers: u64,
     /// Swaps under [`Drawer::sharp_front`] at a scale above 1: from a
     /// scaled copy, and at guest size because no kept resolve held the
     /// front buffer, because the CPU wrote it since, or because no scaled
@@ -3764,6 +3775,8 @@ impl Drawer {
             front_textures: Vec::new(),
             sharp_front: false,
             scaled_clock: 0,
+            spare_scaled: Spares::new(SPARE_SCALED, SPARE_SCALED_BYTES),
+            scaled_buffers: 0,
             sharp_frames: [0; 4],
             decode_in_batch: std::env::var("XENON_DECODE_IN_BATCH").as_deref() != Ok("0"),
             late: None,
@@ -4111,9 +4124,10 @@ impl Drawer {
             .collect();
         let [hit, not_kept, written, no_copy] = self.sharp_frames;
         format!(
-            ", scaled resolves {} MB in {}, frames {hit} scaled, at guest size {not_kept} not kept, {written} written by the CPU, {no_copy} no scaled copy",
+            ", scaled resolves {} MB in {} ({} buffers made), frames {hit} scaled, at guest size {not_kept} not kept, {written} written by the CPU, {no_copy} no scaled copy",
             copies.iter().sum::<u64>() >> 20,
             copies.len(),
+            self.scaled_buffers,
         )
     }
 
@@ -9196,7 +9210,7 @@ impl Drawer {
         // A scaled copy under this resolve is stale; its buffer may serve
         // the new one. One of another rectangle of the same destination
         // surface (a band of a tiled frame) holds other texels and stays.
-        let mut spare = None;
+        let spares = &mut self.spare_scaled;
         m.scaled.retain(|c| {
             let other_texels = (c.lo, c.pitch, c.bytes) == (lo, pitch, dest_bytes)
                 && (c.rect.y1 <= rect.y0
@@ -9205,7 +9219,7 @@ impl Drawer {
                     || rect.x1 <= c.rect.x0);
             let apart = other_texels || c.hi <= lo || hi <= c.lo;
             if !apart {
-                spare = Some(c.buf.clone());
+                spares.put(c.buf.size(), c.buf.size(), c.buf.clone());
             }
             apart
         });
@@ -9214,7 +9228,7 @@ impl Drawer {
         // swap may show them (sharp_front).
         if s > 1 {
             let at = (rect, pitch, dest_bytes);
-            self.resolve_scaled(params, at, (tex, entry), pipeline, i, (lo, hi), spare)?;
+            self.resolve_scaled(params, at, (tex, entry), pipeline, i, (lo, hi))?;
         }
         self.forget_guest(lo, hi);
         self.timings.resolve_cpu += lap(&mut t);
@@ -9324,7 +9338,7 @@ impl Drawer {
     /// The [`Scaled`] copy of the resolve [`Self::resolve_gpu`] just
     /// recorded with `params` from `tex` by `resolve_pipelines` entry
     /// `entry`: the same shader over the host pixels, one per guest pixel,
-    /// into a buffer of its own (`spare` when the size fits) of
+    /// into a buffer of its own (a spare one of the size if kept) of
     /// `dest_bytes` per texel. Kept in mirror `i`, the oldest copies
     /// dropped past [`SCALED_LIMIT`].
     #[allow(clippy::too_many_arguments)]
@@ -9336,7 +9350,6 @@ impl Drawer {
         pipeline: &wgpu::ComputePipeline,
         i: usize,
         (lo, hi): (u64, u64),
-        spare: Option<wgpu::Buffer>,
     ) -> Result<(), Skip> {
         let s = self.scale;
         let Ok(extent) =
@@ -9359,7 +9372,8 @@ impl Drawer {
         params[10] = 0;
         params[11] = 1;
         let offset = self.stage_uniform(&params)?;
-        let buf = spare.filter(|b| b.size() == size).unwrap_or_else(|| {
+        let buf = self.spare_scaled.take(&size).unwrap_or_else(|| {
+            self.scaled_buffers += 1;
             self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("scaled resolve"),
                 size,
@@ -9392,7 +9406,13 @@ impl Drawer {
             match all.map(|c| c.stamp).min() {
                 Some(oldest) if total > SCALED_LIMIT => {
                     for m in &mut self.mirrors {
-                        m.scaled.retain(|c| c.stamp != oldest);
+                        let spares = &mut self.spare_scaled;
+                        m.scaled.retain(|c| {
+                            if c.stamp == oldest {
+                                spares.put(c.buf.size(), c.buf.size(), c.buf.clone());
+                            }
+                            c.stamp != oldest
+                        });
                     }
                 }
                 _ => return Ok(()),

@@ -1739,3 +1739,39 @@ fn sampled_resolve_rows_without_a_copy_above_a_band() {
         "bottom band differs at scale {s}"
     );
 }
+
+/// Buffers made for scaled resolve copies, from the drawer's memory line
+/// (none at scale 1, which keeps no copies).
+fn scaled_buffers(d: &Drawer) -> u32 {
+    let m = d.memory_line();
+    m.split(" buffers made")
+        .next()
+        .filter(|head| head.len() < m.len())
+        .and_then(|head| head.rsplit('(').next())
+        .map_or(0, |n| n.parse().expect("buffer count"))
+}
+
+/// Two resolves of different sizes into the same surface each frame (as a
+/// shadow map resolved as depth and then as colour) drop each other's
+/// scaled copy; the dropped buffers serve the next frame's copies instead
+/// of new ones being made every frame.
+#[test]
+fn scaled_copies_reuse_dropped_buffers() {
+    let Some(mut d) = drawer() else { return };
+    let mut mem = memory();
+    vertices(&mut mem);
+    let mut s = Stream::default();
+    paint(s.setup());
+    resolve(&mut s, &mut mem, W, H);
+    s.regs(PA_SC_WINDOW_SCISSOR_TL, &[1 << 31, W | ((H / 2) << 16)]);
+    resolve(&mut s, &mut mem, W, H);
+    s.regs(PA_SC_WINDOW_SCISSOR_TL, &[1 << 31, W | (H << 16)]);
+    run(&mut d, &s, &mut mem);
+    let first = scaled_buffers(&d);
+    for _ in 0..3 {
+        run(&mut d, &s, &mut mem);
+    }
+    let made = scaled_buffers(&d);
+    assert_eq!(made, first, "scale {}: {}", d.scale(), d.memory_line());
+    assert_eq!(made, if d.scale() > 1 { 2 } else { 0 });
+}
