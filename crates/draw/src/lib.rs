@@ -11185,8 +11185,11 @@ mod tests {
             (0x3004, 12),
             [(0x4000, 16), (0x5000, 64)],
         );
-        assert_eq!(r[..12], epi);
-        assert_eq!(r[12..], [0x400, 0x10, 0x200, 0xC01, 0x400, 0x500, 0, 0]);
+        assert_eq!(r[..state::EPILOGUE_WORDS], epi);
+        assert_eq!(
+            r[state::EPILOGUE_WORDS..],
+            [0x400, 0x10, 0x200, 0xC01, 0x400, 0x500, 0, 0]
+        );
     }
 
     #[test]
@@ -11204,8 +11207,10 @@ var<private> xe_rec: array<vec4<u32>, 2>;
         ));
         assert!(!w.contains("xe_rec = "), "{w}");
         assert!(w.contains(
-            "@builtin(instance_index) xe_instance: u32) -> VsOut {
-    xe_rec_load(xe_instance);"
+            "@vertex
+fn vs_main(@builtin(vertex_index) host_index: u32, @builtin(instance_index) xe_instance: u32) -> VsOut {
+    xe_rec_load(xe_instance);
+    let first"
         ));
         assert!(w.contains("o.xe_rec_at = a.xe_rec_at;"));
         assert!(w.contains("return xe_words[xe_rec[0].w + i];"));
@@ -11228,6 +11233,10 @@ var<private> xe_rec: array<vec4<u32>, 2>;
         let src = "var<private> r: array<vec4<f32>, 64>;\nvar<private> a0: i32;\n\
             @vertex\nfn vs_main(@builtin(vertex_index) vertex_index: u32) -> VsOut {\n";
         let w = rect_list_wgsl(src, 0b101, Group0::Dynamic).unwrap();
+        // The wrapper takes the host's vertex index; the body the guest's.
+        assert!(w.contains(
+            "@vertex\nfn vs_main(@builtin(vertex_index) host_index: u32) -> VsOut {\n    let first"
+        ));
         assert!(w.contains(
             "fn xe_vs_body(vertex_index: u32) -> VsOut {\n    \
              r = array<vec4<f32>, 64>();\n    a0 = i32();\n"
@@ -11325,7 +11334,7 @@ var<private> xe_rec: array<vec4<u32>, 2>;
             register: 1,
             primitive: ParamGenPrimitive::Other,
         };
-        let t = translate_words(&words, false, Some(param_gen)).unwrap();
+        let t = translate_words(&words, false, Some(param_gen), Group0::Dynamic).unwrap();
         let ps = alpha_test_wgsl(&t.wgsl, mask).unwrap();
         assert!(ps.contains("vec2<u32>(input.xe_frag_coord.xy)"), "{ps}");
         assert!(!ps.contains(A2M_POS_PARAM), "{ps}");

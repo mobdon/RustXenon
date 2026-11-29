@@ -335,12 +335,12 @@ pub fn epilogue(r: &RegisterFile, width: u32, height: u32, px_scale: u32) -> [u3
 /// WGSL appended to every vertex shader read with `group0`;
 /// `out.pos = o_pos;` becomes `out.pos = xe_epilogue(o_pos);`.
 pub fn epilogue_wgsl(group0: Group0) -> String {
-    let get = match group0 {
+    // `xe_draw()` reads the uniform at binding 2, or the record's first quads.
+    let xe_draw = match group0 {
         Group0::Dynamic => DYNAMIC_EPILOGUE,
-        // The record's first quads.
         Group0::Record => RECORD_EPILOGUE,
     };
-    get.to_string() + EPILOGUE_WGSL
+    xe_draw.to_string() + EPILOGUE_WGSL
 }
 
 const DYNAMIC_EPILOGUE: &str = "
