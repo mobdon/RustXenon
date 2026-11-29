@@ -322,9 +322,6 @@ fn start_vblank(rt: std::sync::Arc<Runtime>, irq: std::sync::Arc<Mutex<Context>>
                         if display_raises(prev, raised, t) {
                             (raised, due) = (t, t + VBLANK_PERIOD + DISPLAY_SLACK);
                             VBLANKS_ON_DISPLAY.fetch_add(1, Ordering::Relaxed);
-                            if let Some(w) = &window {
-                                w.set_locked();
-                            }
                             vblank(&rt, &irq);
                         } else if steady {
                             // The timer just stood in: move it behind the

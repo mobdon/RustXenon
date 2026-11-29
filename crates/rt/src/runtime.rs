@@ -47,6 +47,11 @@ pub struct Runtime {
     /// Called before every guest call with the caller's context and target.
     /// Mutable only so the hook can fill [`Context::host`].
     pub trace: Option<fn(&mut Context, u32)>,
+    /// When set, `trace` runs only for targets in this inclusive range
+    /// (the import thunks) and other calls skip the checked path. Calls
+    /// that take the checked path anyway (before [`Runtime::share`], or
+    /// with `after` or a call budget set) still trace every target.
+    pub trace_imports: Option<(u32, u32)>,
     /// Called after every guest call returns (not when it unwinds), with
     /// the callee's context and the target; for timing calls.
     pub after: Option<fn(&Context, u32)>,
@@ -71,6 +76,7 @@ impl Runtime {
             table_base: 0,
             call_budget: u64::MAX,
             trace: None,
+            trace_imports: None,
             after: None,
             slow: true,
             threads: Mutex::new(HashMap::new()),
@@ -100,7 +106,9 @@ impl Runtime {
     /// share it. [`Runtime::spawn`] works only after this.
     pub fn share(mut self) -> Arc<Self> {
         self.build_table();
-        self.slow = self.trace.is_some() || self.after.is_some() || self.call_budget != u64::MAX;
+        self.slow = (self.trace.is_some() && self.trace_imports.is_none())
+            || self.after.is_some()
+            || self.call_budget != u64::MAX;
         let rt = Arc::new(self);
         rt.me.set(Arc::downgrade(&rt)).unwrap();
         rt
@@ -172,9 +180,15 @@ impl Runtime {
         }
     }
 
-    /// [`Runtime::call`] without hooks or budget.
+    /// [`Runtime::call`] without budget or `after`, and with `trace` only
+    /// for imports ([`Runtime::trace_imports`]).
     #[inline(never)]
     fn call_fast(&self, ctx: &mut Context, addr: u32) {
+        if let (Some(trace), Some((lo, hi))) = (self.trace, self.trace_imports) {
+            if addr.wrapping_sub(lo) <= hi.wrapping_sub(lo) {
+                trace(ctx, addr);
+            }
+        }
         thread::checkpoint(ctx);
         let Some(f) = self.lookup(addr) else {
             missing(addr)
@@ -373,6 +387,39 @@ mod tests {
         (rt.function(0x8200_0000).unwrap())(&rt, &mut c);
         assert_eq!(c.r[3], 12);
         assert!(rt.function(0x8200_0004).is_none());
+    }
+
+    /// With `trace_imports` set, only calls into that range reach the hook.
+    #[test]
+    fn trace_imports_limits_the_hook_to_imports() {
+        fn count(c: &mut Context, addr: u32) {
+            c.r[30] += 1;
+            c.r[31] = addr as u64;
+        }
+        let mut rt = Runtime::new(GuestMemory::new(16));
+        rt.register(0x8200_0000, add_one);
+        rt.set_override(0x9000_0010, add_ten);
+        // Just outside and at both ends of the inclusive range.
+        for a in [0x8FFF_FFFC, 0x9000_0000, 0x9000_0100, 0x9000_0104] {
+            rt.set_override(a, add_one);
+        }
+        rt.trace = Some(count);
+        rt.trace_imports = Some((0x9000_0000, 0x9000_0100));
+        let rt = rt.share();
+        let mut c = Context::new();
+        rt.call(&mut c, 0x8200_0000);
+        assert_eq!((c.r[3], c.r[30]), (1, 0));
+        rt.call(&mut c, 0x9000_0010);
+        assert_eq!((c.r[3], c.r[30], c.r[31]), (11, 1, 0x9000_0010));
+        for (a, traced) in [
+            (0x8FFF_FFFC, 1),
+            (0x9000_0000, 2),
+            (0x9000_0100, 3),
+            (0x9000_0104, 3),
+        ] {
+            rt.call(&mut c, a);
+            assert_eq!(c.r[30], traced, "{a:#010x}");
+        }
     }
 
     #[test]
