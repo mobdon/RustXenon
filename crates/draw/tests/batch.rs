@@ -217,9 +217,13 @@ fn clears_share_one_pass(depth_info: u32) {
     ]
     .concat();
     mem.write_words(VERTS, &color_verts(&verts));
+    // RB_DEPTHCONTROL: bit 0 stencil test, 1 z test, 2 z write, the z
+    // function from bit 4 (1 LESS, 7 ALWAYS), the stencil one from bit 8
+    // (2 EQUAL).
     let always_write = 2 | 4 | (7 << 4);
     let depth_less = 2 | (1 << 4);
     let stencil_equal = 1 | (2 << 8);
+    // RB_DEPTH_INFO bit 16 is kD24FS8, whose stencil the host may not keep.
     let stencil = d.float_stencil() || depth_info & (1 << 16) == 0;
     let mut s = Stream::default();
     s.setup()
