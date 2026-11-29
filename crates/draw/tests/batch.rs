@@ -536,32 +536,10 @@ fn a_guest_write_drops_only_the_sets_of_its_texture() {
 #[test]
 fn a_texture_set_is_freed_after_a_write_over_its_texture() {
     let Some(mut d) = drawer() else { return };
-    let mut mem = memory();
-    let green = green_texture_quad(&mut mem);
-    let mut s = Stream::default();
-    s.setup()
-        .shader(false, &vs_uv())
-        .shader(true, &ps_texture(1))
-        .vertex_fetch(0, VERTS + 0x100, 20)
-        .regs(SHADER_CONSTANT_FETCH + 6, &green)
-        .draw_auto(PRIM_QUAD_LIST, 4);
-    let cmds = commands(&s, &mut mem);
+    let (cmds, mem) = one_textured_draw();
     let mut w = Watched {
         mem,
         written: Some(vec![]),
-    };
-    let sets = |d: &mut xenon_draw::Drawer, w: &mut Watched, cmds: &[xenon_gpu::Command]| {
-        d.replay(cmds, w as &mut dyn xenon_draw::GuestMemory)
-            .unwrap();
-        let m = d.memory_line();
-        let n = m
-            .split(", texture sets ")
-            .nth(1)
-            .expect("texture sets listed");
-        n.split(|c: char| !c.is_ascii_digit())
-            .next()
-            .unwrap()
-            .to_string()
     };
     assert_eq!(sets(&mut d, &mut w, &cmds), "1");
     // Nothing written: kept.
@@ -574,6 +552,48 @@ fn a_texture_set_is_freed_after_a_write_over_its_texture() {
     let at = u64::from(TEXTURE);
     w.written = Some(vec![(at, at + 8)]);
     assert_eq!(sets(&mut d, &mut w, &[]), "0");
+}
+
+/// Without a list of writes every replay starts a new texture memo epoch,
+/// so the sets of the replay before are freed.
+#[test]
+fn a_texture_set_is_freed_by_the_next_unwatched_replay() {
+    let Some(mut d) = drawer() else { return };
+    let (cmds, mut mem) = one_textured_draw();
+    assert_eq!(sets(&mut d, &mut mem, &cmds), "1");
+    assert_eq!(sets(&mut d, &mut mem, &[]), "0");
+}
+
+/// A textured quad's commands, and the memory they read.
+fn one_textured_draw() -> (Vec<xenon_gpu::Command>, xenon_gpu::SliceMemory) {
+    let mut mem = memory();
+    let green = green_texture_quad(&mut mem);
+    let mut s = Stream::default();
+    s.setup()
+        .shader(false, &vs_uv())
+        .shader(true, &ps_texture(1))
+        .vertex_fetch(0, VERTS + 0x100, 20)
+        .regs(SHADER_CONSTANT_FETCH + 6, &green)
+        .draw_auto(PRIM_QUAD_LIST, 4);
+    (commands(&s, &mut mem), mem)
+}
+
+/// Replays `cmds` and returns the texture set count of the memory line.
+fn sets(
+    d: &mut xenon_draw::Drawer,
+    mem: &mut dyn xenon_draw::GuestMemory,
+    cmds: &[xenon_gpu::Command],
+) -> String {
+    d.replay(cmds, mem).unwrap();
+    let m = d.memory_line();
+    let n = m
+        .split(", texture sets ")
+        .nth(1)
+        .expect("texture sets listed");
+    n.split(|c: char| !c.is_ascii_digit())
+        .next()
+        .unwrap()
+        .to_string()
 }
 
 /// More draw data than the 16 MiB upload arena holds submits the batch
