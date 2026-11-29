@@ -3248,6 +3248,7 @@ dependencies = [
  "softbuffer",
  "toml",
  "toml_edit 0.22.27",
+ "windows-sys 0.59.0",
  "winit",
  "xenon-icon",
  "xenon-input",

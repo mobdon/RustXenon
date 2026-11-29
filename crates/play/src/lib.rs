@@ -14,6 +14,9 @@
 
 pub mod draw;
 mod font;
+pub mod gate;
+#[cfg(windows)]
+pub mod job;
 pub mod settings;
 
 use serde::Deserialize;
@@ -380,5 +383,12 @@ pub(crate) mod tests {
         assert_eq!(dropped_folder(&home.join("game.exe")), home);
         assert_eq!(dropped_folder(&home.join("run.toml")), home);
         assert_eq!(dropped_folder(&home), home);
+    }
+
+    /// The job object tests in `job.rs` exist only on Windows.
+    #[cfg(not(windows))]
+    #[test]
+    fn job_object_tests_skipped_off_windows() {
+        eprintln!("note: job object tests skipped: they need Windows");
     }
 }
