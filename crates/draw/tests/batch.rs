@@ -877,6 +877,8 @@ fn rewritten_float_constants_draw_their_words() {
         .regs(SHADER_CONSTANT_FLOAT + 256 * 4, &c(GREEN))
         .vertex_fetch(0, VERTS + 48, 12)
         .draw_auto(PRIM_RECT_LIST, 3)
+        // The second write lands after a first changed the words.
+        .regs(SHADER_CONSTANT_FLOAT + 256 * 4, &c(RED))
         .regs(SHADER_CONSTANT_FLOAT + 256 * 4, &c(BLUE))
         .vertex_fetch(0, VERTS + 96, 12)
         .draw_auto(PRIM_RECT_LIST, 3);
