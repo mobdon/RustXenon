@@ -10666,6 +10666,97 @@ fn host_texture_format(
 mod tests {
     use super::*;
 
+    /// A manifest key fits only the translations a draw would build it
+    /// from: a translator change to any field it takes from them makes it
+    /// stale, so warm-up drops it instead of making a pipeline no draw uses.
+    #[test]
+    fn manifest_keys_fit_only_their_translations() {
+        let vs = ShaderInfo {
+            interpolators_written: 0b0011,
+            textures_used: 0b01,
+            ..Default::default()
+        };
+        let ps = ShaderInfo {
+            interpolators_read: 0b0111,
+            textures_used: 0b10,
+            colour_targets_written: 0b0001,
+            writes_depth: true,
+            ..Default::default()
+        };
+        let (vs_extra, textures) = key_bits(&vs, &ps);
+        let key = PipelineKey {
+            vs: 1,
+            vs_extra,
+            vs_variant: Variant::Plain,
+            ps: 2,
+            // No depth target, so the depth export is dropped: bit 0.
+            ps_extra: 1,
+            ps_variant: Variant::Plain,
+            ps_param_gen: None,
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            color: [
+                Some((
+                    wgpu::TextureFormat::Rgba8Unorm,
+                    None,
+                    wgpu::ColorWrites::ALL,
+                )),
+                None,
+                None,
+                None,
+            ],
+            depth: None,
+            cull: (wgpu::FrontFace::Ccw, None),
+            textures,
+        };
+        assert!(key_fits(&key, &vs, &ps));
+        let stale_ps = [
+            ShaderInfo {
+                interpolators_read: 0b1111,
+                ..ps.clone()
+            },
+            ShaderInfo {
+                textures_used: 0b100,
+                ..ps.clone()
+            },
+            ShaderInfo {
+                writes_depth: false,
+                ..ps.clone()
+            },
+            ShaderInfo {
+                colour_targets_written: 0,
+                ..ps.clone()
+            },
+        ];
+        for ps in &stale_ps {
+            assert!(!key_fits(&key, &vs, ps), "{ps:?}");
+        }
+        let vs_writes_more = ShaderInfo {
+            interpolators_written: 0b0111,
+            ..vs.clone()
+        };
+        assert!(!key_fits(&key, &vs_writes_more, &ps));
+        // With a depth target the export is kept: bit 0 must be clear.
+        let depth = Some((
+            wgpu::TextureFormat::Depth24PlusStencil8,
+            true,
+            wgpu::CompareFunction::Less,
+            None,
+        ));
+        let with_depth = PipelineKey {
+            depth,
+            ..key.clone()
+        };
+        assert!(!key_fits(&with_depth, &vs, &ps));
+        assert!(key_fits(
+            &PipelineKey {
+                ps_extra: 0,
+                ..with_depth
+            },
+            &vs,
+            &ps
+        ));
+    }
+
     /// A colour clear reaches the other targets on its EDRAM words only:
     /// one base, pitch, sample count and sample size, another format.
     #[test]
