@@ -9,14 +9,13 @@
 //! index or id at +8, setting id at +0x10, then the value: type byte, and
 //! at +8 the number, or size and pointer for strings and binary data.
 
+use super::net::answers;
 use super::xam::complete;
 use super::*;
 
 /// An offline profile id (the 0xE0 prefix marks a local profile).
 pub const XUID: u64 = 0xE000_0000_C0DE_0001;
 pub const NAME: &str = "Player";
-/// Signed in locally (not to the online service).
-const SIGNED_IN_LOCALLY: u32 = 1;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 
@@ -37,8 +36,10 @@ fn signed_in(user: u32) -> bool {
 }
 
 pub fn xam_user_get_signin_state(rt: &Runtime, c: &mut Context) {
+    // The network mode decides local or online, so sign-in agrees with
+    // the link the network calls report.
     let s = if signed_in(arg(rt, c, 0)) {
-        SIGNED_IN_LOCALLY
+        answers(k().net).signin
     } else {
         0
     };
@@ -76,20 +77,21 @@ pub fn xam_user_get_signin_info(rt: &Runtime, c: &mut Context) {
         return ret(c, 0x8007_0525);
     }
     rt.mem.write_u64(p, XUID);
-    rt.mem.write_u32(p + 0xC, SIGNED_IN_LOCALLY);
+    rt.mem.write_u32(p + 0xC, answers(k().net).signin);
     write_cstr(rt, p + 0x18, NAME);
     ret(c, 0);
 }
 
-/// Online privileges (multiplayer, voice, content from others) are not
-/// granted to a local profile.
+/// Online privileges (multiplayer, voice, content from others) as the
+/// network mode grants them; offline, refused with success, so the title
+/// reads "this player may not" rather than an error to retry.
 pub fn xam_user_check_privilege(rt: &Runtime, c: &mut Context) {
     let (user, out) = (arg(rt, c, 0), arg(rt, c, 2));
     if !signed_in(user) {
         return ret(c, ERROR_NO_SUCH_USER);
     }
     if out != 0 {
-        rt.mem.write_u32(out, 0);
+        rt.mem.write_u32(out, answers(k().net).privileged as u32);
     }
     ret(c, ERROR_SUCCESS);
 }

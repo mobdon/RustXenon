@@ -109,6 +109,10 @@ pub struct Kernel {
     pub swaps: AtomicU64,
     pub video: Mutex<video::Video>,
     pub time_stamp_bundle: u32,
+    /// How network, sign-in and privilege calls answer, from [`Setup::net`].
+    pub net: net::NetMode,
+    /// `XENON_NET_TRACE` is set: [`net::traced`] logs.
+    pub net_trace: bool,
 }
 
 static K: OnceLock<Kernel> = OnceLock::new();
@@ -259,6 +263,8 @@ pub struct Setup<'a> {
     pub data_dir: PathBuf,
     /// Unpacked title update, read as `update:`.
     pub update_dir: Option<PathBuf>,
+    /// How the title's network calls answer.
+    pub net: net::NetMode,
 }
 
 const POOL: (u32, u32) = (0x0010_0000, 0x3F00_0000);
@@ -398,6 +404,8 @@ pub fn install(rt: &mut Runtime, s: &Setup) {
         swaps: AtomicU64::new(0),
         video: Mutex::new(video::Video::default()),
         time_stamp_bundle: tsb,
+        net: s.net,
+        net_trace: std::env::var_os("XENON_NET_TRACE").is_some_and(|v| v == "1"),
     });
     assert!(ok.is_ok(), "kernel installed twice");
 }
