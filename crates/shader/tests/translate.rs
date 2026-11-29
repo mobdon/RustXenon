@@ -1326,8 +1326,8 @@ fn watchdog_floor_keeps_a_runaway_full_screen_pass_under_the_gpu_timeout() {
     // A long drive hit a GPU reset; at 65536 steps one runaway full-screen
     // pass at scale 2 was 2.4e11 steps, over the budget. At 4096 it is
     // 1.5e10, a margin of only about 1.1x: a bigger scale needs a lower limit.
-    // This checks only the floor: a program with loops or calls can get a
-    // higher limit from watchdog_steps, which this budget does not cover.
+    // A program that can run away gets this floor; any other gets a higher
+    // limit from watchdog_steps that it never reaches.
     let runaway = u64::from(WATCHDOG_STEPS) * FULL_SCREEN_PIXELS_AT_SCALE_2;
     assert!(
         runaway <= RUNAWAY_DRAW_STEP_BUDGET,
@@ -1417,9 +1417,64 @@ fn calls_without_loops_scale_by_the_call_frames() {
 
 #[test]
 fn the_limit_saturates_instead_of_overflowing() {
-    let mut cf = vec![loop_start(1); 8];
+    // Each loop skips past the end, so none can run away.
+    let mut cf = vec![loop_start(108); 8];
     cf.extend(nops(100));
     assert_eq!(watchdog_steps(&cf), u32::MAX);
+}
+
+/// A loop around a call whose subroutine holds a loop: a bound past u32::MAX.
+fn loops_and_a_call() -> Vec<CfInstr> {
+    let call = CfInstr::CondCall {
+        address: 4,
+        cond: BranchCond::Always,
+    };
+    vec![
+        loop_start(3),
+        call,
+        loop_end(1),
+        exec(0, 1, true),
+        loop_start(6),
+        loop_end(5),
+        CfInstr::Return,
+    ]
+}
+
+#[test]
+fn a_runaway_with_loops_and_a_call_gets_the_floor() {
+    let mut cf = loops_and_a_call();
+    assert_eq!(watchdog_steps(&cf), u32::MAX);
+    // A jump back to the start whenever b0 holds.
+    cf.push(CfInstr::CondJmp {
+        address: 0,
+        cond: BranchCond::Bool {
+            index: 0,
+            value: true,
+        },
+        direction: true,
+    });
+    assert_eq!(watchdog_steps(&cf), WATCHDOG_STEPS);
+    let runaway = u64::from(watchdog_steps(&cf)) * FULL_SCREEN_PIXELS_AT_SCALE_2;
+    assert!(runaway <= RUNAWAY_DRAW_STEP_BUDGET, "{runaway}");
+}
+
+#[test]
+fn a_loop_that_skips_backward_gets_the_floor() {
+    // With a zero count, or the loop stack full, LoopStart goes to itself.
+    let mut cf = loops_and_a_call();
+    cf[4] = loop_start(4);
+    assert_eq!(watchdog_steps(&cf), WATCHDOG_STEPS);
+}
+
+#[test]
+fn a_long_runaway_may_still_walk_its_instructions_once() {
+    let mut cf = nops(5000);
+    cf.push(CfInstr::CondJmp {
+        address: 0,
+        cond: BranchCond::Always,
+        direction: true,
+    });
+    assert_eq!(watchdog_steps(&cf), 5001);
 }
 
 #[test]
