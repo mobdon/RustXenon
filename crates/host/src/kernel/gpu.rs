@@ -224,6 +224,9 @@ struct DrawSide {
     stats: DrawStats,
     frames_drawn: u32,
     last_frame: Arc<Mutex<Option<Arc<xenon_draw::Frame>>>>,
+    /// This build's pipeline cache folder, marked as run at each save tick
+    /// (see [`crate::pipeline_dirs::mark_run`]).
+    cache_dir: Option<std::path::PathBuf>,
 }
 
 impl DrawSide {
@@ -246,7 +249,14 @@ impl DrawSide {
         // so new pipelines reach the cache file here at most 5 s late.
         static SAVE: AtomicU32 = AtomicU32::new(0);
         if crate::ms() >= SAVE.load(Ordering::Relaxed) {
-            SAVE.store(crate::ms() + 5_000, Ordering::Relaxed);
+            SAVE.store(
+                crate::ms() + crate::pipeline_dirs::MARK_EVERY_MS,
+                Ordering::Relaxed,
+            );
+            if let Some(dir) = &self.cache_dir {
+                // A failed mark only makes the folder look older to prune.
+                let _ = crate::pipeline_dirs::mark_run(dir);
+            }
             let t = std::time::Instant::now();
             if let Err(e) = self.drawer.save_pipeline_cache() {
                 crate::log(&format!("[draw] pipeline cache not saved: {e}"));
@@ -482,13 +492,20 @@ impl Gpu {
     /// processor goes on up to `XENON_DRAW_AHEAD=<frames>` swaps ahead of
     /// it (default 1, so guest code and drawing overlap); 0 draws inline. Ahead, a
     /// title may reuse a buffer the drawer has not read yet, since fences
-    /// are written when the command processor passes them.
-    pub fn set_drawer(&mut self, rt: &Arc<Runtime>, drawer: xenon_draw::Drawer) {
+    /// are written when the command processor passes them. `cache_dir` is
+    /// the folder of the drawer's pipeline cache, kept marked as run.
+    pub fn set_drawer(
+        &mut self,
+        rt: &Arc<Runtime>,
+        drawer: xenon_draw::Drawer,
+        cache_dir: Option<std::path::PathBuf>,
+    ) {
         let mut side = DrawSide {
             drawer,
             stats: DrawStats::default(),
             frames_drawn: 0,
             last_frame: self.last_frame.clone(),
+            cache_dir,
         };
         let ahead = std::env::var("XENON_DRAW_AHEAD")
             .ok()

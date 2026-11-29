@@ -444,25 +444,37 @@ pub fn start(rt: std::sync::Arc<Runtime>) {
                         // directory (0 turns it off). It spares the seconds-long
                         // pipeline stall of a cold driver cache only when the
                         // shaders match the file (a copied exe, an evicted
-                        // driver cache), not after a rebuild that changes them.
-                        let dir = match std::env::var_os("XENON_PIPELINE_CACHE") {
+                        // driver cache), not after a rebuild that changes them,
+                        // so each build keeps its own folder (pipeline_dirs).
+                        // The folder goes by commit, not by the shaders: a
+                        // rebuild that changes no shader starts empty too.
+                        let root = match std::env::var_os("XENON_PIPELINE_CACHE") {
                             Some(v) if v == "0" => None,
                             Some(v) => Some(std::path::PathBuf::from(v)),
                             None => Some(k().data_dir.join("pipeline-cache")),
                         };
-                        if let Some(dir) = dir {
-                            match d.set_pipeline_cache_dir(&dir) {
+                        let mut cache_dir = None;
+                        if let Some(root) = root {
+                            let dir = crate::pipeline_dirs::build_dir(&root, crate::BUILD);
+                            cache_dir = dir.as_ref().ok().cloned();
+                            if let Ok(dir) = &dir {
+                                let kept = crate::pipeline_dirs::KEPT_BUILDS;
+                                for e in crate::pipeline_dirs::prune(&root, dir, kept) {
+                                    crate::log(&format!("[draw] old pipeline cache kept: {e}"));
+                                }
+                            }
+                            match dir.and_then(|dir| d.set_pipeline_cache_dir(&dir)) {
                                 Ok(Some(f)) => {
                                     crate::log(&format!("[draw] pipeline cache: {}", f.display()))
                                 }
                                 Ok(None) => crate::log("[draw] no pipeline cache on this device"),
                                 Err(e) => crate::log(&format!(
                                     "[draw] no pipeline cache in {}: {e}",
-                                    dir.display()
+                                    root.display()
                                 )),
                             }
                         }
-                        gpu.set_drawer(&rt, d);
+                        gpu.set_drawer(&rt, d, cache_dir);
                     }
                     Err(e) => crate::log(&format!("[draw] no drawer: {e}")),
                 }

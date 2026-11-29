@@ -2219,10 +2219,13 @@ fn pipeline_cache_persists_across_drawers() {
     // No temporary file left behind.
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
     // Reloaded: same drawing, and saved again (the driver's data may
-    // grow but keeps wgpu's header).
+    // grow but keeps wgpu's header). A save a crash left half written goes.
+    let leftover = file.with_extension("123-0.tmp");
+    std::fs::write(&leftover, b"half").unwrap();
     {
         let mut d = drawer().unwrap();
         assert_eq!(d.set_pipeline_cache_dir(&dir).unwrap(), Some(file.clone()));
+        assert!(!leftover.exists());
         assert_eq!(draw_triangle(&mut d).1, reference);
     }
     assert_eq!(std::fs::read(&file).unwrap()[..32], saved[..32]);
