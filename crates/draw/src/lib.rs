@@ -686,11 +686,9 @@ pub struct Timings {
     /// Guest pages read in each frame, each counted once a frame: by
     /// vertex fetches, indices in guest memory, textures and any of them
     /// ([`READ_VERTEX`], [`READ_INDEX`], [`READ_TEXTURE`], [`READ_ANY`]),
-    /// summed over the frames. Textures are counted as draws look them up,
-    /// and as a draw binds a texture set the first time in a replay;
-    /// kept-resolve textures of a set bound so are not (the set holds no
-    /// cache key for them), nor a set's textures in later frames of the
-    /// same replay.
+    /// summed over the frames. Textures are counted by level as draws look
+    /// them up, and as a draw binds a texture set the first time in a
+    /// replay; not a set's textures in later frames of the same replay.
     pub frame_pages: [u64; READ_KINDS],
 }
 
@@ -1625,6 +1623,7 @@ type TextureSet = (
     Arc<AtomicBool>,
     Vec<([u32; 6], u64)>,
     u64,
+    Vec<(u64, u64)>,
 );
 
 /// A fetch instruction's filter overrides as one word: 0 for none, else
@@ -2162,7 +2161,8 @@ pub struct Drawer {
     /// in, a flag that stays set while the memo keeps its textures, and its
     /// textures' cache keys with the replay that last marked them used: a
     /// later draw with the same constants binds it without looking each
-    /// texture up again.
+    /// texture up again. And the guest ranges its textures' levels read,
+    /// merged, for [`Timings::frame_pages`].
     texture_sets: HashMap<TextureSetKey, TextureSet>,
     /// The flags of the sets each fetch constant is in: a guest write that
     /// drops the constant's memo entry clears them, so only the sets using
@@ -7127,7 +7127,6 @@ impl Drawer {
             report.warn("texture slot without a texture fetch constant drawn with zeros");
             return Ok((self.zero_texture.clone(), self.zero_sampler.clone()));
         }
-        count_texture_read(&mut self.frame_pages, &mut self.timings.frame_pages, &fetch);
         let sampler = self.sampler(&fetch, filters, report);
         let constant = self.regs.fetch_constant(n);
         let suspect = self.texture_suspect.remove(&constant);
@@ -7138,6 +7137,11 @@ impl Drawer {
             if let Some((_, _, used)) = m.key.and_then(|k| self.texture_cache.get_mut(&k)) {
                 *used = self.replays;
             }
+            count_texture_read(
+                &mut self.frame_pages,
+                &mut self.timings.frame_pages,
+                &m.levels,
+            );
             return Ok((view, sampler));
         }
         let addr = u64::from(fetch.base_address & PHYSICAL_MASK);
@@ -7148,6 +7152,11 @@ impl Drawer {
                 self.timings.kept_bytes += hi - lo;
                 let m = TextureMemo::new(view.clone(), vec![(lo, hi)], None, vec![], self.replays);
                 self.texture_memo.insert(constant, m);
+                count_texture_read(
+                    &mut self.frame_pages,
+                    &mut self.timings.frame_pages,
+                    &[(lo, hi)],
+                );
                 return Ok((view, sampler));
             }
             // One sync over the whole chain: at most one writeback wait.
@@ -7155,15 +7164,24 @@ impl Drawer {
                 self.sync(mem, lo, hi)?;
             }
         }
-        if let Some(view) = suspect.and_then(|s| self.restore_suspect(constant, s, mem, report)) {
-            return Ok((view, sampler));
+        let view = match suspect.and_then(|s| self.restore_suspect(constant, s, mem, report)) {
+            Some(view) => view,
+            None => self
+                .guest_texture(n, &fetch, &*mem, report)
+                .unwrap_or_else(|why| {
+                    report.warn(format!("{why}; drawn with zeros"));
+                    self.zero_texture.clone()
+                }),
+        };
+        // Both put what they found in the memo; a texture drawn as zeros
+        // has no entry and samples no guest page.
+        if let Some(m) = self.texture_memo.get(&constant) {
+            count_texture_read(
+                &mut self.frame_pages,
+                &mut self.timings.frame_pages,
+                &m.levels,
+            );
         }
-        let view = self
-            .guest_texture(n, &fetch, &*mem, report)
-            .unwrap_or_else(|why| {
-                report.warn(format!("{why}; drawn with zeros"));
-                self.zero_texture.clone()
-            });
         Ok((view, sampler))
     }
 
@@ -8603,8 +8621,8 @@ impl Drawer {
         let repeated = (self.last_texture_set.as_ref()).and_then(|l| l.group(&key, epoch, replay));
         self.timings.texture_sets_repeated += u32::from(repeated.is_some());
         let set = repeated.or_else(|| {
-            let (g, _, kept, keys, used) = (self.texture_sets.get_mut(&key))
-                .filter(|(_, e, kept, _, _)| *e == epoch && kept.load(Ordering::Relaxed))?;
+            let (g, _, kept, keys, used, read) = (self.texture_sets.get_mut(&key))
+                .filter(|(_, e, kept, ..)| *e == epoch && kept.load(Ordering::Relaxed))?;
             // Once a replay: eviction would take its textures for old ones.
             if *used != replay {
                 *used = replay;
@@ -8612,13 +8630,8 @@ impl Drawer {
                     if let Some((_, _, u)) = self.texture_cache.get_mut(k) {
                         *u = replay;
                     }
-                    let fetch = xenon_texture::TextureFetch::decode(k.0);
-                    count_texture_read(
-                        &mut self.frame_pages,
-                        &mut self.timings.frame_pages,
-                        &fetch,
-                    );
                 }
+                count_texture_read(&mut self.frame_pages, &mut self.timings.frame_pages, read);
             }
             let (g, kept) = (g.clone(), kept.clone());
             self.remember_texture_set(&key, &g, kept);
@@ -8735,10 +8748,16 @@ impl Drawer {
                 let keys = (constants.iter())
                     .filter_map(|(c, _)| self.texture_memo.get(c).and_then(|m| m.key))
                     .collect();
+                let read = merge_ranges(
+                    (constants.iter())
+                        .filter_map(|(c, _)| self.texture_memo.get(c))
+                        .flat_map(|m| m.levels.iter().copied())
+                        .collect(),
+                );
                 let epoch = self.texture_memo_epoch;
                 let key = (tex_mask, constants);
                 self.remember_texture_set(&key, &g, kept.clone());
-                let set = (g.clone(), epoch, kept, keys, self.replays);
+                let set = (g.clone(), epoch, kept, keys, self.replays, read);
                 (self.texture_sets).insert(key, set);
             }
             g
@@ -10007,18 +10026,19 @@ fn count_frame_read(
     counts[READ_ANY] += frame[READ_ANY].set(lo, hi);
 }
 
-/// [`count_frame_read`] of the guest range a texture of `fetch` reads: its
-/// levels' span ([`chain_range`]), else its base level's. Called for each
-/// texture lookup, and for each texture of a texture set bound without
-/// lookups the first time in a replay; a set bound again in that replay
-/// (as the last draw's or not) was counted then. Kept-resolve textures of
-/// a set bound so are not counted: the set holds no cache key for them.
+/// [`count_frame_read`] of the guest ranges `levels` textures read: the
+/// levels of a texture a draw looks up (its [`TextureMemo::levels`]), or
+/// of a texture set's textures, which a draw binding the set without
+/// lookups counts the first time it is bound in a replay. Not counted: a
+/// set bound again in that replay, so in a later frame of it; textures
+/// drawn as zeros. A kept resolve's one range spans its levels and any
+/// gap between them.
 fn count_texture_read(
     frame: &mut [PageBits; READ_KINDS],
     counts: &mut [u64; READ_KINDS],
-    fetch: &xenon_texture::TextureFetch,
+    levels: &[(u64, u64)],
 ) {
-    if let Some((lo, hi)) = chain_range(fetch).or_else(|| level_range(fetch)) {
+    for &(lo, hi) in levels {
         count_frame_read(frame, counts, READ_TEXTURE, lo, hi);
     }
 }
@@ -10160,21 +10180,15 @@ fn reads_base(fetch: &xenon_texture::TextureFetch) -> bool {
 /// [`xenon_texture::mip_fetches`] that [`level_range`] places; `None` when
 /// there are none.
 fn chain_range(fetch: &xenon_texture::TextureFetch) -> Option<(u64, u64)> {
-    levels(fetch).reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
+    (level_ranges(fetch).into_iter()).reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
 }
 
 /// The physical guest ranges `[lo, hi)` of the levels [`chain_range`] spans,
 /// one per level.
 fn level_ranges(fetch: &xenon_texture::TextureFetch) -> Vec<(u64, u64)> {
-    levels(fetch).collect()
-}
-
-/// [`level_ranges`] one at a time, so [`chain_range`], which counts every
-/// texture a draw looks up, spans them without a list.
-fn levels(fetch: &xenon_texture::TextureFetch) -> impl Iterator<Item = (u64, u64)> + '_ {
     let base = level_range(fetch).filter(|_| reads_base(fetch));
     let mips = xenon_texture::mip_fetches(fetch).map_while(|m| level_range(&m));
-    base.into_iter().chain(mips)
+    base.into_iter().chain(mips).collect()
 }
 
 /// The physical guest range `[lo, hi)` the base level of `fetch` reads.
