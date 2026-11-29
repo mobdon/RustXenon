@@ -18,13 +18,23 @@ pub const KEPT_BUILDS: usize = 3;
 /// without it is not one of ours and is never removed.
 const LAST_RUN: &str = "last-run";
 
+/// How often a running build marks its folder again ([`mark_run`]).
+pub const MARK_EVERY_MS: u32 = 5_000;
+
 /// Makes `<root>/builds/<build>` and marks it as run now.
 pub fn build_dir(root: &Path, build: &str) -> io::Result<PathBuf> {
     let dir = root.join("builds").join(build);
     fs::create_dir_all(&dir)?;
-    // Set, not written: truncating an empty file keeps its old time.
-    fs::File::create(dir.join(LAST_RUN))?.set_modified(SystemTime::now())?;
+    mark_run(&dir)?;
     Ok(dir)
+}
+
+/// Marks the build folder `dir` as run now. A running build marks it again
+/// every [`MARK_EVERY_MS`], so a build started later never prunes the
+/// folder of one still running (unless [`KEPT_BUILDS`] others run too).
+pub fn mark_run(dir: &Path) -> io::Result<()> {
+    // Set, not written: truncating an empty file keeps its old time.
+    fs::File::create(dir.join(LAST_RUN))?.set_modified(SystemTime::now())
 }
 
 /// Removes the build folders under `root` but `current` and the `keep - 1`
@@ -110,6 +120,20 @@ mod tests {
         let current = build_dir(&root, "c").unwrap();
         assert!(prune(&root, &current, 2).is_empty());
         assert_eq!(left(&root), ["a", "c"], "a ran after b");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_running_build_marked_again_is_kept() {
+        let root = temp("pipeline-dirs-running");
+        ran(&root, "running", 300);
+        ran(&root, "b", 200);
+        ran(&root, "c", 100);
+        // "running" started first and still runs: it marked its folder since.
+        mark_run(&root.join("builds/running")).unwrap();
+        let current = build_dir(&root, "d").unwrap();
+        assert!(prune(&root, &current, KEPT_BUILDS).is_empty());
+        assert_eq!(left(&root), ["c", "d", "running"]);
         fs::remove_dir_all(&root).unwrap();
     }
 
