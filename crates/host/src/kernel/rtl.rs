@@ -269,6 +269,9 @@ static DATA_SECTIONS: std::sync::OnceLock<Vec<(u32, u32)>> = std::sync::OnceLock
 /// returns. Release builds fold every empty function into one, so a call is
 /// logged only when its first argument is a printable string in a data
 /// section of the image; other calls return silently, as before.
+/// Recompiled callers call a function directly unless its address is a
+/// hook role in the game's hook file, so only such an address (or one
+/// reached through a function pointer) sees every call.
 pub fn install_game_log(rt: &mut Runtime, image: &xenon_recomp::xex::Image) {
     let Ok(v) = std::env::var("XENON_GAME_LOG") else {
         return;

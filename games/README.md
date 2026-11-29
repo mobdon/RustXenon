@@ -48,7 +48,9 @@ start = 0x82000600
 end = 0x82000700
 ```
 
-Every hook address is also registered as a function start. Unknown keys are
+Every hook address is also registered as a function start, and calls to it
+always go through the runtime, so a host override there sees every call
+(calls between other recompiled functions are direct). Unknown keys are
 an error, so a typo is caught. `xenon-recomp scan` prints the SHA-256 and
 picks this file up from `games/<sha256>/hooks.toml` by itself.
 
