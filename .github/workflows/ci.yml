@@ -1,6 +1,9 @@
 name: ci
 on:
+  # Pushes to main and pull requests only: a pushed work branch without a
+  # pull request is not checked (and mails no failure); its pull request is.
   push:
+    branches: [main]
   pull_request:
 jobs:
   build:
