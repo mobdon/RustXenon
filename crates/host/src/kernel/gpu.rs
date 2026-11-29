@@ -274,6 +274,24 @@ impl DrawSide {
     }
 }
 
+/// What a [`DrawStats`] line divides by, `n`, and its name.
+struct Per {
+    n: u32,
+    name: &'static str,
+}
+
+impl Per {
+    /// Milliseconds of `d` per `n`.
+    fn ms(&self, d: std::time::Duration) -> f64 {
+        d.as_secs_f64() * 1e3 / f64::from(self.n)
+    }
+
+    /// Megabytes of `b` bytes per `n`.
+    fn mb(&self, b: u64) -> f64 {
+        b as f64 / 1e6 / f64::from(self.n)
+    }
+}
+
 /// Drawer replays summed over a window, logged every [`DrawStats::EVERY`].
 #[derive(Default)]
 struct DrawStats {
@@ -318,20 +336,21 @@ impl DrawStats {
     }
 
     /// What the lines divide by: the frames of the window, or the window
-    /// when no frame was swapped; and its name.
-    fn per(&self) -> (u32, &'static str) {
-        match self.frames {
-            0 => (1, "window"),
-            f => (f, "frame"),
+    /// when no frame was swapped.
+    fn per(&self) -> Per {
+        let name = if self.frames == 0 { "window" } else { "frame" };
+        Per {
+            n: self.frames.max(1),
+            name,
         }
     }
 
     /// Per frame (or per window when no frame was swapped): milliseconds by
     /// phase, then counts.
     fn line(&self, window: std::time::Duration) -> String {
-        let (n, per) = self.per();
-        let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3 / f64::from(n);
-        let mb = |b: u64| b as f64 / 1e6 / f64::from(n);
+        let p = self.per();
+        let (n, per) = (p.n, p.name);
+        let (ms, mb) = (|d| p.ms(d), |b| p.mb(b));
         let t = &self.t;
         let by = |i: usize| {
             let (count, bytes) = t.uploads_by_format[i];
@@ -465,9 +484,9 @@ impl DrawStats {
     /// and `guest data` by step. Its start is not the one the scorers take
     /// for a window line.
     fn mirror_line(&self) -> String {
-        let (n, per) = self.per();
-        let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3 / f64::from(n);
-        let mb = |b: u64| b as f64 / 1e6 / f64::from(n);
+        let p = self.per();
+        let (n, per) = (p.n, p.name);
+        let (ms, mb) = (|d| p.ms(d), |b| p.mb(b));
         let pages = |p: u64| {
             let bytes = p * xenon_draw::GUEST_PAGE;
             format!("{} pages ({:.1} MB)", p / u64::from(n), mb(bytes))
@@ -1237,7 +1256,10 @@ mod tests {
         s.t.watch_read_pages = 500;
         s.t.vertex_stale_pages = 300;
         s.t.vertex_new_pages = 100;
-        s.t.frame_pages = [800, 200, 4000, 4600];
+        s.t.frame_pages[xenon_draw::READ_VERTEX] = 800;
+        s.t.frame_pages[xenon_draw::READ_INDEX] = 200;
+        s.t.frame_pages[xenon_draw::READ_TEXTURE] = 4000;
+        s.t.frame_pages[xenon_draw::READ_ANY] = 4600;
         s.t.consts_suffix_only = 400;
         s.t.index_bytes = 3_000_000;
         s.t.float_bytes = 9_000_000;
