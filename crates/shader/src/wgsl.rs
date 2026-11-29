@@ -30,6 +30,7 @@ pub enum ShaderStage {
 /// - sign of y: set for a point.
 /// - z: -0.0 for a line, else 0.0; w: 0.0.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ParamGen {
     /// SQ_CONTEXT_MISC.param_gen_pos; 16 and above write nothing.
     pub register: u32,
@@ -39,6 +40,7 @@ pub struct ParamGen {
 /// The primitive class the sign bits of [`ParamGen`] report (Xenia's
 /// IsPrimitivePolygonal and IsPrimitiveLine).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ParamGenPrimitive {
     /// Triangles, quads and fans: the facing goes into the sign of x.
     Polygon,

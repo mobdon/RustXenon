@@ -469,6 +469,19 @@ pub fn start(rt: std::sync::Arc<Runtime>) {
                                     root.display()
                                 )),
                             }
+                            // Outside the build folders: it holds what the
+                            // title asked for, which no rebuild changes.
+                            let manifest = root.join("manifest");
+                            match d.set_manifest_dir(&manifest) {
+                                Ok(Some(n)) => crate::log(&format!(
+                                    "[draw] pipeline manifest: {n} pipelines to make ahead"
+                                )),
+                                Ok(None) => {}
+                                Err(e) => crate::log(&format!(
+                                    "[draw] no pipeline manifest in {}: {e}",
+                                    manifest.display()
+                                )),
+                            }
                         }
                         gpu.set_drawer(&rt, d);
                     }

@@ -8,6 +8,11 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
+serde = { version = "1", features = ["derive"], optional = true }
+
+[features]
+# Serialize and Deserialize on ParamGen, for the drawer's pipeline manifest.
+serde = ["dep:serde"]
 
 [dev-dependencies]
 naga = { version = "30", features = ["wgsl-in"] }
