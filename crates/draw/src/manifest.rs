@@ -29,62 +29,89 @@ struct Line<K> {
     key: K,
 }
 
-/// The header line: how many key lines after it the last run used.
+/// The header line: how many key lines after it the last run used, and how
+/// many of those it drew with itself (the others it carried over from the
+/// run before: see [`uses`]).
 #[derive(Serialize, Deserialize)]
 struct Header {
     v: u32,
     used: usize,
+    drawn: usize,
 }
 
-/// The header line for `used` keys, without the newline.
-pub(crate) fn header(used: usize) -> String {
-    let h = Header { v: VERSION, used };
+/// The header line for `used` keys, `drawn` of them drawn, without the
+/// newline.
+pub(crate) fn header(used: usize, drawn: usize) -> String {
+    let h = Header {
+        v: VERSION,
+        used,
+        drawn,
+    };
     serde_json::to_string(&h).expect("a header always serializes")
 }
 
-/// How many keys the last run used, when `line` is a header of this
-/// version.
-fn parse_header(line: &str) -> Option<usize> {
+/// The used and drawn counts, when `line` is a header of this version.
+fn parse_header(line: &str) -> Option<(usize, usize)> {
     let h: Header = serde_json::from_str(line).ok()?;
-    (h.v == VERSION).then_some(h.used)
+    (h.v == VERSION).then_some((h.used, h.drawn))
 }
 
-/// The lines after the header of a manifest file's `text`, each with
-/// whether the last run used it: those the header counts (a damaged line
-/// among them too), or every line of a file from before the header.
-pub(crate) fn lines(text: &str) -> impl Iterator<Item = (bool, &str)> {
+/// How many keys the last run drew with, and the lines after the header of
+/// a manifest file's `text`, each with whether the last run used it: those
+/// the header counts (a damaged line among them too). A file from before
+/// the header counts every line as used, and drawn.
+pub(crate) fn lines(text: &str) -> (usize, impl Iterator<Item = (bool, &str)>) {
     let mut lines = text.lines().peekable();
-    let used = (lines.next_if(|l| parse_header(l).is_some()))
+    let (used, drawn) = (lines.next_if(|l| parse_header(l).is_some()))
         .and_then(parse_header)
-        .unwrap_or(usize::MAX);
-    lines.enumerate().map(move |(at, l)| (at < used, l))
+        .unwrap_or((usize::MAX, usize::MAX));
+    (drawn, lines.enumerate().map(move |(at, l)| (at < used, l)))
 }
 
-/// Which keys count as used at a save, from whether this run drew with
-/// each and whether the last run used it: this run's, and the last run's
-/// too until this run has drawn with as many, so a run that ends early
-/// does not undo what a whole one used.
-pub(crate) fn used(keys: &[(bool, bool)]) -> Vec<bool> {
-    let drawn = keys.iter().filter(|k| k.0).count();
-    let carry = drawn < keys.iter().filter(|k| k.1).count();
+/// How a save counts a key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Use {
+    /// This run drew with it.
+    Drawn,
+    /// The last run used it, and this run has not yet drawn with as many
+    /// keys as the last run drew with.
+    Carried,
+    Unused,
+}
+
+/// How a save counts each key, from whether this run drew with it and
+/// whether the last run used it, `last_drawn` being how many the last run
+/// drew with: a run that ends early does not undo what a whole one used,
+/// and a run's keys are carried at most one run on.
+pub(crate) fn uses(keys: &[(bool, bool)], last_drawn: usize) -> Vec<Use> {
+    let carry = keys.iter().filter(|k| k.0).count() < last_drawn;
     keys.iter()
-        .map(|&(now, last)| now || (carry && last))
+        .map(|&(now, last)| match (now, carry && last) {
+            (true, _) => Use::Drawn,
+            (false, true) => Use::Carried,
+            (false, false) => Use::Unused,
+        })
         .collect()
 }
 
-/// A manifest file's header count and lines from its keys' `lines`, each
-/// with whether it counts as used: the used ones first, each part in its
-/// own order (so a boot's keys stay first), at most `cap` in all.
+/// A manifest file's header counts (used, drawn) and lines from its keys'
+/// `lines`, each with its [`Use`]: drawn, then carried, then the rest, each
+/// part in its own order (so a boot's keys stay first), at most `cap` in
+/// all. The drawn come first so a warm-up cut short of the used block makes
+/// this run's.
 pub(crate) fn order<'a>(
-    lines: impl Iterator<Item = (&'a str, bool)> + Clone,
+    lines: impl Iterator<Item = (&'a str, Use)> + Clone,
     cap: usize,
-) -> (usize, Vec<String>) {
-    let part = |used: bool| lines.clone().filter(move |l| l.1 == used).map(|l| l.0);
-    let out: Vec<String> = (part(true).chain(part(false)))
+) -> (usize, usize, Vec<String>) {
+    let part = |u: Use| lines.clone().filter(move |l| l.1 == u).map(|l| l.0);
+    let out: Vec<String> = (part(Use::Drawn).chain(part(Use::Carried)))
+        .chain(part(Use::Unused))
         .take(cap)
         .map(str::to_string)
         .collect();
-    (part(true).count().min(cap), out)
+    let drawn = part(Use::Drawn).count();
+    let used = drawn + part(Use::Carried).count();
+    (used.min(cap), drawn.min(cap), out)
 }
 
 /// Whether `name` has the form [`program_name`] gives: 16 lower-case hex
@@ -139,12 +166,13 @@ pub(crate) fn read_program(shaders: &Path, name: &str) -> Option<Arc<[u32]>> {
 }
 
 /// Writes `programs` into `shaders`, then replaces `file` with a header
-/// for `used` keys and `lines` ([`crate::replace_file`]): a line never
-/// names a program that is not on disk.
+/// for `used` keys, `drawn` of them drawn, and `lines`
+/// ([`crate::replace_file`]): a line never names a program that is not on
+/// disk.
 pub(crate) fn write(
     file: &Path,
     shaders: &Path,
-    used: usize,
+    (used, drawn): (usize, usize),
     lines: &[String],
     programs: &[(String, Arc<[u32]>)],
 ) -> io::Result<()> {
@@ -152,7 +180,7 @@ pub(crate) fn write(
         let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         fs::write(shaders.join(format!("{name}.bin")), bytes)?;
     }
-    let mut text = header(used);
+    let mut text = header(used, drawn);
     text.push('\n');
     for l in lines {
         text.push_str(l);
@@ -200,37 +228,48 @@ mod tests {
 
     #[test]
     fn the_header_counts_the_lines_the_last_run_used() {
-        let text = format!("{}\nkey a\n{{damaged\nkey b\n", header(2));
-        let got: Vec<_> = lines(&text).collect();
+        let text = format!("{}\nkey a\n{{damaged\nkey b\n", header(2, 1));
+        let (drawn, l) = lines(&text);
+        let got: Vec<_> = l.collect();
         assert_eq!(got, [(true, "key a"), (true, "{damaged"), (false, "key b")]);
+        assert_eq!(drawn, 1);
         // A file from before the header: every line counts as used.
-        let got: Vec<_> = lines("key a\nkey b\n").collect();
+        let (drawn, l) = lines("key a\nkey b\n");
+        let got: Vec<_> = l.collect();
         assert_eq!(got, [(true, "key a"), (true, "key b")]);
+        assert_eq!(drawn, usize::MAX);
     }
 
     #[test]
-    fn the_last_run_counts_until_this_run_has_drawn_as_many() {
-        // This run drew with one key, the last run used two others.
+    fn the_last_run_carries_until_this_run_has_drawn_as_many() {
+        use Use::*;
+        // This run drew with one key; the last run drew with two.
         let keys = [(true, false), (false, true), (false, true), (false, false)];
-        assert_eq!(used(&keys), [true, true, true, false]);
-        // Two drawn now: as many as the last run used.
+        assert_eq!(uses(&keys, 2), [Drawn, Carried, Carried, Unused]);
+        // Two drawn now: as many as the last run drew with.
         let keys = [(true, false), (true, true), (false, true), (false, false)];
-        assert_eq!(used(&keys), [true, true, false, false]);
+        assert_eq!(uses(&keys, 2), [Drawn, Drawn, Unused, Unused]);
+        // A short run before carried keys of the run before it: they do
+        // not raise the bar, which is what the last run itself drew.
+        let keys = [(true, false), (false, true), (false, true), (false, true)];
+        assert_eq!(uses(&keys, 1), [Drawn, Unused, Unused, Unused]);
     }
 
     #[test]
-    fn used_lines_go_first_and_the_cap_cuts_the_rest() {
-        let keys = [("a", false), ("b", true), ("c", false), ("d", true)];
-        let (used, out) = order(keys.iter().copied(), 3);
-        assert_eq!((used, out), (2, vec!["b".into(), "d".into(), "a".into()]));
-        let (used, out) = order(keys.iter().copied(), 1);
-        assert_eq!((used, out), (1, vec!["b".to_string()]));
+    fn drawn_then_carried_lines_go_first_and_the_cap_cuts_the_rest() {
+        use Use::*;
+        let keys = [("a", Unused), ("b", Carried), ("c", Drawn), ("d", Carried)];
+        let (used, drawn, out) = order(keys.iter().copied(), 3);
+        assert_eq!((used, drawn), (3, 1));
+        assert_eq!(out, ["c", "b", "d"]);
+        let (used, drawn, out) = order(keys.iter().copied(), 1);
+        assert_eq!((used, drawn, out), (1, 1, vec!["c".to_string()]));
     }
 
     #[test]
     fn a_header_round_trips_and_is_not_a_line() {
-        let h = header(3);
-        assert_eq!(parse_header(&h), Some(3));
+        let h = header(3, 2);
+        assert_eq!(parse_header(&h), Some((3, 2)));
         assert_eq!(parse::<Key>(&h), None);
         assert_eq!(
             parse_header(&line(&Key { a: 1, b: None }, "vs", "ps")),
@@ -249,13 +288,27 @@ mod tests {
         let name = program_name(&words);
         let first = line(&Key { a: 1, b: None }, &name, &name);
         let programs = [(name.clone(), words.clone())];
-        write(&file, &shaders, 1, std::slice::from_ref(&first), &programs).unwrap();
+        write(
+            &file,
+            &shaders,
+            (1, 1),
+            std::slice::from_ref(&first),
+            &programs,
+        )
+        .unwrap();
         let second = line(&Key { a: 2, b: None }, &name, &name);
         // The whole file is replaced, and no temporary file is left.
-        write(&file, &shaders, 0, &[second.clone(), first.clone()], &[]).unwrap();
+        write(
+            &file,
+            &shaders,
+            (0, 0),
+            &[second.clone(), first.clone()],
+            &[],
+        )
+        .unwrap();
         assert_eq!(
             fs::read_to_string(&file).unwrap(),
-            format!("{}\n{second}\n{first}\n", header(0))
+            format!("{}\n{second}\n{first}\n", header(0, 0))
         );
         assert_eq!(
             fs::read_dir(&dir).unwrap().count(),

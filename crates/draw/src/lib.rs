@@ -1569,6 +1569,9 @@ fn replace_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     r
 }
 
+/// A temporary save file this old is a leftover, not a save in flight.
+const LEFTOVER_AGE: Duration = Duration::from_secs(60);
+
 /// Removes the temporary files that saves of the file at `path` left
 /// behind when the process ended mid-write (see [`replace_file`]).
 fn remove_save_leftovers(path: &std::path::Path) {
@@ -1578,10 +1581,12 @@ fn remove_save_leftovers(path: &std::path::Path) {
     let prefix = format!("{}.", name.to_string_lossy());
     for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let n = e.file_name().to_string_lossy().into_owned();
-        if n.starts_with(&prefix) && n.ends_with(".tmp") {
-            // shortcut: also removes a save another process of this build is
-            // writing right now; that save then fails and the next one redoes
-            // it. Key the files by a lock if two runs of one build matter.
+        // A younger one may be the save of another process writing right
+        // now (the manifest folder is shared by every build): a save takes
+        // well under a second.
+        let old = (e.metadata().and_then(|m| m.modified()))
+            .is_ok_and(|t| t.elapsed().is_ok_and(|age| age >= LEFTOVER_AGE));
+        if n.starts_with(&prefix) && n.ends_with(".tmp") && old {
             let _ = std::fs::remove_file(e.path());
         }
     }
@@ -1612,9 +1617,11 @@ struct Manifest {
     entries: Vec<(PipelineKey, String, bool)>,
     /// Whether keys were noted since the last save, or its write failed.
     unsaved: bool,
-    /// Keys the last save wrote as used: a save writes the file again only
-    /// when that grows, or when `unsaved`.
-    saved_used: usize,
+    /// How many keys the last run drew with ([`manifest::uses`]).
+    last_drawn: usize,
+    /// How the file on disk counts each entry: a save writes it again only
+    /// when that changes, or when `unsaved`.
+    saved: Vec<manifest::Use>,
     /// Programs for the next save, and those the last save's write took
     /// (given back if it failed).
     new_programs: Vec<(String, Arc<[u32]>)>,
@@ -4135,11 +4142,12 @@ impl Drawer {
                 m.unsaved = true;
             }
         }
-        let manifest = self.manifest_save().and_then(|(used, lines)| {
+        let manifest = self.manifest_save().and_then(|(used, drawn, lines)| {
             let m = self.manifest.as_mut()?;
             let programs = std::mem::take(&mut m.new_programs);
             m.writing = Some(programs.clone());
-            Some((m.file.clone(), m.shaders.clone(), used, lines, programs))
+            let counts = (used, drawn);
+            Some((m.file.clone(), m.shaders.clone(), counts, lines, programs))
         });
         let Some(c) = &mut self.disk_cache else {
             return previous;
@@ -4160,8 +4168,8 @@ impl Drawer {
             let data = new_pipelines.then(|| cache.get_data()).flatten();
             let r = data.map_or(Ok(()), |data| replace_file(&path, &data));
             // shortcut: programs of keys the cap dropped stay in `shaders`.
-            let m = manifest.map_or(Ok(()), |(file, shaders, used, lines, programs)| {
-                manifest::write(&file, &shaders, used, &lines, &programs)
+            let m = manifest.map_or(Ok(()), |(file, shaders, counts, lines, programs)| {
+                manifest::write(&file, &shaders, counts, &lines, &programs)
             });
             r.and(m)
         }));
@@ -4268,7 +4276,8 @@ impl Drawer {
         } else {
             0
         };
-        for (used, l) in manifest::lines(&text) {
+        let (last_drawn, lines) = manifest::lines(&text);
+        for (used, l) in lines {
             let Some((mut key, vs, ps)) = manifest::parse::<PipelineKey>(l) else {
                 continue;
             };
@@ -4286,6 +4295,7 @@ impl Drawer {
             }
         }
         let n = warm.len();
+        let loaded: Vec<(bool, bool)> = entries.iter().map(|e| (false, e.2)).collect();
         self.manifest = Some(Manifest {
             file,
             // A damaged program's name stays out, so its next note writes it.
@@ -4297,7 +4307,9 @@ impl Drawer {
             known,
             entries,
             unsaved: false,
-            saved_used: 0,
+            last_drawn,
+            // As this file stands: a run that draws nothing writes nothing.
+            saved: manifest::uses(&loaded, last_drawn),
             new_programs: Vec::new(),
             writing: None,
             warm,
@@ -4324,10 +4336,9 @@ impl Drawer {
         m.unsaved = true;
     }
 
-    /// The manifest's next file, when it changed since the last save: how
-    /// many keys count as used ([`manifest::used`]), and the lines
-    /// ([`manifest::order`]).
-    fn manifest_save(&mut self) -> Option<(usize, Vec<String>)> {
+    /// The manifest's next file, when it changed since the last save: its
+    /// header counts and lines ([`manifest::uses`], [`manifest::order`]).
+    fn manifest_save(&mut self) -> Option<(usize, usize, Vec<String>)> {
         let m = self.manifest.as_mut()?;
         // A pipeline that a draw used has a use stamp; a warmed one keeps 0
         // until a draw uses it.
@@ -4335,14 +4346,15 @@ impl Drawer {
         let keys: Vec<(bool, bool)> = (m.entries.iter())
             .map(|(k, _, last)| (this_run(k), *last))
             .collect();
-        let used = manifest::used(&keys);
-        let count = used.iter().filter(|&&u| u).count();
-        if !m.unsaved && count <= m.saved_used {
+        let uses = manifest::uses(&keys, m.last_drawn);
+        if !m.unsaved && uses == m.saved {
             return None;
         }
-        (m.unsaved, m.saved_used) = (false, count);
-        let lines = m.entries.iter().zip(used).map(|(e, u)| (e.1.as_str(), u));
-        Some(manifest::order(lines, self.pipeline_cap))
+        m.unsaved = false;
+        let lines = m.entries.iter().zip(&uses).map(|(e, u)| (e.1.as_str(), *u));
+        let file = manifest::order(lines, self.pipeline_cap);
+        m.saved = uses;
+        Some(file)
     }
 
     /// Queues the manifest's next pipelines on the workers while some are
