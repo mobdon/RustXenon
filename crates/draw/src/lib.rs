@@ -2854,9 +2854,13 @@ fn consts_suffix(
     s
 }
 
+/// Quads of part addresses in a draw record (see [`Group0::Record`]).
+const RECORD_ADDRESS_QUADS: usize = 2;
+
 /// Words of a draw record: the epilogue, then its parts' addresses (see
-/// [`Group0::Record`]).
-const RECORD_WORDS: usize = state::EPILOGUE_WORDS + 8;
+/// [`Group0::Record`]). The dynamic form binds the same slice as its
+/// epilogue, which it reads alone.
+const RECORD_WORDS: usize = state::EPILOGUE_WORDS + 4 * RECORD_ADDRESS_QUADS;
 
 const _: () = assert!(state::EPILOGUE_WORDS == 4 * xenon_shader::RECORD_ADDRESS_QUAD as usize);
 
@@ -2871,7 +2875,8 @@ fn record_words(
     index: (u64, u64),
     floats: [(u64, u64); 2],
 ) -> [u32; RECORD_WORDS] {
-    let (word, quad) = (|o: u64| (o / 4) as u32, |o: u64| (o / 16) as u32);
+    let quad_bytes = u64::from(QUAD_BYTES);
+    let (word, quad) = (|o: u64| (o / 4) as u32, |o: u64| (o / quad_bytes) as u32);
     let mut r = [0; RECORD_WORDS];
     r[..epi.len()].copy_from_slice(epi);
     r[epi.len()..].copy_from_slice(&[
@@ -2887,14 +2892,34 @@ fn record_words(
     r
 }
 
+/// Bytes in a quad: the record form ([`Group0::Record`]) addresses parts in
+/// quads, so every part must start on one.
+const QUAD_BYTES: u32 = 16;
+
+/// Alignment of each part staged in the arena: the device's dynamic offset
+/// alignments, and at least a quad. A driver may report 4 for both offset
+/// alignments, which the dynamic form accepts but the record form's quad
+/// addresses cannot express.
+fn arena_align(limits: &wgpu::Limits) -> u64 {
+    u64::from(
+        limits
+            .min_uniform_buffer_offset_alignment
+            .max(limits.min_storage_buffer_offset_alignment)
+            .max(QUAD_BYTES),
+    )
+}
+
 /// The form of group 0 a device's draws read ([`Group0`]): the record,
 /// bound once a pass, on Vulkan when the limits allow its whole-arena
 /// binding and flat record varying, unless `env` (`XENON_G0`) is
 /// `dynamic`. Elsewhere (GL draws by first instance through emulation, not
 /// tested) the per-draw dynamic offsets.
 fn group0_mode(backend: wgpu::Backend, limits: &wgpu::Limits, env: Option<&str>) -> Group0 {
+    // Location RECORD_LOCATION must fit beside 16 interpolators after
+    // wgpu takes one variable off for a point list's point size, or for a
+    // pixel shader's front_facing.
     let record = backend == wgpu::Backend::Vulkan
-        && limits.max_inter_stage_shader_variables > xenon_shader::RECORD_LOCATION
+        && limits.max_inter_stage_shader_variables > xenon_shader::RECORD_LOCATION + 1
         && limits.max_storage_buffer_binding_size >= ARENA_MIN
         && env.map(str::trim) != Some("dynamic");
     if record {
@@ -2944,24 +2969,25 @@ fn patch_vertex_wgsl(wgsl: &str, extra: u16, group0: Group0) -> Result<String, S
 /// like a fresh invocation; but the record's addresses (`xe_rec`), which
 /// the wrapper loads once.
 fn rect_list_wgsl(vs: &str, outputs: u16, group0: Group0) -> Result<String, String> {
-    let (entry, wrapper, rect) = match group0 {
+    let (entry, rect) = match group0 {
         Group0::Dynamic => (
             xenon_shader::DYNAMIC_VS_ENTRY,
-            "fn vs_main(@builtin(vertex_index) host_index: u32) -> VsOut {\n",
             "@group(0) @binding(3) var<storage, read> xe_rect_indices: array<u32>;\n\n\
              fn xe_rect(i: u32) -> u32 {\n    return xe_rect_indices[i];\n}\n",
         ),
         Group0::Record => (
             xenon_shader::RECORD_VS_ENTRY,
-            "fn vs_main(@builtin(vertex_index) host_index: u32, \
-             @builtin(instance_index) xe_instance: u32) -> VsOut {\n    \
-             xe_rec_load(xe_instance);\n",
             "fn xe_rect(i: u32) -> u32 {\n    return xe_words[xe_rec[0].w + i];\n}\n",
         ),
     };
-    if !vs.contains(entry) {
-        return Err("vertex shader entry point not recognised".into());
-    }
+    // The wrapper keeps the entry's signature and record load, with the
+    // host's vertex index renamed: the body takes the guest's.
+    const VERTEX_INDEX: &str = "@builtin(vertex_index) vertex_index";
+    let wrapper = entry
+        .strip_prefix("@vertex\n")
+        .filter(|e| e.contains(VERTEX_INDEX) && vs.contains(entry))
+        .ok_or("vertex shader entry point not recognised")?
+        .replacen(VERTEX_INDEX, "@builtin(vertex_index) host_index", 1);
     let mut body = "fn xe_vs_body(vertex_index: u32) -> VsOut {\n".to_string();
     for line in vs.lines() {
         if let Some(decl) = line.strip_prefix("var<private> ") {
@@ -3622,11 +3648,7 @@ impl Drawer {
             pre: None,
             resolve_pending: false,
             window_scratch: WindowScratch::default(),
-            arena_align: u64::from(
-                limits
-                    .min_uniform_buffer_offset_alignment
-                    .max(limits.min_storage_buffer_offset_alignment),
-            ),
+            arena_align: arena_align(&limits),
             max_buffer: limits.max_buffer_size,
             zero_texture,
             zero_sampler,
@@ -3809,10 +3831,11 @@ impl Drawer {
             return Ok(None);
         };
         std::fs::create_dir_all(dir)?;
-        // The forms' shaders differ: one file each, so neither fills the
-        // other's up to PIPELINE_CACHE_MAX with pipelines it never loads.
+        // The forms' shaders differ, and both differ from those of builds
+        // before the forms: one file each, so none fills another's up to
+        // PIPELINE_CACHE_MAX with pipelines it never loads.
         let path = match self.group0_mode {
-            Group0::Dynamic => dir.join(key),
+            Group0::Dynamic => dir.join(format!("{key}-dynamic")),
             Group0::Record => dir.join(format!("{key}-record")),
         };
         let too_big = std::fs::metadata(&path).is_ok_and(|m| m.len() > PIPELINE_CACHE_MAX);
@@ -8224,22 +8247,18 @@ impl Drawer {
             }
         };
         let record = record_words(&epi, window_slice, consts_slice, index_slice, float_slices);
-        let epilogue_slice = (self.push(4 * record.len(), |b| {
+        let record_slice = (self.push(4 * record.len(), |b| {
             words_into(&record, b);
             true
         }))
-        .expect("epilogue staged");
+        .expect("draw record staged");
         // Binding 3 is unused but for rectangle lists: then the indices.
-        let rect_slice = if rect_list {
-            index_slice
-        } else {
-            epilogue_slice
-        };
+        let rect_slice = if rect_list { index_slice } else { record_slice };
         // In binding order.
         let slices = [
             window_slice,
             consts_slice,
-            epilogue_slice,
+            record_slice,
             rect_slice,
             float_slices[0],
             float_slices[1],
@@ -8469,7 +8488,7 @@ impl Drawer {
         }
         // The record form's shaders find the record by instance index.
         let instances = if record_form {
-            let at = (epilogue_slice.0 / 16) as u32;
+            let at = (record_slice.0 / u64::from(QUAD_BYTES)) as u32;
             at..at + 1
         } else {
             0..1
@@ -11149,9 +11168,21 @@ mod tests {
     }
 
     #[test]
+    fn arena_parts_start_on_a_quad() {
+        let limits = |uniform, storage| wgpu::Limits {
+            min_uniform_buffer_offset_alignment: uniform,
+            min_storage_buffer_offset_alignment: storage,
+            ..Default::default()
+        };
+        assert_eq!(arena_align(&limits(4, 4)), 16);
+        assert_eq!(arena_align(&limits(64, 16)), 64);
+        assert_eq!(arena_align(&limits(4, 256)), 256);
+    }
+
+    #[test]
     fn group0_record_needs_vulkan_its_limits_and_no_switch() {
         let limits = wgpu::Limits {
-            max_inter_stage_shader_variables: 17,
+            max_inter_stage_shader_variables: 18,
             max_storage_buffer_binding_size: ARENA_MIN,
             ..Default::default()
         };
@@ -11164,7 +11195,7 @@ mod tests {
             Group0::Dynamic
         );
         let few = wgpu::Limits {
-            max_inter_stage_shader_variables: 16,
+            max_inter_stage_shader_variables: 17,
             ..limits.clone()
         };
         assert_eq!(group0_mode(vk, &few, None), Group0::Dynamic);
