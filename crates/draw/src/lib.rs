@@ -6012,8 +6012,9 @@ impl Drawer {
             return;
         };
         if l.used != l.entry_used {
+            // Never back: a widened pass may have stamped the entry since.
             if let Some((_, used, _)) = self.pipelines.get_mut(&l.key) {
-                *used = l.used;
+                *used = (*used).max(l.used);
             }
         }
     }

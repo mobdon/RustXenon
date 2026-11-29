@@ -1347,14 +1347,15 @@ fn repeated_pipeline_keeps_its_place_in_the_eviction_order() {
         .vertex_fetch(0, VERTS, 12);
     // Three pipelines by their blend: none, colour one + one, both one + one.
     let (a, b, c) = (0x0001_0001, 1 | (1 << 8), 0x0101_0101);
-    for blend in [a, a, a, b, c, b] {
+    for blend in [a, a, b, a, c, b] {
         s.regs(RB_BLENDCONTROL0, &[blend])
             .draw_auto(PRIM_TRI_LIST, 3);
     }
     let report = run(&mut d, &s, &mut mem);
     assert_eq!(report.draws, 6, "{report:?}");
-    // `c` drops `a` (last drawn before `b`), so `b` draws again as kept.
-    assert_eq!(report.timings.pipelines_created, 3, "{report:?}");
+    // `c` drops `b` (the run of `a` ended after it), so `b` is made again;
+    // had the memo kept `a`'s first stamp, `a` would go and only 3 be made.
+    assert_eq!(report.timings.pipelines_created, 4, "{report:?}");
 }
 
 /// RB_COLOR_MASK keeps the masked channels of the render target.
