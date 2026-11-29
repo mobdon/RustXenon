@@ -1244,6 +1244,8 @@ mod sse {
             _mm_add_epi32(_mm_add_epi32(i, i), _mm_set1_epi32(0x7FFF_FFFF))
         }
     }
+    /// [`rot`] of a lane holding the bits `m`, splatted: `rot(x)` is below
+    /// it exactly when `0 < |x| < m`. Valid for `0 < m < 0x4000_0000` (2.0).
     #[inline(always)]
     fn limit(m: u32) -> __m128i {
         unsafe { _mm_set1_epi32((0x8000_0000 + 2 * m - 1) as i32) }
@@ -1253,10 +1255,13 @@ mod sse {
     fn below(x: __m128, m: u32) -> __m128i {
         unsafe { _mm_cmpgt_epi32(limit(m), rot(x)) }
     }
+    /// Bits of the smallest normal float, 2^-126: a nonzero magnitude
+    /// below it is a denormal.
+    const MIN_NORMAL: u32 = 0x0080_0000;
     /// Lanes where `x` is a denormal.
     #[inline(always)]
     fn denormal(x: __m128) -> __m128i {
-        below(x, 0x0080_0000)
+        below(x, MIN_NORMAL)
     }
     /// True when any lane of `bad` is set or `r` holds a NaN.
     #[inline(always)]
@@ -1313,7 +1318,7 @@ mod sse {
         unsafe {
             // `fma` implies SSE4.1: one compare of the signed minimum.
             let m = _mm_min_epi32(_mm_min_epi32(rot(x), rot(y)), _mm_min_epi32(rot(z), rot(r)));
-            (!any(_mm_cmpgt_epi32(limit(0x0080_0000), m), r)).then(|| words(r))
+            (!any(_mm_cmpgt_epi32(limit(MIN_NORMAL), m), r)).then(|| words(r))
         }
     }
     // `maxps` / `minps` give the second operand on equality; the scalar code
@@ -1929,8 +1934,14 @@ mod tests {
         assert_eq!(vaddfp(big_d, big_d), [0; 4]);
         assert_eq!(vaddfp(big_d.map(|w| w | 0x8000_0000), nd), [0x8000_0000; 4]);
         // A small normal plus a denormal: the denormal counts as zero.
+        // `small + d` is a tie that rounds back to `small` anyway; with
+        // `big_d` the unflushed sum would differ.
         let small = [0x0100_0000; 4];
         assert_eq!(vaddfp(small, d), small);
+        assert_eq!(vaddfp(small, big_d), small);
+        // Below the sum bound (2^-103 < 2^-100) a denormal still moves the
+        // unflushed sum, so the flushing code must run.
+        assert_eq!(vaddfp([0x0C00_0000; 4], big_d), [0x0C00_0000; 4]);
         // A normal difference that lands on a denormal is flushed.
         assert_eq!(vsubfp([0x0080_0001; 4], [0x0080_0000; 4]), [0; 4]);
         // A denormal times a large number is a normal unless flushed.

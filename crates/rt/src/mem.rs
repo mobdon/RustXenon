@@ -256,7 +256,10 @@ impl GuestMemory {
             #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
             // SAFETY: in bounds and aligned (the base is 16-byte aligned).
             return unsafe { simd::load(p) };
-            #[allow(unreachable_code)]
+            #[cfg_attr(
+                all(target_arch = "x86_64", target_feature = "ssse3"),
+                allow(unreachable_code)
+            )]
             // SAFETY: in bounds and aligned (the base is 16-byte aligned).
             let (hi, lo) = unsafe {
                 (
@@ -284,7 +287,10 @@ impl GuestMemory {
             #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
             // SAFETY: in bounds and aligned.
             return unsafe { simd::store(p, v) };
-            #[allow(unreachable_code)]
+            #[cfg_attr(
+                all(target_arch = "x86_64", target_feature = "ssse3"),
+                allow(unreachable_code)
+            )]
             let hi = (v[0] as u64) << 32 | v[1] as u64;
             let lo = (v[2] as u64) << 32 | v[3] as u64;
             // SAFETY: in bounds and aligned.
@@ -529,7 +535,10 @@ mod tests {
         m.write_v128(0xC000_3000, w);
         assert_eq!(m.read_v128(0xA000_3000), w);
         assert_eq!(m.read_v128(0xE000_2000), w);
-        assert_eq!(m.read_v128(0x1008), m.read_v128_any(0x1008));
+        // The aligned path agrees with the unaligned one, and an unaligned
+        // read straddles the written vector and the zeros after it.
+        assert_eq!(m.read_v128(0x1000), m.read_v128_any(0x1000));
+        assert_eq!(m.read_v128(0x1008), [v[2], v[3], 0, 0]);
     }
 
     #[test]
