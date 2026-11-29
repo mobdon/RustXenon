@@ -221,16 +221,18 @@ pub const PIXEL_FLOAT_CONST_BASE: u32 = 256;
 pub const DEPTH_MEMBER: &str = "    @builtin(frag_depth) depth: f32,\n";
 pub const DEPTH_STORE: &str = "    out.depth = clamp(o_depth.x, 0.0, 1.0);\n";
 
-/// Fewest control-flow steps a single invocation may take before the
-/// program is cut short, so a broken loop cannot hang the GPU. A program
-/// with loops or calls gets more: see [`watchdog_steps`].
+/// Control-flow steps a single invocation of a program that can run away
+/// (see [`watchdog_steps`]) may take before it is cut short, and the fewest
+/// any program gets.
 ///
 /// Why this value: a runaway backward jump runs every pixel of a draw to the
 /// limit, and Windows resets the GPU when one submission runs over 2 s. A
 /// step is one control-flow instruction, and an exec in it can run several
 /// ALU and fetch instructions. At 65536 one runaway full-screen pass at
 /// 1280x720 was about 6e10 steps; at 4096 it is about 3.8e9 at drawing
-/// scale 1 and 1.5e10 at scale 2, just under a 2^34 (1.7e10) budget.
+/// scale 1 and 1.5e10 at scale 2, just under a 2^34 (1.7e10) budget. These
+/// figures are for one pass only: several runaway draws in one submission
+/// can still pass 2 s.
 pub const WATCHDOG_STEPS: u32 = 4096;
 
 /// Most passes of one loop: the loop count is 8 bits.
@@ -239,17 +241,28 @@ const MAX_LOOP_PASSES: u64 = 255;
 /// Depth of the translated loop stack and of the call stack.
 const MAX_NESTING: u32 = 4;
 
-/// The step limit of one program: an upper bound on the steps it can take
-/// with no backward jump, and never less than [`WATCHDOG_STEPS`].
+/// The step limit of one program. A program that can run away (one with a
+/// jump back, or loops that do not nest cleanly: see `can_run_away`) gets
+/// [`WATCHDOG_STEPS`], or its length if longer, so a runaway is cut early;
+/// its loops are cut there too, even when they would end. Any other program
+/// gets an upper bound on the steps it can take, never less than
+/// [`WATCHDOG_STEPS`]: it always ends before that bound, so the limit never
+/// cuts it.
 ///
 /// Why this bound: without a backward jump each call frame walks its
 /// instructions forward once per pass of the loops around it. Loops nest at
 /// most [`MAX_NESTING`] deep with at most [`MAX_LOOP_PASSES`] passes, and
 /// calls nest at most [`MAX_NESTING`] deep, so a frame tree has at most
 /// (calls + 1)^4 frames. A call can re-enter a loop from inside it, so with
-/// calls every loop level is counted. Only a backward jump (never bounded
-/// on hardware either) can run past this.
+/// calls every loop level is counted. The bound passes u32::MAX for two
+/// loops and a call; that is why a program that can run away gets the
+/// floor instead of it.
 pub fn watchdog_steps(cf: &[CfInstr]) -> u32 {
+    if can_run_away(cf) {
+        return u32::try_from(cf.len())
+            .unwrap_or(u32::MAX)
+            .max(WATCHDOG_STEPS);
+    }
     let loops = cf
         .iter()
         .filter(|c| matches!(c, CfInstr::LoopStart { .. }))
@@ -268,6 +281,83 @@ pub fn watchdog_steps(cf: &[CfInstr]) -> u32 {
         .saturating_mul(MAX_LOOP_PASSES.pow(loop_levels))
         .saturating_mul((calls + 1).saturating_pow(MAX_NESTING));
     u32::try_from(bound).unwrap_or(u32::MAX).max(WATCHDOG_STEPS)
+}
+
+/// Whether `cf` can take steps without end, as the translation runs it.
+///
+/// Why these shapes: only a backward move of `pc` repeats steps. A call
+/// returns to the instruction after it and nests at most [`MAX_NESTING`]
+/// deep, and a loop's end jumps back at most [`MAX_LOOP_PASSES`] times per
+/// count its start pushed. So a program runs away only through a jump, or
+/// a loop's skip, to itself or earlier, or through a loop start reached
+/// again and again with a fresh count. The second needs loops that do not
+/// nest cleanly in program order (an end without a start, or one that
+/// jumps outside its own body), or a jump, call or return across a body's
+/// edge that skips a push or leaves a count where an enclosing loop, or a
+/// caller's loop, counts it down instead of its own. Breaking out of an
+/// outermost loop is safe unless a call sits in a loop body: then nothing
+/// counts the left count down again.
+fn can_run_away(cf: &[CfInstr]) -> bool {
+    // Loop bodies: the instructions after a LoopStart up to its LoopEnd.
+    let mut bodies: Vec<(usize, usize)> = Vec::new();
+    let mut open: Vec<usize> = Vec::new();
+    for (k, c) in cf.iter().enumerate() {
+        match *c {
+            CfInstr::CondJmp { address, .. } | CfInstr::LoopStart { address, .. }
+                if address as usize <= k =>
+            {
+                return true;
+            }
+            CfInstr::LoopStart { .. } => open.push(k),
+            CfInstr::LoopEnd { address, .. } => {
+                let Some(start) = open.pop() else {
+                    return true;
+                };
+                if address as usize <= start || address as usize > k {
+                    return true;
+                }
+                bodies.push((start, k));
+            }
+            _ => {}
+        }
+    }
+    if !open.is_empty() {
+        return true;
+    }
+    let holds = |b: (usize, usize), k: usize| b.0 < k && k <= b.1;
+    // The innermost body holding instruction `k`, if any.
+    let body = |k: usize| {
+        (bodies.iter().copied())
+            .filter(|&b| holds(b, k))
+            .min_by_key(|b| b.1 - b.0)
+    };
+    // A call in a loop body can run a subroutine's loop again and again.
+    let looped_calls = (cf.iter().enumerate())
+        .any(|(k, c)| matches!(c, CfInstr::CondCall { .. }) && body(k).is_some());
+    let nested = |b: (usize, usize)| bodies.iter().any(|&o| o != b && o.0 < b.0 && b.1 <= o.1);
+    // A move from `k` to `to` that enters a body from outside it, or leaves
+    // a body whose count something then counts down.
+    let crosses = |k: usize, to: usize| {
+        let (from, into) = (body(k), body(to));
+        from != into
+            && (into.is_some_and(|b| !holds(b, k))
+                || from.is_some_and(|b| looped_calls || nested(b)))
+    };
+    cf.iter().enumerate().any(|(k, c)| match *c {
+        CfInstr::CondJmp { address, .. } => crosses(k, address as usize),
+        // A skip to its own LoopEnd (some programs skip there) runs that end
+        // without a push: it counts down the loop around it, which ends.
+        CfInstr::LoopStart { address, .. } => {
+            let own_end = bodies.iter().find(|b| b.0 == k).map(|b| b.1);
+            own_end != Some(address as usize) && crosses(k, address as usize)
+        }
+        CfInstr::LoopEnd { address, .. } => body(address as usize) != body(k),
+        // A subroutine starts outside every loop body, and returns outside
+        // them too: a return from inside one leaves its count on the stack.
+        CfInstr::CondCall { address, .. } => body(address as usize).is_some(),
+        CfInstr::Return => body(k).is_some(),
+        _ => false,
+    })
 }
 
 /// Number of temporary registers addressable by a program (6-bit fields).

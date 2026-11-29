@@ -112,11 +112,11 @@
 //! 6 bits; relative indices wrap modulo 64 like Xenia's interpreter). The
 //! control-flow program runs as `loop { switch pc { ... } }`, one case per
 //! control-flow instruction, with a 4-deep loop stack (count and aL) and a
-//! 4-deep call stack. The loop stops after [`watchdog_steps`] steps (an upper
-//! bound on the steps a program takes without a backward jump, at least
-//! [`WATCHDOG_STEPS`]), to keep a bad loop from hanging the GPU. With
-//! loops or calls the bound can still be large enough for a runaway pass
-//! to reach the GPU timeout.
+//! 4-deep call stack. The loop stops after [`watchdog_steps`] steps, to cut
+//! a runaway program short before Windows resets the GPU: a program that
+//! can run away (a jump back to itself or earlier, or loops that do not
+//! nest cleanly) gets [`WATCHDOG_STEPS`], and any other an upper bound on
+//! the steps it can take, which it never reaches.
 //!
 //! Multiplies (`mul`, `mad`, `dp*`, `dst`, `muls*`) follow the Shader Model 3
 //! rule Xenia implements: if either factor is 0 the product is 0, even for
