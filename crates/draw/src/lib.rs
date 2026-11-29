@@ -2346,21 +2346,22 @@ pub struct Drawer {
     index_memo_span: (u64, u64),
     /// See [`Drawer::transfer_setup`].
     transfer_setups: HashMap<TransferKey, Arc<TransferSetup>>,
-    /// The last `Consts` block staged in the arena, as prefix and suffix,
-    /// and its (offset, size), bound again by a draw with the same bytes.
-    /// Cleared with `window_memo` when the arena wraps or grows.
-    staged_consts: Option<(ConstsBlock, [u32; CONSTS_SUFFIX], (u64, u64))>,
+    /// The last `Consts` block staged in the arena, as its prefix's
+    /// [`Drawer::consts_gen`] and its suffix, and its (offset, size), bound
+    /// again by a draw with the same bytes. Cleared with `window_memo` when
+    /// the arena wraps or grows.
+    staged_consts: Option<(u64, [u32; CONSTS_SUFFIX], (u64, u64))>,
     /// Counts the arena's wraps (from 1): a slice staged in an earlier
     /// epoch is overwritten (see [`HostIndices::staged`]).
     arena_epoch: u64,
-    /// Counts the writes to the vertex stage's float constant registers,
-    /// and to the pixel stage's.
+    /// Counts the writes that change the vertex stage's float constant
+    /// registers, and the pixel stage's (see [`writes_change`]).
     float_gens: [u64; 2],
     /// The float constants of each stage staged last, bound again by
     /// draws that read the same ones of unchanged registers.
     staged_floats: [StagedFloats; 2],
-    /// Bumped by every register write to the constants a `Consts` block
-    /// holds, so a draw rebuilds the block only after one.
+    /// Bumped by every register write that changes the constants a
+    /// `Consts` block holds, so a draw rebuilds the block only after one.
     consts_gen: u64,
     /// Draws through pipeline lookup: those at multiples of
     /// [`PART_SAMPLE`] time their sub-phases. A sampled draw that took a
@@ -3095,6 +3096,22 @@ const CONSTS_REGS: [std::ops::Range<u32>; 3] = [
     regs::SHADER_CONSTANT_BOOL..regs::SHADER_CONSTANT_BOOL + 8 + 32,
     regs::VGT_INDX_OFFSET..regs::VGT_INDX_OFFSET + 1,
 ];
+
+/// Whether writing `values` from register `base` changes a register of
+/// `range`, which lies in the register file: a write of the words they
+/// hold changes none. As the write's end saturates at `u32::MAX`, a write
+/// wrapping past it is matched on its part up to there.
+fn writes_change(
+    r: &regs::RegisterFile,
+    base: u32,
+    values: &[u32],
+    range: std::ops::Range<u32>,
+) -> bool {
+    let end = u64::from(base) + values.len() as u64;
+    let lo = base.max(range.start);
+    let hi = end.min(u64::from(range.end)) as u32;
+    lo < hi && r.slice(lo, hi - lo) != &values[(lo - base) as usize..(hi - base) as usize]
+}
 
 /// Words of a `Consts` block's suffix: the window base, the index offset,
 /// RB_ALPHA_REF (the alpha test reference, f32 bits), RB_COLORCONTROL's
@@ -4933,17 +4950,19 @@ impl Drawer {
             }
             let done = match c {
                 Command::WriteRegisters { base, values } => {
-                    self.regs.set_many(*base, values);
-                    let end = base.saturating_add(values.len() as u32);
-                    if CONSTS_REGS.iter().any(|r| *base < r.end && r.start < end) {
+                    // Games write constants again with the words they hold:
+                    // only a changed word makes draws stage them again.
+                    let regs = &self.regs;
+                    if (CONSTS_REGS.iter()).any(|r| writes_change(regs, *base, values, r.clone())) {
                         self.consts_gen += 1;
                     }
                     for (stage, written) in self.float_gens.iter_mut().enumerate() {
                         let lo = regs::SHADER_CONSTANT_FLOAT + FLOAT_STAGE_REGS * stage as u32;
-                        if *base < lo + FLOAT_STAGE_REGS && lo < end {
+                        if writes_change(regs, *base, values, lo..lo + FLOAT_STAGE_REGS) {
                             *written += 1;
                         }
                     }
+                    self.regs.set_many(*base, values);
                     Ok(())
                 }
                 Command::LoadShader {
@@ -8694,7 +8713,7 @@ impl Drawer {
         let mut kept_window =
             staged.filter(|((a, b, s), _)| self.window_memo.get(a) == Some(&(*b, *s)));
         let mut kept_consts = (self.staged_consts.as_ref())
-            .filter(|(b, s, _)| *s == suffix && *b == consts)
+            .filter(|(g, s, _)| *g == gen && *s == suffix)
             .map(|&(_, _, s)| s);
         // Each stage's float constants: those it reads, staged again only
         // when one of the stage's registers was written since.
@@ -8819,7 +8838,7 @@ impl Drawer {
                     true
                 }))
                 .expect("constants staged");
-                self.staged_consts = Some((consts, suffix, s));
+                self.staged_consts = Some((gen, suffix, s));
                 s
             }
         };
@@ -11239,6 +11258,25 @@ mod tests {
         got.extend(to_bytes(&consts_suffix(r, 0x1234_5678, &rebase)));
         assert_eq!(got, to_bytes(&want));
         assert_eq!(got.len(), CONSTS_BYTES);
+    }
+
+    #[test]
+    fn writes_change_only_on_a_changed_word_in_the_range() {
+        let mut r = regs::RegisterFile::default();
+        r.set_many(100, &[1, 2, 3, 4]);
+        let range = 101..103;
+        // The same words, and changed words outside the range, change none.
+        assert!(!writes_change(&r, 100, &[1, 2, 3, 4], range.clone()));
+        assert!(!writes_change(&r, 100, &[9, 2, 3, 9], range.clone()));
+        // A changed word at either end of the range does.
+        assert!(writes_change(&r, 101, &[5], range.clone()));
+        assert!(writes_change(&r, 102, &[9, 4], range.clone()));
+        // Writes that end before it or start after it, and empty ones.
+        assert!(!writes_change(&r, 90, &[7; 11], range.clone()));
+        assert!(!writes_change(&r, 103, &[7], range.clone()));
+        assert!(!writes_change(&r, 101, &[], range.clone()));
+        // One wrapping past u32::MAX is matched up to there.
+        assert!(!writes_change(&r, u32::MAX, &[7; 200], range));
     }
 
     /// A drawer on the test adapter, held under one lock so the unit tests

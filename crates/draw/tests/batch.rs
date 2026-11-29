@@ -857,6 +857,37 @@ fn rewritten_constants_bind_the_block_while_their_words_stay() {
     assert_eq!(report.timings.consts_reused, 1, "{report:?}");
 }
 
+/// A pixel float constant written again with its words keeps the draws
+/// after it on that colour; a changed word gives the next draw its own.
+#[test]
+fn rewritten_float_constants_draw_their_words() {
+    let Some(mut d) = drawer() else { return };
+    let mut mem = memory();
+    rect(&mut mem, VERTS, W as f32, H as f32, RED);
+    rect(&mut mem, VERTS + 48, 32.0, 32.0, RED);
+    rect(&mut mem, VERTS + 96, 16.0, 16.0, RED);
+    let c = |v: [u8; 4]| v.map(|x| f(f32::from(x) / 255.0));
+    let mut s = Stream::default();
+    s.setup()
+        .shader(false, &vs_color())
+        .shader(true, &ps_const())
+        .vertex_fetch(0, VERTS, 24)
+        .regs(SHADER_CONSTANT_FLOAT + 256 * 4, &c(GREEN))
+        .draw_auto(PRIM_RECT_LIST, 3)
+        .regs(SHADER_CONSTANT_FLOAT + 256 * 4, &c(GREEN))
+        .vertex_fetch(0, VERTS + 48, 12)
+        .draw_auto(PRIM_RECT_LIST, 3)
+        .regs(SHADER_CONSTANT_FLOAT + 256 * 4, &c(BLUE))
+        .vertex_fetch(0, VERTS + 96, 12)
+        .draw_auto(PRIM_RECT_LIST, 3);
+    let report = run(&mut d, &s, &mut mem);
+    assert_eq!(report.draws, 3, "{report:?}");
+    let img = d.read_render_target(COLOR_KEY, 0, 0, W, H).unwrap();
+    assert_eq!(px(&img, W, 8, 8), BLUE);
+    assert_eq!(px(&img, W, 24, 24), GREEN);
+    assert_eq!(px(&img, W, 40, 40), GREEN);
+}
+
 /// Draws in one batch that sample the same texture share one texture bind
 /// group; one that samples another texture gets its own.
 #[test]
