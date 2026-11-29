@@ -235,10 +235,8 @@ fn token(s: &str, i: usize) -> Result<Option<(Tok, usize)>, ()> {
         return Ok(None);
     }
     let rest = &s[i..];
-    if rest.starts_with("return")
-        && !rest[6..].starts_with(|ch: char| ch.is_ascii_alphanumeric() || ch == '_')
-    {
-        return Ok(Some((Tok::Return, 6)));
+    if rest.starts_with("return") && !rest["return".len()..].bytes().next().is_some_and(ident) {
+        return Ok(Some((Tok::Return, "return".len())));
     }
     for stop in ["rt.trap(c,", "rt.syscall(c,", "rt.unknown(c,"] {
         if rest.starts_with(stop) {
@@ -282,9 +280,9 @@ fn token(s: &str, i: usize) -> Result<Option<(Tok, usize)>, ()> {
     Ok(Some((Tok::Reg(reg), 2 + n)))
 }
 
-/// Whether the tail call at `s[i..]` (just after `rt.call(c, `) returns
-/// right away: `t); } return;` closing a `{ let t: u32 = ..; ` block, or
-/// `x); return;`.
+/// Whether the tail call at `s[i..]` (just after `rt.call(c, `, which
+/// starts at `at`) returns right away: `t); } return;` closing a
+/// `{ let t: u32 = ..; ` block, or `x); return;`.
 fn tail_call(s: &str, at: usize, i: usize) -> bool {
     let Some(close) = s[i..].find(");") else {
         return false;
@@ -344,6 +342,9 @@ pub fn promote(f: &str) -> String {
         .iter()
         .map(|r| format!("{} = {}; ", r.field(), r.local()))
         .collect();
+    // Entry loads the body overwrites before reading trip
+    // `unused_assignments`, and `mr rN,rN` becomes `prN = prN`, which
+    // rustc reports under `dead_code`.
     let mut out = f[..open].replacen(
         "#[allow(unused_mut,",
         "#[allow(dead_code, unused_assignments, unused_mut,",
@@ -427,5 +428,32 @@ mod tests {
         // lmw indexes registers at run time.
         let h = block_function("h", 0x8200_0000, &[0xBBA1_FFF4, 0x4E80_0020], &[], 4000);
         assert!(!h.contains(PROMOTED), "{h}");
+    }
+
+    /// Only a call followed by `return`, directly or after closing its own
+    /// `{ let t: u32 = ..; }` block, is a tail call; a bare `c` stops the
+    /// pass, and other context fields and longer words are left alone.
+    #[test]
+    fn tail_calls_and_tokens() {
+        let call = "rt.call(c, ";
+        for (s, want) in [
+            ("_ => { rt.call(c, pc); return; }", true),
+            ("{ let t: u32 = 0x82100000; rt.call(c, t); } return;", true),
+            ("{ let t: u32 = 0x82100000; rt.call(c, t); } pc = 8;", false),
+            ("if true { rt.call(c, t); } return;", false),
+            ("rt.call(c, t)", false),
+        ] {
+            let at = s.find(call).unwrap();
+            assert_eq!(tail_call(s, at, at + call.len()), want, "{s}");
+        }
+        assert!(token("f(c, 1)", 2).is_err());
+        assert!(matches!(token("c.cr", 0), Ok(None)));
+        assert!(matches!(
+            token("c.r[12] ", 0),
+            Ok(Some((Tok::Reg(Reg::R(12)), 7)))
+        ));
+        assert!(matches!(token("pc", 1), Ok(None)));
+        assert!(matches!(token("returned", 0), Ok(None)));
+        assert!(matches!(token("return;", 0), Ok(Some((Tok::Return, 6)))));
     }
 }

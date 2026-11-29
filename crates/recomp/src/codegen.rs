@@ -52,9 +52,10 @@ pub struct Stats {
     pub crates: usize,
     pub functions: usize,
     pub split: usize,
-    /// Functions with registers kept in locals ([`emit::promote`]), and
-    /// their instructions.
+    /// Functions with registers kept in locals in at least one part
+    /// ([`emit::promote`]).
     pub promoted: usize,
+    /// Guest instructions of those functions, all their parts counted.
     pub promoted_instructions: usize,
     pub instructions: usize,
     pub written: usize,
