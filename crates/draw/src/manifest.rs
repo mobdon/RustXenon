@@ -1,8 +1,10 @@
 //! The pipelines a title asked for, kept between runs so a later run makes
 //! them before its draws need them ([`crate::Drawer::set_manifest_dir`]).
 //!
-//! Each line of the manifest file is one pipeline key, and each program's
-//! microcode sits once in `shaders/<name>.bin`. The file keeps what the
+//! The manifest file starts with a header line saying how many of the keys
+//! after it the last run used; each line after it is one pipeline key, the
+//! last run's keys first, and each program's microcode sits once in
+//! `shaders/<name>.bin`. The file keeps what the
 //! title asked for, not a translation: a later build translates the
 //! microcode again, so a translator change needs no invalidation. It holds
 //! the title's microcode, so it belongs in the player's data folder, never
@@ -11,7 +13,7 @@
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -25,6 +27,32 @@ struct Line<K> {
     vs: String,
     ps: String,
     key: K,
+}
+
+/// The header line: how many key lines after it the last run used.
+#[derive(Serialize, Deserialize)]
+struct Header {
+    v: u32,
+    used: usize,
+}
+
+/// The header line for `used` keys, without the newline.
+pub(crate) fn header(used: usize) -> String {
+    let h = Header { v: VERSION, used };
+    serde_json::to_string(&h).expect("a header always serializes")
+}
+
+/// How many keys the last run used, when `line` is a header of this
+/// version.
+pub(crate) fn parse_header(line: &str) -> Option<usize> {
+    let h: Header = serde_json::from_str(line).ok()?;
+    (h.v == VERSION).then_some(h.used)
+}
+
+/// Whether `name` has the form [`program_name`] gives: 16 lower-case hex
+/// digits, so a name read from the file can never reach another path.
+fn is_program_name(name: &str) -> bool {
+    name.len() == 16 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// The name of a program's microcode file: FNV-1a over its words, the same
@@ -62,6 +90,9 @@ pub(crate) fn parse<K: DeserializeOwned>(line: &str) -> Option<(K, String, Strin
 /// The microcode of program `name` in `shaders`, or None when the file is
 /// missing or does not hold the program of that name (cut short).
 pub(crate) fn read_program(shaders: &Path, name: &str) -> Option<Arc<[u32]>> {
+    if !is_program_name(name) {
+        return None;
+    }
     let bytes = fs::read(shaders.join(format!("{name}.bin"))).ok()?;
     let words: Arc<[u32]> = (bytes.chunks_exact(4))
         .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
@@ -69,11 +100,15 @@ pub(crate) fn read_program(shaders: &Path, name: &str) -> Option<Arc<[u32]>> {
     (bytes.len() % 4 == 0 && program_name(&words) == name).then_some(words)
 }
 
-/// Writes `programs` into `shaders`, then appends `lines` to `file`: a
-/// line never names a program that is not on disk.
-pub(crate) fn append(
+/// Writes `programs` into `shaders`, then replaces `file` with a header
+/// for `used` keys and `lines`: a line never names a program that is not
+/// on disk. The file goes through a temporary file of its own, so a crash
+/// or another run saving at once leaves a whole file (the last one
+/// renamed wins).
+pub(crate) fn write(
     file: &Path,
     shaders: &Path,
+    used: usize,
     lines: &[String],
     programs: &[(String, Arc<[u32]>)],
 ) -> io::Result<()> {
@@ -81,15 +116,18 @@ pub(crate) fn append(
         let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         fs::write(shaders.join(format!("{name}.bin")), bytes)?;
     }
-    if lines.is_empty() {
-        return Ok(());
+    let mut text = header(used);
+    text.push('\n');
+    for l in lines {
+        text.push_str(l);
+        text.push('\n');
     }
-    let mut f = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(file)?;
-    let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
-    f.write_all(text.as_bytes())
+    let tmp = file.with_extension(format!("{}.tmp", std::process::id()));
+    let r = fs::write(&tmp, text).and_then(|()| fs::rename(&tmp, file));
+    if r.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    r
 }
 
 #[cfg(test)]
@@ -130,26 +168,39 @@ mod tests {
     }
 
     #[test]
+    fn a_header_round_trips_and_is_not_a_line() {
+        let h = header(3);
+        assert_eq!(parse_header(&h), Some(3));
+        assert_eq!(parse::<Key>(&h), None);
+        assert_eq!(
+            parse_header(&line(&Key { a: 1, b: None }, "vs", "ps")),
+            None
+        );
+        assert_eq!(parse_header(&h.replace("\"v\":1", "\"v\":2")), None);
+    }
+
+    #[test]
     fn programs_are_written_before_their_lines_and_checked_on_read() {
-        let dir = temp("append");
+        let dir = temp("write");
         let shaders = dir.join("shaders");
         fs::create_dir_all(&shaders).unwrap();
         let file = dir.join("m.jsonl");
         let words: Arc<[u32]> = Arc::from([1u32, 0xdead_beef, 3]);
         let name = program_name(&words);
         let first = line(&Key { a: 1, b: None }, &name, &name);
-        append(
-            &file,
-            &shaders,
-            std::slice::from_ref(&first),
-            &[(name.clone(), words.clone())],
-        )
-        .unwrap();
+        let programs = [(name.clone(), words.clone())];
+        write(&file, &shaders, 1, std::slice::from_ref(&first), &programs).unwrap();
         let second = line(&Key { a: 2, b: None }, &name, &name);
-        append(&file, &shaders, std::slice::from_ref(&second), &[]).unwrap();
+        // The whole file is replaced, and no temporary file is left.
+        write(&file, &shaders, 0, &[second.clone(), first.clone()], &[]).unwrap();
         assert_eq!(
             fs::read_to_string(&file).unwrap(),
-            format!("{first}\n{second}\n")
+            format!("{}\n{second}\n{first}\n", header(0))
+        );
+        assert_eq!(
+            fs::read_dir(&dir).unwrap().count(),
+            2,
+            "m.jsonl and shaders"
         );
         assert_eq!(read_program(&shaders, &name).as_deref(), Some(&words[..]));
         // A file cut short no longer matches its name.
@@ -161,5 +212,14 @@ mod tests {
         assert_eq!(read_program(&shaders, &name), None);
         assert_eq!(read_program(&shaders, "0000000000000000"), None);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn only_program_names_are_read() {
+        assert!(is_program_name(&program_name(&[1])));
+        assert!(!is_program_name("../../0123456789"), "a path");
+        assert!(!is_program_name("0123456789ABCDEF"), "upper case");
+        assert!(!is_program_name("0123456789abcde"), "15 digits");
+        assert!(!is_program_name("0123456789abcdeg"));
     }
 }

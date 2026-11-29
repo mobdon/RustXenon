@@ -2227,10 +2227,8 @@ fn manifest_pipelines_are_made_before_the_next_drawer_draws() {
     };
     let lines = files("jsonl", &manifest);
     assert_eq!(lines.len(), 1, "{lines:?}");
-    assert_eq!(
-        std::fs::read_to_string(&lines[0]).unwrap().lines().count(),
-        1
-    );
+    let first = std::fs::read_to_string(&lines[0]).unwrap();
+    assert_eq!(first.lines().count(), 2, "a header and one key: {first}");
     assert_eq!(
         files("bin", &manifest.join("shaders")).len(),
         2,
@@ -2246,12 +2244,19 @@ fn manifest_pipelines_are_made_before_the_next_drawer_draws() {
         // As the host does: warming up needs the workers.
         d.async_pipelines = true;
         assert_eq!(d.set_manifest_dir(&manifest).unwrap(), Some(1));
-        // Replays with nothing to draw move the warm-up on: translations,
-        // then the pipeline.
-        for _ in 0..2 {
-            run(&mut d, &Stream::default(), &mut mem);
-            d.wait_pipelines();
+        // Replays with nothing to draw move the warm-up on (translations,
+        // then the pipeline), taking in what the workers finished.
+        let mut made = 0;
+        for _ in 0..1000 {
+            made += run(&mut d, &Stream::default(), &mut mem)
+                .timings
+                .pipelines_created;
+            if made > 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
+        assert_eq!(made, 1, "warmed up with no wait");
         let report = run(&mut d, &s, &mut mem);
         assert_eq!(report.draws, 1, "{report:?}");
         assert_eq!(report.timings.draws_waiting, 0, "{report:?}");
@@ -2260,8 +2265,20 @@ fn manifest_pipelines_are_made_before_the_next_drawer_draws() {
             "made before: {report:?}"
         );
     }
-    // Known keys are not written again.
-    assert_eq!(std::fs::read(&lines[0]).unwrap(), damaged);
+    // Written again, as the run used the key: once, and without the
+    // damaged line.
+    assert_eq!(std::fs::read_to_string(&lines[0]).unwrap(), first);
+    // A key the last run did not use is kept but not warmed up.
+    let unused = first.replacen("\"used\":1", "\"used\":0", 1);
+    assert_ne!(unused, first);
+    std::fs::write(&lines[0], &unused).unwrap();
+    {
+        let mut d = drawer().unwrap();
+        d.set_pipeline_cache_dir(&dir).unwrap();
+        d.async_pipelines = true;
+        assert_eq!(d.set_manifest_dir(&manifest).unwrap(), Some(0));
+    }
+    assert_eq!(std::fs::read_to_string(&lines[0]).unwrap(), unused);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

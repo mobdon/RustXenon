@@ -1587,8 +1587,16 @@ struct Manifest {
     known: HashSet<PipelineKey>,
     /// Programs in `shaders` or waiting to go into it, by name.
     programs: HashSet<String>,
-    /// Lines and programs for the next save.
-    lines: Vec<String>,
+    /// Every known key with its line, in file order and then in the order
+    /// this run noted them: a save writes them back, those this run used
+    /// first.
+    entries: Vec<(PipelineKey, String)>,
+    /// Whether keys were noted since the last save.
+    unsaved: bool,
+    /// Keys this run used at the last save: a save writes the file again
+    /// only when that grows or keys are noted.
+    saved_used: usize,
+    /// Programs for the next save.
     new_programs: Vec<(String, Arc<[u32]>)>,
     /// Pipelines of earlier runs not made or queued yet, in file order.
     warm: std::collections::VecDeque<(PipelineKey, Program, Program)>,
@@ -1733,10 +1741,6 @@ enum Made {
 /// replay.
 const COMPILE_QUEUE: usize = 64;
 
-/// Most queued work the manifest's warm-up adds to: the rest of
-/// [`COMPILE_QUEUE`] stays free for what this frame's draws need now.
-const WARM_UP_QUEUE: usize = COMPILE_QUEUE / 2;
-
 /// A job for the pipeline workers.
 type Job = Box<dyn FnOnce() + Send>;
 
@@ -1744,6 +1748,9 @@ type Job = Box<dyn FnOnce() + Send>;
 /// device works from any thread), so no replay waits for a driver
 /// compile: see [`Drawer::async_pipelines`].
 struct Compiler {
+    /// Worker threads: the manifest's warm-up queues work only while some
+    /// are idle (see [`Drawer::warm_up`]).
+    workers: usize,
     jobs: std::sync::mpsc::Sender<Job>,
     made: std::sync::mpsc::Sender<Made>,
     done: std::sync::mpsc::Receiver<Made>,
@@ -1774,6 +1781,7 @@ impl Compiler {
         }
         let (made, done) = std::sync::mpsc::channel();
         Compiler {
+            workers: n,
             jobs,
             made,
             done,
@@ -4099,19 +4107,14 @@ impl Drawer {
             w.join()
                 .unwrap_or_else(|_| Err(std::io::Error::other("cache writer panicked")))
         });
-        let manifest = self
-            .manifest
-            .as_mut()
-            .filter(|m| !m.lines.is_empty())
-            .map(|m| {
-                let (file, shaders) = (m.file.clone(), m.shaders.clone());
-                (
-                    file,
-                    shaders,
-                    std::mem::take(&mut m.lines),
-                    std::mem::take(&mut m.new_programs),
-                )
-            });
+        let manifest = self.manifest_save().and_then(|(used, lines)| {
+            let m = self.manifest.as_mut()?;
+            let programs = std::mem::take(&mut m.new_programs);
+            Some((m.file.clone(), m.shaders.clone(), used, lines, programs))
+        });
+        let Some(c) = &mut self.disk_cache else {
+            return previous;
+        };
         if c.unsaved == 0 && manifest.is_none() {
             return previous;
         }
@@ -4137,10 +4140,11 @@ impl Drawer {
                 }
                 r
             });
-            // shortcut: lines that fail to be written are lost for this run
-            // (they stay noted as known); the next run notes them again.
-            let m = manifest.map_or(Ok(()), |(file, shaders, lines, programs)| {
-                manifest::append(&file, &shaders, &lines, &programs)
+            // shortcut: a manifest that fails to be written is written
+            // again only once more keys are noted or used; programs of keys
+            // the cap dropped stay in `shaders`.
+            let m = manifest.map_or(Ok(()), |(file, shaders, used, lines, programs)| {
+                manifest::write(&file, &shaders, used, &lines, &programs)
             });
             r.and(m)
         }));
@@ -4234,19 +4238,25 @@ impl Drawer {
             p.clone()
         };
         let mut known = HashSet::default();
+        let mut entries = Vec::new();
         let mut warm = std::collections::VecDeque::new();
-        // shortcut: warms up the file's first keys up to half the cap, so
-        // the pipelines a run needs that the file lacks fit before eviction
-        // reaches warmed ones, and reads every line's programs to know its
-        // keys; the file only grows. Order by recent use and compact the file
-        // if it outgrows the cap. A replay that makes its own pipelines
-        // warms nothing up (it waits for each anyway) but still notes keys.
+        // Only what the last run used is warmed up (all keys in a file
+        // without a header, from before the header), and at most half the
+        // cap, so the pipelines a run needs that the file lacks fit before
+        // eviction reaches warmed ones: warmed pipelines stay resident, at
+        // about 1.6 MB each. A replay that makes its own pipelines warms
+        // nothing up (it waits for each anyway) but still notes keys.
+        let mut lines = text.lines().peekable();
+        let last_used = lines
+            .next_if(|l| manifest::parse_header(l).is_some())
+            .and_then(manifest::parse_header)
+            .unwrap_or(usize::MAX);
         let most = if self.async_pipelines {
-            self.pipeline_cap / 2
+            (self.pipeline_cap / 2).min(last_used)
         } else {
             0
         };
-        for l in text.lines() {
+        for (at, l) in lines.enumerate() {
             let Some((mut key, vs, ps)) = manifest::parse::<PipelineKey>(l) else {
                 continue;
             };
@@ -4255,7 +4265,11 @@ impl Drawer {
             };
             // This build's program hashes, not the writer's.
             (key.vs, key.ps) = (vs.hash, ps.hash);
-            if known.insert(key.clone()) && warm.len() < most {
+            if !known.insert(key.clone()) {
+                continue;
+            }
+            entries.push((key.clone(), l.to_string()));
+            if at < last_used && warm.len() < most {
                 warm.push_back((key, vs, ps));
             }
         }
@@ -4269,7 +4283,9 @@ impl Drawer {
                 .collect(),
             shaders,
             known,
-            lines: Vec::new(),
+            entries,
+            unsaved: false,
+            saved_used: 0,
             new_programs: Vec::new(),
             warm,
             warming: HashSet::default(),
@@ -4290,20 +4306,51 @@ impl Drawer {
             }
             name
         });
-        m.lines.push(manifest::line(key, &vs, &ps));
+        m.entries.push((key.clone(), manifest::line(key, &vs, &ps)));
+        m.unsaved = true;
     }
 
-    /// Queues the manifest's next pipelines on the workers while they have
-    /// room: their translations first, then the pipeline once both are in.
+    /// The manifest's next file, when it changed since the last save: how
+    /// many keys this run used, and the lines, those keys first (each part
+    /// in file order, so a boot's keys stay first) and at most the cap.
+    fn manifest_save(&mut self) -> Option<(usize, Vec<String>)> {
+        let m = self.manifest.as_mut()?;
+        // A pipeline that a draw used has a use stamp; a warmed one keeps 0
+        // until a draw uses it.
+        let used = |k: &PipelineKey| self.pipelines.get(k).is_some_and(|p| p.1 != 0);
+        let (first, rest): (Vec<_>, Vec<_>) = m.entries.iter().partition(|(k, _)| used(k));
+        if !m.unsaved && first.len() <= m.saved_used {
+            return None;
+        }
+        (m.unsaved, m.saved_used) = (false, first.len());
+        let lines = (first.iter().chain(&rest))
+            .take(self.pipeline_cap)
+            .map(|(_, l)| l.clone())
+            .collect();
+        Some((first.len().min(self.pipeline_cap), lines))
+    }
+
+    /// Queues the manifest's next pipelines on the workers while some are
+    /// idle: their translations first, then the pipeline once both are in.
+    ///
+    /// Why only on idle workers: the workers take jobs first in, first out,
+    /// so a warm job queued ahead of a draw's compile would delay that draw.
+    /// On an idle worker it starts at once, and a draw's compile waits at
+    /// most for one job a worker already runs (one warm pipeline can add a
+    /// translation more than there are idle workers).
     fn warm_up(&mut self) {
-        if !self.async_pipelines {
+        if !self.async_pipelines || self.manifest.is_none() {
             return;
         }
+        // Finished work counts as queued until it is taken in; this also
+        // takes in the last warmed pipelines once nothing is left to warm.
+        self.take_made();
         let Some(mut warm) = self.manifest.as_mut().map(|m| std::mem::take(&mut m.warm)) else {
             return;
         };
         for _ in 0..warm.len() {
-            if self.compiler().queued() >= WARM_UP_QUEUE {
+            let c = self.compiler();
+            if c.queued() >= c.workers {
                 break;
             }
             let Some((key, vs, ps)) = warm.pop_front() else {
@@ -4334,6 +4381,10 @@ impl Drawer {
             return false;
         };
         if !key_fits(key, &vs_t.info, &ps_t.info) {
+            return true;
+        }
+        // Queued by a draw already: it arrives as that draw's, not warmed.
+        if self.compiler().building.contains(key) {
             return true;
         }
         self.queue_pipeline(key.clone(), vs_t, ps_t);
