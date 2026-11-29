@@ -4053,9 +4053,10 @@ impl Drawer {
         // A queued frame would come out at the old scale.
         self.late_front = None;
         // Pixel shaders that read the pixel position take the scale as a
-        // pipeline constant.
+        // pipeline constant. The memo goes too, settled first so a kept
+        // entry's place in the eviction order counts the memo's draws.
+        self.settle_last_pipeline();
         self.pipelines.retain(|k, _| k.ps_param_gen.is_none());
-        self.last_pipeline = None;
         self.scale
     }
 
