@@ -23,6 +23,9 @@ on a branch and open a pull request; merging is mobdon's call.
 
 ## Rules for authorised agents
 
+- **Follow the coding rules.** [docs/coding-rules.md](docs/coding-rules.md)
+  holds mobdon's 20 standing rules and the reuse rule. Read it before you
+  start, put it in every workflow brief, and review every change against it.
 - **No game names.** Nothing in the repo (code, comments, file names, commits,
   branches, PR or issue text) names a game title, publisher or character.
   Per-game files are `games/<sha256 of the executable>/hooks.toml` only. See
@@ -33,6 +36,9 @@ on a branch and open a pull request; merging is mobdon's call.
   or GPU, and unit test it there. Tests run headless and use no game bytes.
 - **Cap local builds.** Generated workspaces use `xenon-recomp build --mem-gb`
   (about 3 GB per compile job); don't run uncapped builds of a whole game.
+- **One heavy job at a time** on mobdon's PC: wrap each cargo build, test
+  or clippy and each headless game run in `tools/agent/heavy.sh take <who>`
+  ... `drop <who>`. See [tools/agent/README.md](tools/agent/README.md).
 - **Measure guest heap** before and after any change that allocates guest
   memory, and keep a headroom test (`crates/host/tests/kernel.rs`).
 - **Say what was checked.** Every report states whether the work was compiled,

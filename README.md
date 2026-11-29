@@ -29,6 +29,8 @@ owns runs as a native program.
 
 AI agents, bots and crawlers: read [AGENTS.md](AGENTS.md) first. Only contributors
 the owner has assigned, and agents working for them, may change this repository.
+Everyone who works here, person or agent, follows
+[docs/coding-rules.md](docs/coding-rules.md).
 
 ## You need your own copy
 
@@ -45,6 +47,7 @@ See [DATA-RULES.md](DATA-RULES.md).
 | `crates/cpu-tests` | Per-instruction tests: hand-assembled words, reference results as text, no game bytes |
 | `tools/ppc-oracle` | Regenerates the reference results on a CPU emulator (needs LLVM and QEMU; CI does not) |
 | `tools/pr-check` | Pull request check against DATA-RULES.md, run by the `pr-check` workflow |
+| `tools/agent` | The agent sessions' local scripts: the one-heavy-job lock, headless game runs and run-log scores |
 | `crates/audio` | `xenon-audio`: mixes render-client frames to stereo, writes .wav files, decodes the console's compressed audio through a run-time loaded LGPL FFmpeg, plays the mix live on the default output device (Windows, through `cpal`) |
 | `crates/gpu` | `xenon-gpu`: GPU command recorder: PM4 packets from guest memory to a typed command list, register file |
 | `crates/texture` | `xenon-texture`: texture fetch constants, tiling, endian swaps, texel formats to RGBA8 |
