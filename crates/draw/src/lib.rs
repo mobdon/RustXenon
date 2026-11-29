@@ -9112,6 +9112,9 @@ impl Drawer {
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &bg, &[offset]);
         pass.dispatch_workgroups(params[2].div_ceil(8), params[3].div_ceil(8), 1);
+        // Kept textures decode from the copy: if staging flushed the batch,
+        // this one now writes it, so their decodes must go after it too.
+        self.resolve_pending = true;
         self.scaled_clock += 1;
         self.mirrors[i].scaled.push(Scaled {
             lo,
