@@ -845,30 +845,38 @@ type AfterSubmit = Box<dyn FnOnce() + Send>;
 /// one, or one still unfinished after [`watch::UNFINISHED`]. Asking for
 /// each submission's own index (not a work-done callback, which wgpu puts
 /// on the queue's latest submission of any thread) keeps the times exact
-/// to [`watch::LATE_LOOK`]. `before` is when the look before this one
-/// began, which saw the unfinished ones unfinished.
+/// to [`watch::LATE_LOOK`]. `before` is the time the look before this one
+/// returned (see [`watch::Ring::finished`]). Also returns this look's own
+/// such time: taken just before the poll that found the oldest submission
+/// unfinished, or before the check that found none open.
 fn stamp_finished(
     device: &wgpu::Device,
     ring: &Mutex<watch::Ring<wgpu::SubmissionIndex>>,
     before: Instant,
-) -> Vec<String> {
+) -> (Vec<String>, Instant) {
     let mut out = Vec::new();
-    while let Some((seq, index)) = ring.lock().ok().and_then(|r| r.oldest_unfinished()) {
+    let seen = loop {
+        // Before the check and the poll: what they find unfinished was
+        // unfinished then, however long they stall.
+        let asked = Instant::now();
+        let Some((seq, index)) = ring.lock().ok().and_then(|r| r.oldest_unfinished()) else {
+            break asked;
+        };
         let wait = wgpu::PollType::Wait {
             submission_index: Some(index),
             timeout: Some(Duration::ZERO),
         };
         if device.poll(wait).is_err() {
-            break;
+            break asked;
         }
-        let Ok(mut r) = ring.lock() else { break };
+        let Ok(mut r) = ring.lock() else { break asked };
         // Stamped after the poll: a stall inside it makes this finish late.
         out.extend(r.finished(seq, Instant::now(), before));
-    }
+    };
     if let Ok(mut r) = ring.lock() {
         out.extend(r.late(Instant::now()));
     }
-    out
+    (out, seen)
 }
 
 /// Takes each frame the drawer made on the GPU (see [`Drawer::present`]),
@@ -4093,9 +4101,8 @@ impl Drawer {
             .spawn(move || {
                 let mut before = Instant::now();
                 while let Some(ring) = ring.upgrade() {
-                    let now = Instant::now();
-                    let lines = stamp_finished(&device, &ring, before);
-                    before = now;
+                    let lines;
+                    (lines, before) = stamp_finished(&device, &ring, before);
                     // Not held while logging or asleep: the drawer may drop.
                     drop(ring);
                     for l in lines {

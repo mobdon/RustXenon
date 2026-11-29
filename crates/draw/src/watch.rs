@@ -33,8 +33,9 @@ struct Entry<I> {
     jobs: usize,
     buffers: usize,
     done: Option<Instant>,
-    /// For a finish seen late ([`LATE_LOOK`]): the look before, which saw
-    /// it unfinished, so it took at least until then.
+    /// For a finish seen late ([`LATE_LOOK`]): the last time it was known
+    /// unfinished (the look before, or its own submission if later), so
+    /// it took at least until then.
     seen_open: Option<Instant>,
     /// Reported as unfinished already.
     late: bool,
@@ -99,21 +100,23 @@ impl<I: Clone> Ring<I> {
     }
 
     /// Marks submission `seq`, and every one before it, seen finished at
-    /// `at` by a look after the one at `before`, which saw them unfinished.
-    /// Returns the report when one took the longest yet, from [`SLOW`] up.
-    /// A finish seen late ([`LATE_LOOK`]) counts only its lower bound, up to
-    /// `before`: the stall's time is no measure of the GPU, and would hide
-    /// later slow submissions below it.
+    /// `at`. `before` is a time the look before saw them unfinished (each
+    /// one submitted later was unfinished at its own submission). Returns
+    /// the report when one took the longest yet, from [`SLOW`] up. A finish
+    /// seen late ([`LATE_LOOK`]) counts only its lower bound, up to the last
+    /// time it was known unfinished: the stall's time is no measure of the
+    /// GPU, and would hide later slow submissions below it.
     pub(crate) fn finished(&mut self, seq: u64, at: Instant, before: Instant) -> Option<String> {
-        let late = at.saturating_duration_since(before) > LATE_LOOK;
         let mut slow = None;
         for e in self
             .entries
             .iter_mut()
             .filter(|e| e.seq <= seq && e.done.is_none())
         {
+            let open = before.max(e.at);
+            let late = at.saturating_duration_since(open) > LATE_LOOK;
             e.done = Some(at);
-            e.seen_open = late.then_some(before);
+            e.seen_open = late.then_some(open);
             let Some((took, _)) = e.took() else { continue };
             if took > self.longest {
                 self.longest = took;
@@ -232,6 +235,17 @@ mod tests {
                 "GPU submission 2 (1 batches, 1 command buffers) took at least 400 ms (seen late), the longest yet"
             )
         );
+    }
+
+    #[test]
+    fn one_submitted_after_the_look_before_is_timed_from_its_submission() {
+        let t0 = Instant::now();
+        let mut r = Ring::default();
+        // The look before was at t0; this one comes 105 ms later and finds
+        // a submission made 10 ms before it finished.
+        r.submitted((), t0 + 95 * MS, 1, 1);
+        r.finished(0, t0 + 105 * MS, t0);
+        assert!(r.dump(t0)[0].ends_with("took 10 ms"), "{:?}", r.dump(t0));
     }
 
     #[test]
