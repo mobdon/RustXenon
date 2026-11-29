@@ -7,6 +7,9 @@
 //! Offline: the stack starts, there is no link, and every socket call fails
 //! with "network down".
 //!
+//! Probe (`XENON_ONLINE=1`): as offline, but the link, address, sign-in and
+//! privileges read online, so a title's online menus can be traced.
+//!
 //! `XENON_NET_TRACE=1` logs the network, session and online user calls
 //! (see [`traced`]).
 
@@ -18,12 +21,17 @@ const WSAENETDOWN: u32 = 10050;
 
 /// `XNetGetEthernetLinkStatus`: no bits set means no cable.
 pub const LINK_NONE: u32 = 0;
+/// A cable at 100 Mbit/s, full duplex (active, 100, full-duplex bits).
+pub const LINK_UP: u32 = 0x01 | 0x02 | 0x08;
 /// `XNetGetConnectStatus` values.
 pub const CONNECT_IDLE: u32 = 0;
 pub const CONNECT_CONNECTED: u32 = 2;
 /// `XNetGetTitleXnAddr` values: still looking, or no address at all.
 pub const XNADDR_PENDING: u32 = 0;
 pub const XNADDR_NONE: u32 = 1;
+/// An address from DHCP, with a gateway, DNS and the online service
+/// (ethernet, DHCP, gateway, DNS and online bits).
+pub const XNADDR_ONLINE: u32 = 0x02 | 0x08 | 0x20 | 0x40 | 0x80;
 /// `XamUserGetSigninState` values.
 pub const SIGNED_IN_LOCALLY: u32 = 1;
 pub const SIGNED_IN_ONLINE: u32 = 2;
@@ -31,12 +39,29 @@ pub const SIGNED_IN_ONLINE: u32 = 2;
 /// How the title's network calls are answered, fixed for the run.
 ///
 /// A lobby mode (`Lobby { addr }`, a server that stands in for the online
-/// service) will be a second variant here, passed the same way from the
+/// service) will be a further variant here, passed the same way from the
 /// host config; it is left out until something answers for it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum NetMode {
     #[default]
     Offline,
+    /// `XENON_ONLINE=1`, for tracing only: a link, an online sign-in and
+    /// every privilege, so the title offers its online menus, while every
+    /// socket, secure-address, QoS and session call still fails. It shows
+    /// how far a title gets and what it asks for; it cannot play online.
+    Probe,
+}
+
+impl NetMode {
+    /// The mode `XENON_ONLINE` asks for: the probe only for exactly `1`,
+    /// so an empty or `0` value keeps the run offline.
+    pub fn from_env(online: Option<&std::ffi::OsStr>) -> Self {
+        if online.is_some_and(|v| v == "1") {
+            Self::Probe
+        } else {
+            Self::Offline
+        }
+    }
 }
 
 /// What one mode answers to the calls a title checks before going online.
@@ -71,6 +96,16 @@ pub const fn answers(mode: NetMode) -> Answers {
             // to retry, a refused privilege as "this player cannot play online".
             privileged: false,
             // Network down: a hard error, unlike "would block" or "in progress".
+            error: WSAENETDOWN,
+        },
+        NetMode::Probe => Answers {
+            link: LINK_UP,
+            // Idle: no peer is ever connected, as no socket opens.
+            connect: CONNECT_IDLE,
+            xnaddr: XNADDR_ONLINE,
+            signin: SIGNED_IN_ONLINE,
+            privileged: true,
+            // Still network down: nothing can be sent anywhere.
             error: WSAENETDOWN,
         },
     }
@@ -132,15 +167,23 @@ pub fn traced_buffer(rt: &Runtime, c: &mut Context, body: GuestFn, buf: Option<(
 /// Up to [`TRACE_BYTES`] of guest memory as hex, or why not: the address
 /// comes from the title and may point anywhere.
 fn peek(rt: &Runtime, p: u32, n: u32) -> String {
-    let n = n.min(TRACE_BYTES);
+    match guest_bytes(rt, p, n.min(TRACE_BYTES)) {
+        Some(b) => b.iter().map(|x| format!("{x:02x}")).collect(),
+        None => format!("unreadable {p:#x}"),
+    }
+}
+
+/// `n` bytes of guest memory at `p`, or `None` for a null, wrapping or
+/// unreadable range: `p` and `n` come from the title.
+pub(super) fn guest_bytes(rt: &Runtime, p: u32, n: u32) -> Option<Vec<u8>> {
     // `readable` answers true for any range when guarded memory is off, so
     // the wrap check stays: it keeps the trace from reading wrapped bytes.
     if p == 0 || p.checked_add(n).is_none() || !xenon_rt::guard::readable(p, n) {
-        return format!("unreadable {p:#x}");
+        return None;
     }
     let mut b = vec![0; n as usize];
     rt.mem.read_bytes(p, &mut b);
-    b.iter().map(|x| format!("{x:02x}")).collect()
+    Some(b)
 }
 
 /// Names for the results these calls give.
@@ -289,19 +332,44 @@ mod tests {
         assert_eq!(a.error, WSAENETDOWN);
     }
 
-    /// The default mode reports no link-less network with online answers
-    /// elsewhere, nor "pending" answers a title would poll. It checks only
-    /// the default: a lobby mode needs its own test when it is added.
     #[test]
-    fn default_mode_is_not_half_online() {
-        let mode = NetMode::default();
-        let a = answers(mode);
-        if a.link == LINK_NONE {
-            assert_ne!(a.signin, SIGNED_IN_ONLINE, "{mode:?}");
-            assert!(!a.privileged, "{mode:?}");
-            assert_ne!(a.connect, CONNECT_CONNECTED, "{mode:?}");
+    fn probe_is_online_but_sends_nothing() {
+        let a = answers(NetMode::Probe);
+        assert_ne!(a.link & 1, 0, "link active");
+        assert_ne!(a.xnaddr & 0x80, 0, "online address");
+        assert_eq!(a.signin, SIGNED_IN_ONLINE);
+        assert!(a.privileged);
+        assert_eq!(a.error, WSAENETDOWN);
+    }
+
+    /// No mode reports a link-less network with online answers elsewhere,
+    /// nor "pending" answers a title would poll. A lobby mode joins the list.
+    #[test]
+    fn no_mode_is_half_online() {
+        for mode in [NetMode::Offline, NetMode::Probe] {
+            let a = answers(mode);
+            if a.link == LINK_NONE {
+                assert_ne!(a.signin, SIGNED_IN_ONLINE, "{mode:?}");
+                assert!(!a.privileged, "{mode:?}");
+                assert_ne!(a.connect, CONNECT_CONNECTED, "{mode:?}");
+                assert_ne!(a.xnaddr & 0x80, 0x80, "{mode:?}");
+            }
+            assert_ne!(a.xnaddr, XNADDR_PENDING, "{mode:?}");
         }
-        assert_ne!(a.xnaddr, XNADDR_PENDING, "{mode:?}");
+        assert_eq!(NetMode::default(), NetMode::Offline);
+    }
+
+    #[test]
+    fn online_switch_is_on_only_for_one() {
+        use std::ffi::OsStr;
+        assert_eq!(NetMode::from_env(Some(OsStr::new("1"))), NetMode::Probe);
+        for v in [None, Some(""), Some("0"), Some("yes"), Some("11")] {
+            assert_eq!(
+                NetMode::from_env(v.map(OsStr::new)),
+                NetMode::Offline,
+                "{v:?}"
+            );
+        }
     }
 
     #[test]

@@ -16,6 +16,8 @@ use super::*;
 /// An offline profile id (the 0xE0 prefix marks a local profile).
 pub const XUID: u64 = 0xE000_0000_C0DE_0001;
 pub const NAME: &str = "Player";
+/// Sign-in information flag: the profile may use the online service.
+const INFO_ONLINE_ENABLED: u32 = 1;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 
@@ -77,7 +79,11 @@ pub fn xam_user_get_signin_info(rt: &Runtime, c: &mut Context) {
         return ret(c, 0x8007_0525);
     }
     rt.mem.write_u64(p, XUID);
-    rt.mem.write_u32(p + 0xC, net::now().signin);
+    let signin = net::now().signin;
+    if signin == net::SIGNED_IN_ONLINE {
+        rt.mem.write_u32(p + 8, INFO_ONLINE_ENABLED);
+    }
+    rt.mem.write_u32(p + 0xC, signin);
     write_cstr(rt, p + 0x18, NAME);
     ret(c, 0);
 }

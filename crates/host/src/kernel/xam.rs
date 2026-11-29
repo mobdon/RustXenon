@@ -511,8 +511,16 @@ pub fn x_msg_in_process_call(rt: &Runtime, c: &mut Context) {
 /// Presence context and property writes (app 0xFB, 0xB0006 and 0xB0007)
 /// are accepted and dropped; other requests are refused.
 pub fn x_msg_start_io_request(rt: &Runtime, c: &mut Context) {
+    use super::online::Message;
     let ov = arg(rt, c, 2);
-    if arg(rt, c, 0) == 0xFB && matches!(arg(rt, c, 1), 0xB_0006 | 0xB_0007) {
+    let msg = Message::from_number(arg(rt, c, 0), arg(rt, c, 1));
+    if k().net_trace {
+        trace_request(rt, c, msg);
+    }
+    if matches!(
+        msg,
+        Some(Message::UserSetContext | Message::UserSetProperty)
+    ) {
         return finish(rt, c, ov, ERROR_SUCCESS);
     }
     crate::log(&format!(
@@ -521,6 +529,31 @@ pub fn x_msg_start_io_request(rt: &Runtime, c: &mut Context) {
         arg(rt, c, 0)
     ));
     finish(rt, c, ov, ERROR_FUNCTION_FAILED);
+}
+/// Logs a session message with its record decoded: the raw call is in the
+/// `[net]` line, this one names the fields.
+/// Presence writes are left to the sampled `[net]` line: a title sends
+/// them every few frames.
+fn trace_request(rt: &Runtime, c: &Context, msg: Option<super::online::Message>) {
+    use super::online::Message;
+    let Some(m) = msg else { return };
+    if matches!(m, Message::UserSetContext | Message::UserSetProperty) {
+        return;
+    }
+    let rec = arg(rt, c, 3);
+    // Only the record's own size is read: the size argument is the title's.
+    let fields = match super::net::guest_bytes(rt, rec, m.record_size() as u32) {
+        Some(b) => match super::online::decode(m, &b) {
+            Ok(r) => format!("{r:x?}"),
+            Err(e) => format!("refused record: {e}"),
+        },
+        None => format!("record {rec:#x} unreadable"),
+    };
+    crate::log(&format!(
+        "[msg] {m:?} ({:#x}) from {:#010x}: {fields}",
+        m.number(),
+        c.lr as u32
+    ));
 }
 pub fn x_msg_start_io_request_ex(rt: &Runtime, c: &mut Context) {
     x_msg_start_io_request(rt, c);

@@ -27,6 +27,7 @@ pub mod input;
 pub mod memory;
 pub mod net;
 pub mod objects;
+pub mod online;
 pub mod profile;
 pub mod rtl;
 pub mod sound;

@@ -765,8 +765,8 @@ pub fn run(sha256: &str, regs: &[fn(&mut Runtime)]) -> ExitCode {
             game_dir: game.into(),
             data_dir: data,
             update_dir: arg_or("--update", &conf.update).map(PathBuf::from),
-            // The only mode so far; a lobby setting will be read here.
-            net: kernel::net::NetMode::Offline,
+            // A lobby setting will be read here too.
+            net: kernel::net::NetMode::from_env(std::env::var_os("XENON_ONLINE").as_deref()),
         },
     );
     vehicle::install(&mut rt, sha256);
