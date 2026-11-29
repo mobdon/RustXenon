@@ -1449,6 +1449,10 @@ struct Written {
     rows: u32,
     /// RB_SURFACE_INFO msaa_samples of that write (0 1x, 1 2x, 2 4x).
     msaa: u32,
+    /// The clock at the last write that used the target, by which the
+    /// target cap drops targets: a resolve's clear of the other formats on
+    /// its words ([`Drawer::clear_alias`]) writes them without a use.
+    age: u64,
 }
 
 /// Samples per pixel across and down for RB_SURFACE_INFO msaa_samples
@@ -6131,7 +6135,7 @@ impl Drawer {
         let mut by_age: Vec<(u64, RenderTargetKey)> = self
             .targets
             .keys()
-            .map(|&k| (self.written.get(&k).map_or(0, |w| w.stamp), k))
+            .map(|&k| (self.written.get(&k).map_or(0, |w| w.age), k))
             .collect();
         // Ties (a transfer shares its stamp) in a fixed order.
         by_age.sort_unstable_by_key(|&(stamp, k)| (stamp, k.base_tiles, k.pitch, k.format as u8));
@@ -6159,7 +6163,7 @@ impl Drawer {
     /// draw.
     fn stamp_written(&mut self, key: RenderTargetKey, rows: u32, msaa: u32) {
         let w = self.written.entry(key).or_default();
-        w.stamp = self.clock;
+        (w.stamp, w.age) = (self.clock, self.clock);
         w.rows = w.rows.max(rows);
         w.msaa = msaa;
     }
@@ -8805,6 +8809,28 @@ impl Drawer {
         Ok(())
     }
 
+    /// Clears colour target `k`, drawn with `msaa`, which is on the words of
+    /// a resolve's cleared target, to the clear `value` read in its own
+    /// format. Its words change but no draw uses it: it keeps its age, so it
+    /// can still leave under the target cap. Each such clear takes a pass of
+    /// its own (and the resolve's own clear another, when its pass was open).
+    fn clear_alias(
+        &mut self,
+        (k, msaa): (RenderTargetKey, u32),
+        rect: resolve::Rect,
+        value: u64,
+        report: &mut Report,
+    ) -> Result<(), Skip> {
+        let age = self.written.get(&k).map_or(0, |w| w.age);
+        let color = formats::clear_color(k.format, value);
+        let with = ([Some(k), None, None, None], None);
+        self.clear((k, msaa), rect, color, 0.0, 0, with, report)?;
+        if let Some(w) = self.written.get_mut(&k) {
+            w.age = age;
+        }
+        Ok(())
+    }
+
     /// Performs a resolve: copy, then the colour and depth clears (also when
     /// the copy is unsupported); the colour clear reaches the targets of
     /// other formats on its words too. Ok(false) when the rectangle is empty.
@@ -8880,10 +8906,8 @@ impl Drawer {
                 .map(|&k| (k, self.written.get(&k).map_or(0, |w| w.msaa)))
                 .filter(|&other| shares_words(cleared, other))
                 .collect();
-            for (k, msaa) in aliases {
-                let color = formats::clear_color(k.format, value);
-                let with = ([Some(k), None, None, None], None);
-                self.clear((k, msaa), rect, color, 0.0, 0, with, report)?;
+            for alias in aliases {
+                self.clear_alias(alias, rect, value, report)?;
             }
             self.clear(
                 cleared,
@@ -10854,6 +10878,38 @@ mod tests {
             "{m}"
         );
         assert_eq!(report.warnings.len(), 1, "{report:?}");
+    }
+
+    /// A resolve's clear of another format on its words is no use of that
+    /// target: it keeps its age and still leaves first under the cap.
+    #[test]
+    fn an_alias_clear_keeps_the_target_age() {
+        let Some(mut d) = gpu() else { return };
+        let at = |base_tiles, format| RenderTargetKey {
+            base_tiles,
+            pitch: 64,
+            format,
+        };
+        let (alias, newer) = (at(0, TargetFormat::Float7e3), at(100, TargetFormat::Rgba8));
+        let mut report = Report::default();
+        for k in [alias, newer] {
+            d.target(k, 64, 0, &mut report).unwrap();
+            d.mark_written(k, 64, 0);
+        }
+        let rect = resolve::Rect {
+            x0: 0,
+            y0: 0,
+            x1: 64,
+            y1: 64,
+        };
+        d.clear_alias((alias, 0), rect, 0, &mut report).unwrap();
+        assert!(report.unsupported.is_empty(), "{report:?}");
+        assert_eq!(d.written[&alias].stamp, d.clock, "its words are newest");
+        // 1 MB at scale 1: the alias (8 bytes a pixel, 64 x 2048) and the
+        // newer target (4 bytes a pixel) do not both fit.
+        d.target_cap = (1 << 20) * u64::from(d.scale() * d.scale());
+        d.drop_targets(&mut report);
+        assert_eq!(d.render_targets(), [newer]);
     }
 
     #[test]
