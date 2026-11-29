@@ -6,10 +6,11 @@
 mod common;
 
 use common::*;
-use xenon_draw::{RenderTargetKey, TargetFormat};
+use xenon_draw::{Drawer, RenderTargetKey, TargetFormat};
 use xenon_gpu::regs::*;
 use xenon_gpu::SliceMemory;
 
+const PRIM_TRI_LIST: u32 = 4;
 const PRIM_RECT_LIST: u32 = 8;
 const PRIM_QUAD_LIST: u32 = 13;
 const PAINT: u32 = VERTS;
@@ -748,8 +749,14 @@ const FLOAT32_AS_HALF: FloatCase = FloatCase {
 };
 
 impl FloatCase {
+    /// A drawer at scale 1: these cases check the float and depth decodes
+    /// bit for bit against the guest path, which a scale above 1 no longer
+    /// matches (the kept path samples the drawn pixels there, see
+    /// `sampled_resolve_has_the_drawn_pixels_at_the_scale`; their mean
+    /// rounds otherwise, and depth resolves take one of them).
     fn drawer(&self) -> Option<TestDrawer> {
         let mut d = drawer()?;
+        d.set_scale(1);
         if !self.float32 {
             d.disable_float32_textures();
         }
@@ -1010,7 +1017,7 @@ fn cpu_write_beside_a_kept_tile_keeps_the_resolve() {
 fn float_resolve_is_kept_for_the_next_replay() {
     for (case, bytes) in [(&HALF4, 8), (&FLOAT32, 4)] {
         let f = fetch(case.fetch_format, 2, IDENTITY);
-        let Some(mut d) = drawer() else { return };
+        let Some(mut d) = case.drawer() else { return };
         let mut mem = memory();
         vertices(&mut mem);
         let mut s = Stream::default();
@@ -1554,4 +1561,181 @@ fn unaligned_kept_resolves_merge_on_the_gpu() {
     for skip in [false, true] {
         merged_resolves_match(DEST + 0x100, DEST, skip);
     }
+}
+
+/// Where [`scaled_samples`] resolves the sampled copy.
+const DEST2: u32 = DEST + 0x1_0000;
+
+/// The frames of sharp front buffers at DEST then DEST2 after `s` (whose
+/// draws and resolves come first): two swaps, then one more for the late
+/// frame at a scale above 1.
+fn frames_of(d: &mut Drawer, s: &mut Stream, mem: &mut SliceMemory) -> [xenon_draw::Frame; 2] {
+    s.swap_at(DEST, W, H);
+    let mut frames = run(d, s, mem).frames;
+    for _ in 0..2 {
+        let mut swap = Stream::default();
+        swap.swap_at(DEST2, W, H);
+        frames.extend(run(d, &swap, mem).frames);
+    }
+    // At scale 1 the frames are not late: DEST, DEST2, DEST2.
+    frames.truncate(2);
+    frames.try_into().expect("two frames")
+}
+
+/// The gradient with a red triangle over it, its edge across guest pixels;
+/// resolved by `resolve_bands` to DEST, sampled texel for texel into OUT,
+/// and OUT resolved to DEST2. Returns the frames of DEST and DEST2.
+fn scaled_samples(
+    resolve_bands: impl Fn(&mut Stream, &mut SliceMemory),
+) -> Option<[xenon_draw::Frame; 2]> {
+    const TRI: u32 = VERTS + 0x400;
+    let mut d = drawer()?;
+    d.sharp_front = true;
+    let mut mem = memory();
+    vertices(&mut mem);
+    let red = [255, 0, 0, 255];
+    mem.write_words(
+        TRI,
+        &color_verts(&[
+            (0.0, 0.0, 0.0, red),
+            (W as f32, 0.0, 0.0, red),
+            (0.0, 0.75 * H as f32, 0.0, red),
+        ]),
+    );
+    let mut s = Stream::default();
+    paint(s.setup())
+        .vertex_fetch(0, TRI, 12)
+        .draw_auto(PRIM_TRI_LIST, 3);
+    resolve_bands(&mut s, &mut mem);
+    sample(&mut s, fetch(6, 2, IDENTITY));
+    s.regs(RB_COLOR_INFO, &[OUT.base_tiles]);
+    resolve_to(&mut s, &mut mem, W, H, DEST2);
+    s.regs(RB_COLOR_INFO, &[COLOR_BASE]);
+    Some(frames_of(&mut d, &mut s, &mut mem))
+}
+
+/// Whether some 2x2 block of host pixels in rows `y0..y1` of a frame at
+/// scale 2 is not one colour: drawn detail, not guest pixels stretched.
+fn has_detail(f: &xenon_draw::Frame, y0: u32, y1: u32) -> bool {
+    (y0 / 2..y1 / 2).any(|y| {
+        (0..f.width / 2).any(|x| {
+            let p = |i, j| px(&f.rgba8, f.width, 2 * x + i, 2 * y + j);
+            [p(1, 0), p(0, 1), p(1, 1)].iter().any(|&q| q != p(0, 0))
+        })
+    })
+}
+
+/// At a scale above 1 a draw that samples a resolve texel for texel draws
+/// the host pixels the resolve read, not their mean: shown as a sharp
+/// front buffer, the sampled copy is the drawn one pixel for pixel. The
+/// guest-size resolve stretched gives each 2x2 block one colour along the
+/// edge instead.
+#[test]
+fn sampled_resolve_has_the_drawn_pixels_at_the_scale() {
+    let Some([drawn, sampled]) = scaled_samples(|s, mem| resolve(s, mem, W, H)) else {
+        return;
+    };
+    let s = drawn.width / W;
+    assert_eq!((sampled.width, sampled.height), (s * W, s * H));
+    assert!(
+        drawn.rgba8 == sampled.rgba8,
+        "sampled copy differs at scale {s}"
+    );
+    if s == 2 {
+        assert!(has_detail(&sampled, 0, sampled.height));
+    }
+}
+
+/// The same for a texture resolved as two bands of a tiled frame, the
+/// second 32 rows on at its own destination address: both halves sampled
+/// from the drawn pixels (here the same top 32 rows twice, as drawn and
+/// shown whole by the first test).
+#[test]
+fn sampled_resolve_bands_have_the_drawn_pixels_at_the_scale() {
+    let Some([drawn, _]) = scaled_samples(|s, mem| resolve(s, mem, W, H)) else {
+        return;
+    };
+    let Some([_, sampled]) = scaled_samples(|s, mem| {
+        // The window scissor bounds the resolved rows.
+        s.regs(PA_SC_WINDOW_SCISSOR_TL, &[1 << 31, W | (32 << 16)]);
+        resolve_to(s, mem, W, 32, DEST);
+        resolve_to(s, mem, W, 32, DEST + W * 32 * 4);
+        s.regs(PA_SC_WINDOW_SCISSOR_TL, &[1 << 31, W | (H << 16)]);
+    }) else {
+        return;
+    };
+    let s = drawn.width / W;
+    // Bytes of host rows 0..32 of the guest at the scale.
+    let half = (s * W * 4 * s * 32) as usize;
+    let top = &drawn.rgba8[..half];
+    assert!(
+        sampled.rgba8[..half] == *top,
+        "top band differs at scale {s}"
+    );
+    assert!(
+        sampled.rgba8[half..] == *top,
+        "bottom band differs at scale {s}"
+    );
+    if s == 2 {
+        assert!(has_detail(&sampled, 0, 64) && has_detail(&sampled, 64, 128));
+    }
+}
+
+/// Rows no scaled copy holds (written by the CPU here) are sampled as the
+/// guest texels, each shown `s` x `s`, beside a band that has its copy.
+#[test]
+fn sampled_resolve_rows_without_a_copy_are_the_guest_texels() {
+    let Some([drawn, _]) = scaled_samples(|s, mem| resolve(s, mem, W, H)) else {
+        return;
+    };
+    let Some([_, sampled]) = scaled_samples(|s, mem| {
+        mem.write_words(DEST + W * 32 * 4, &vec![0x4080_C0FF; (W * 32) as usize]);
+        s.regs(PA_SC_WINDOW_SCISSOR_TL, &[1 << 31, W | (32 << 16)]);
+        resolve_to(s, mem, W, 32, DEST);
+        s.regs(PA_SC_WINDOW_SCISSOR_TL, &[1 << 31, W | (H << 16)]);
+    }) else {
+        return;
+    };
+    let s = drawn.width / W;
+    let half = (s * W * 4 * s * 32) as usize;
+    assert!(
+        sampled.rgba8[..half] == drawn.rgba8[..half],
+        "top band differs at scale {s}"
+    );
+    let bottom = &sampled.rgba8[half..];
+    assert!(
+        bottom.chunks(4).all(|p| p == &bottom[..4]),
+        "bottom rows not the guest texel"
+    );
+    assert_ne!(bottom[..4], [0; 4]);
+}
+
+/// The same with the rows no copy holds above the band: the top rows
+/// (written by the CPU) are the guest texels, each shown `s` x `s`, and
+/// the band below them, resolved 32 rows on, has the drawn pixels.
+#[test]
+fn sampled_resolve_rows_without_a_copy_above_a_band() {
+    let Some([drawn, _]) = scaled_samples(|s, mem| resolve(s, mem, W, H)) else {
+        return;
+    };
+    let Some([_, sampled]) = scaled_samples(|s, mem| {
+        mem.write_words(DEST, &vec![0x4080_C0FF; (W * 32) as usize]);
+        s.regs(PA_SC_WINDOW_SCISSOR_TL, &[1 << 31, W | (32 << 16)]);
+        resolve_to(s, mem, W, 32, DEST + W * 32 * 4);
+        s.regs(PA_SC_WINDOW_SCISSOR_TL, &[1 << 31, W | (H << 16)]);
+    }) else {
+        return;
+    };
+    let s = drawn.width / W;
+    let half = (s * W * 4 * s * 32) as usize;
+    let top = &sampled.rgba8[..half];
+    assert!(
+        top.chunks(4).all(|p| p == &top[..4]),
+        "top rows not the guest texel"
+    );
+    assert_ne!(top[..4], [0; 4]);
+    assert!(
+        sampled.rgba8[half..] == drawn.rgba8[..half],
+        "bottom band differs at scale {s}"
+    );
 }
