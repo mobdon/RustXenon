@@ -7,13 +7,14 @@
 //! 2. generated code (never in git; written locally from the player's own files),
 //! 3. hooks and the host (`xenon-host`).
 //!
-//! Contents: guest CPU state, big-endian guest memory, the call choke point,
+//! Contents: guest CPU state (and `cr`, the condition register helpers), big-endian guest memory, the call choke point,
 //! and the helpers that translated instructions call (`ops` for integer,
 //! `fpu` for scalar floating point, `vmx` for the vector unit), plus
 //! concurrent guest threads (`Runtime::spawn`) and the host objects behind
 //! guest locks, events and semaphores (`sync`).
 
 pub mod cpu;
+pub mod cr;
 pub mod fpu;
 pub mod guard;
 pub mod mem;

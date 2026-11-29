@@ -124,62 +124,43 @@ impl Context {
     /// Reads condition register field `n` (0..8) as its 4-bit value (LT, GT, EQ, SO).
     #[inline]
     pub fn cr_field(&self, n: usize) -> u32 {
-        debug_assert!(n < 8);
-        (self.cr >> (28 - 4 * n)) & 0xF
+        crate::cr::field(self.cr, n)
     }
 
     /// Writes condition register field `n` (0..8).
     #[inline]
     pub fn set_cr_field(&mut self, n: usize, value: u32) {
-        debug_assert!(n < 8);
-        let shift = 28 - 4 * n;
-        self.cr = (self.cr & !(0xF << shift)) | ((value & 0xF) << shift);
+        self.cr = crate::cr::set_field(self.cr, n, value);
     }
 
     /// Condition register bit `i` (0 = most significant, as PowerPC numbers them).
     #[inline]
     pub fn bit(&self, i: u32) -> bool {
-        self.cr >> (31 - i) & 1 != 0
+        crate::cr::bit(self.cr, i)
     }
 
     #[inline]
     pub fn set_bit(&mut self, i: u32, b: bool) {
-        let m = 1u32 << (31 - i);
-        self.cr = if b { self.cr | m } else { self.cr & !m };
+        self.cr = crate::cr::set_bit(self.cr, i, b);
     }
 
     /// Signed comparison into field `n`, with the summary-overflow copy.
     #[inline]
     pub fn cmp_s(&mut self, n: usize, a: i64, b: i64) {
-        let v = if a < b {
-            LT
-        } else if a > b {
-            GT
-        } else {
-            EQ
-        };
-        self.set_cr_field(n, v | self.so as u32);
+        self.cr = crate::cr::cmp_s(self.cr, self.so, n, a, b);
     }
 
     /// Unsigned comparison into field `n`.
     #[inline]
     pub fn cmp_u(&mut self, n: usize, a: u64, b: u64) {
-        let v = if a < b {
-            LT
-        } else if a > b {
-            GT
-        } else {
-            EQ
-        };
-        self.set_cr_field(n, v | self.so as u32);
+        self.cr = crate::cr::cmp_u(self.cr, self.so, n, a, b);
     }
 
     /// Record form: CR0 from the low 32 bits of the result compared with
-    /// zero, as titles expect (a C runtime stream count stored as -1 and
-    /// reloaded zero-extended must still test negative after `addic.`).
+    /// zero ([`crate::cr::rec`]).
     #[inline]
     pub fn rec(&mut self, v: u64) {
-        self.cmp_s(0, v as i32 as i64, 0);
+        self.cr = crate::cr::rec(self.cr, self.so, v);
     }
 
     /// XER as the 32-bit register `mfxer` reads.
@@ -206,13 +187,7 @@ impl Context {
 
     /// `mtcrf`: replaces the fields selected by `mask` (bit 7 = field 0).
     pub fn mtcrf(&mut self, mask: u32, v: u32) {
-        let mut m = 0u32;
-        for i in 0..8 {
-            if mask >> (7 - i) & 1 != 0 {
-                m |= 0xF << (28 - 4 * i);
-            }
-        }
-        self.cr = (self.cr & !m) | (v & m);
+        self.cr = crate::cr::mtcrf(self.cr, mask, v);
     }
 }
 
