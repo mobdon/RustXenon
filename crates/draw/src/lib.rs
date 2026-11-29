@@ -2182,9 +2182,11 @@ impl Drop for Drawer {
 
 /// Draws recorded into one command encoder, in one render pass while the
 /// render targets stay the same, and the resolves, resolve clears and EDRAM
-/// transfers between them: resolve clears in the draws' pass when it holds
-/// their target, transfers in a pass of their own, consecutive dispatches
-/// (resolves, their scaled copies, decodes) in one compute pass. Submitted by [`Drawer::flush`] before anything that reads
+/// transfers between them: draws to fewer targets in the open pass when it
+/// holds theirs too ([`Drawer::superset_passes`]), resolve clears in the
+/// draws' pass when it holds their target, transfers in a pass of their
+/// own, consecutive dispatches (resolves, their scaled copies, decodes) in
+/// one compute pass. Submitted by [`Drawer::flush`] before anything that reads
 /// the targets outside the batch (write-backs, readbacks) and at the end of
 /// a replay.
 struct Batch {
@@ -7608,6 +7610,9 @@ impl Drawer {
         // follow one to the same targets).
         let pass_key = (color, depth_key);
         let open = self.open_render_key();
+        // Or the open pass holds them and more (see `covers`): the draw is
+        // recorded there once its widened pipeline is made, and until then
+        // gets its textures below and a pass of its own.
         let current = open
             .is_some_and(|o| o == pass_key || (self.superset_passes && covers(&o, &pass_key)))
             && (color.iter().flatten().chain(&depth_key))
