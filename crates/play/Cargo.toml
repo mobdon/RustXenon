@@ -1,6 +1,6 @@
 [package]
 name = "xenon-play"
-description = "The double-click launcher: lists built games, starts one and waits for it. The list, recent file, command line, settings and screen drawing are headless."
+description = "The double-click launcher: lists built games, starts one and waits for it, and lists the mods folder. The list, recent file, command line, settings and screen drawing are headless."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -23,7 +23,7 @@ xenon-input = { path = "../input" }
 xenon-window = { path = "../window" }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Com", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_Shell_Common"] }
 
 [build-dependencies]
 xenon-icon = { path = "../icon" }

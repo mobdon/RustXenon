@@ -13,8 +13,8 @@
 //! details, notes: every frame). [`render`] does both. The rusted thumbnail
 //! tiles the overlay draws are made once per size and kept.
 
-use crate::settings::{Settings, FIELDS};
-use crate::{font, Game};
+use crate::settings::{Kind, Settings, FIELDS};
+use crate::{font, Game, Mod, MODS_DIR};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
@@ -27,12 +27,15 @@ pub const BOARD_H: f32 = 720.0;
 pub const ROWS: usize = 7;
 
 /// The pages, in blade order from left to right.
-pub const PAGES: [Page; 2] = [Page::Games, Page::Settings];
+pub const PAGES: [Page; 3] = [Page::Games, Page::Mods, Page::Settings];
 
+/// A page; `page as usize` indexes per-page state, so it stays below
+/// `PAGES.len()`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
     Games,
     Settings,
+    Mods,
 }
 
 impl Page {
@@ -41,6 +44,7 @@ impl Page {
         match self {
             Page::Games => "games",
             Page::Settings => "settings",
+            Page::Mods => "mods",
         }
     }
 }
@@ -49,6 +53,7 @@ impl Page {
 pub struct View<'a> {
     pub page: Page,
     pub games: &'a [Game],
+    pub mods: &'a [Mod],
     pub settings: &'a Settings,
     /// Selected row of the page's list.
     pub sel: usize,
@@ -70,7 +75,8 @@ pub enum Hit {
     Tab(Page),
     /// A list row, counted from the first row shown.
     Row(usize),
-    /// The Games page's prompt box under the details (start, or look again).
+    /// The prompt box under the details on the Games page (start, or look
+    /// again) and the Mods page (open the folder).
     Info,
     /// A settings row's `<` (-1) or `>` (+1) arrow.
     Step(usize, i32),
@@ -231,7 +237,7 @@ pub fn hit(w: usize, h: usize, page: Page, x: f32, y: f32) -> Option<Hit> {
             return Some(Hit::Tab(p));
         }
     }
-    if page == Page::Games && inside(info_rect(&l)) {
+    if page != Page::Settings && inside(info_rect(&l)) {
         return Some(Hit::Info);
     }
     if let Some(i) = hint_rects(page).into_iter().position(inside) {
@@ -997,10 +1003,10 @@ fn hints(
     [(f32, &'static str, u32, &'static str, &'static str); 3],
     f32,
 ) {
-    let first = if page == Page::Games {
-        "Start"
-    } else {
-        "Change"
+    let first = match page {
+        Page::Games => "Start",
+        Page::Mods => "Open",
+        Page::Settings => "Change",
     };
     let mut hints = [
         (0.0, "Y", 0xf0b428, "Refresh", "F5"),
@@ -1127,6 +1133,7 @@ pub fn backdrop(w: usize, h: usize, page: Page) -> Vec<u32> {
     let title = match page {
         Page::Games => "Select a Game",
         Page::Settings => "Player Settings",
+        Page::Mods => "Mods",
     };
     let (tx, ty) = (l.bx + PAD + 4.0, BLADE_Y + 30.0);
     // White on the sheen needs a deep green edge and drop to stand out.
@@ -1278,6 +1285,17 @@ fn rows(v: &View) -> Vec<Row> {
                 seed: seed_of(&g.title),
             })
             .collect(),
+        Page::Mods => v
+            .mods
+            .iter()
+            .map(|m| Row {
+                title: m.name.clone(),
+                sub: if m.folder { "folder" } else { "file" }.into(),
+                tag: None,
+                tile: initials(&m.name),
+                seed: seed_of(&m.name),
+            })
+            .collect(),
         Page::Settings => FIELDS
             .iter()
             .enumerate()
@@ -1336,13 +1354,18 @@ pub fn overlay(px: &mut [u32], w: usize, h: usize, v: &View, t: f32) {
             if v.games.len() == 1 { "" } else { "s" }
         ),
         Page::Settings => "player defaults".into(),
+        Page::Mods => format!(
+            "{} mod{}",
+            v.mods.len(),
+            if v.mods.len() == 1 { "" } else { "s" }
+        ),
     };
     let cx = l.bx + l.bw - PAD - text_w(2.4, &count);
     cv.text_sh(cx, BLADE_Y + 44.0, 2.4, WHITE, &count);
 
     let rows = rows(v);
     if rows.is_empty() {
-        empty(&mut cv, &l, v.home);
+        empty(&mut cv, &l, v.page, v.home);
     }
     for (i, row) in rows.iter().enumerate().skip(v.scroll).take(ROWS) {
         let r = row_rect(&l, i - v.scroll);
@@ -1392,7 +1415,7 @@ pub fn overlay(px: &mut [u32], w: usize, h: usize, v: &View, t: f32) {
             }
         };
         match v.page {
-            Page::Games => {
+            Page::Games | Page::Mods => {
                 let tag_w = row
                     .tag
                     .map_or(0.0, |(label, ..)| pill_w(22.0, label) + 16.0);
@@ -1416,18 +1439,19 @@ pub fn overlay(px: &mut [u32], w: usize, h: usize, v: &View, t: f32) {
                 // between them.
                 let (down, up) = arrow_rects(&l, i - v.scroll);
                 let ax = |r: Rect| r.0 + 12.0;
-                text(&mut cv, ax(down), y + 17.0, 3.0, tc, "<");
-                text(&mut cv, ax(up), y + 17.0, 3.0, tc, ">");
                 let val = setting(v, i);
-                let mid = (ax(down) + ax(up) + text_w(3.0, ">")) / 2.0;
-                text(
-                    &mut cv,
-                    mid - text_w(3.0, &val) / 2.0,
-                    y + 17.0,
-                    3.0,
-                    tc,
-                    &val,
-                );
+                let end = ax(up) + text_w(3.0, ">");
+                if matches!(FIELDS[i].kind, Kind::Folder(_)) {
+                    // No arrows: the whole row opens the folder picker.
+                    let val = head(&val, 3.0, end - ax(down));
+                    text(&mut cv, end - text_w(3.0, &val), y + 17.0, 3.0, tc, &val);
+                } else {
+                    text(&mut cv, ax(down), y + 17.0, 3.0, tc, "<");
+                    text(&mut cv, ax(up), y + 17.0, 3.0, tc, ">");
+                    let mid = (ax(down) + end) / 2.0;
+                    let x = mid - text_w(3.0, &val) / 2.0;
+                    text(&mut cv, x, y + 17.0, 3.0, tc, &val);
+                }
             }
         }
     }
@@ -1463,16 +1487,23 @@ pub fn overlay(px: &mut [u32], w: usize, h: usize, v: &View, t: f32) {
     }
 }
 
-fn empty(cv: &mut Cv, l: &Lay, home: &Path) {
+/// The list's place when it has no rows: what goes there, and where.
+fn empty(cv: &mut Cv, l: &Lay, page: Page, home: &Path) {
     let (x, y0, w, h) = (l.list_x, LIST_Y, l.list_w, ROWS as f32 * ROW_H - ROW_GAP);
     cv.fill((x, y0, w, h), 14.0, BLACK, 0.22);
     let (x, mut y) = (x + 26.0, y0 + 26.0);
-    cv.text_glow(x, y, 4.4, GREEN_HI, "No games yet", 8.0, 0.5);
-    cv.text_sh(x, y, 4.4, WHITE, "No games yet");
+    let mods = page == Page::Mods;
+    let big = if mods { "No mods yet" } else { "No games yet" };
+    cv.text_glow(x, y, 4.4, GREEN_HI, big, 8.0, 0.5);
+    cv.text_sh(x, y, 4.4, WHITE, big);
     y += 58.0;
-    let games = home.join("games");
-    let path = tail(&format!("{}\\<sha256>\\", games.display()), 2.0, w - 52.0);
-    let lines = [
+    let path = if mods {
+        format!("{}\\", home.join(MODS_DIR).display())
+    } else {
+        format!("{}\\<sha256>\\", home.join("games").display())
+    };
+    let path = tail(&path, 2.0, w - 52.0);
+    let game_lines = [
         ("Put each built game folder in:", WHITE),
         (&*path, GREEN_HI),
         ("", WHITE),
@@ -1483,7 +1514,18 @@ fn empty(cv: &mut Cv, l: &Lay, home: &Path) {
         ("", WHITE),
         ("Press Y (F5 on a keyboard) to look again.", SUB),
     ];
-    for (s, c) in lines {
+    let mod_lines = [
+        ("Put each mod in its own folder in:", WHITE),
+        (&*path, GREEN_HI),
+        ("", WHITE),
+        ("Games do not load mods yet: this is", WHITE),
+        ("where they will come from.", WHITE),
+        ("", WHITE),
+        ("Press A (Enter) to open the folder.", SUB),
+        ("Press Y (F5 on a keyboard) to look again.", SUB),
+    ];
+    let lines: &[(&str, u32)] = if mods { &mod_lines } else { &game_lines };
+    for &(s, c) in lines {
         cv.text_sh(x, y, 2.0, c, s);
         y += 26.0;
     }
@@ -1538,6 +1580,27 @@ fn details(cv: &mut Cv, l: &Lay, v: &View, pulse: f32) {
                 cv.text_sh(x, y, 3.0, WHITE, "Nothing selected");
             }
         },
+        Page::Mods => {
+            let dir = v.home.join(MODS_DIR);
+            match v.mods.get(v.sel) {
+                Some(m) => {
+                    preview(cv, &initials(&m.name));
+                    for s in wrap(&m.name, 3.0, iw, 2) {
+                        cv.text_sh(x, y, 3.0, WHITE, &s);
+                        y += 28.0;
+                    }
+                    y += 4.0;
+                    let kind = if m.folder { "Folder" } else { "File" };
+                    pair(cv, &mut y, kind, &dir.join(&m.name).to_string_lossy());
+                }
+                None => {
+                    preview(cv, "?");
+                    cv.text_sh(x, y, 3.0, WHITE, "Mods folder");
+                    y += 32.0;
+                    pair(cv, &mut y, "Folder", &dir.to_string_lossy());
+                }
+            }
+        }
         Page::Settings => {
             let i = v.sel.min(FIELDS.len() - 1);
             let f = &FIELDS[i];
@@ -1558,6 +1621,11 @@ fn details(cv: &mut Cv, l: &Lay, v: &View, pulse: f32) {
             for (s, c) in lines {
                 cv.text_sh(x, y, 2.0, c, &s);
                 y += 22.0;
+            }
+            if matches!(f.kind, Kind::Folder(_)) && v.settings_err.is_none() {
+                y += 8.0;
+                let path = v.settings.folder(i).unwrap_or("Not set");
+                pair(cv, &mut y, "Folder", path);
             }
         }
     }
@@ -1598,6 +1666,11 @@ fn details(cv: &mut Cv, l: &Lay, v: &View, pulse: f32) {
         cv.text(ix + 42.0, iy + 21.0, 2.0, GREEN_HI, "Look again");
         let kx = ix + 42.0 + text_w(2.0, "Look again") + 14.0;
         cv.text(kx, iy + 22.0, 1.8, DIM, "or F5");
+    } else if v.page == Page::Mods {
+        cv.button(ix + 15.0, iy + INFO_H / 2.0, 15.0, GREEN, "A");
+        cv.text(ix + 42.0, iy + 18.0, 3.0, GREEN_HI, "Open folder");
+        let kx = ix + 42.0 + text_w(3.0, "Open folder") + 14.0;
+        cv.text(kx, iy + 22.0, 1.8, DIM, "or Enter");
     } else {
         // The label stays; the path loses its start if it is long.
         let label = "Saved in ";
@@ -1640,6 +1713,7 @@ mod tests {
         View {
             page: Page::Games,
             games,
+            mods: &[],
             settings: s,
             sel: 0,
             scroll: 0,
@@ -1663,25 +1737,51 @@ mod tests {
         vec![g; 9]
     }
 
+    fn mods() -> Vec<Mod> {
+        (0..9)
+            .map(|i| Mod {
+                name: format!("Mod {i}"),
+                folder: i % 2 == 0,
+            })
+            .collect()
+    }
+
     #[test]
     fn renders_any_size() {
-        let s = Settings::default();
+        let mut s = Settings::default();
+        // The folder setting set, with a long path, on its own row.
+        let folder = FIELDS
+            .iter()
+            .position(|f| matches!(f.kind, Kind::Folder(_)))
+            .unwrap();
+        s.set_folder(folder, &format!("D:\\{}", "very long ".repeat(20)));
         let games = games();
+        let mods = mods();
         for (w, h) in [(1280, 720), (333, 777), (1, 1), (64, 16), (800, 600)] {
             let mut px = vec![0; w * h];
             let mut v = view(&games, &s);
+            v.mods = &mods;
             v.scroll = 2;
             v.sel = 3;
             v.running = Some(&games[0]);
             render(&mut px, w, h, &v, 0.3);
+            v.page = Page::Mods;
+            render(&mut px, w, h, &v, 0.3);
+            v.page = Page::Settings;
+            v.sel = folder;
+            render(&mut px, w, h, &v, 0.3);
+            v.sel = 3;
             v.settings_err = Some("TOML parse error at line 3, column 10: invalid string");
             v.page = Page::Settings;
             render(&mut px, w, h, &v, 0.3);
             v.settings_err = None;
             v.games = &[];
+            v.mods = &[];
             v.page = Page::Settings;
             render(&mut px, w, h, &v, 0.0);
             v.page = Page::Games;
+            render(&mut px, w, h, &v, 0.0);
+            v.page = Page::Mods;
             render(&mut px, w, h, &v, 0.0);
         }
         // Deterministic, and not blank.
@@ -1744,7 +1844,7 @@ mod tests {
                 }
                 assert_eq!(at(M + 40.0, FOOT_Y + FOOT_H / 2.0), None);
                 let (x, y, iw, ih) = info_rect(&l);
-                let info = (page == Page::Games).then_some(Hit::Info);
+                let info = (page != Page::Settings).then_some(Hit::Info);
                 assert_eq!(at(x + iw / 2.0, y + ih / 2.0), info);
                 assert_eq!(at(x + 3.0, y + ih - 3.0), info);
                 assert_eq!(at(l.bx + PAD + 10.0, BLADE_Y + 40.0), None);
@@ -1762,8 +1862,10 @@ mod tests {
         let games = games();
         let (w, h) = (1280, 720);
         let px_at = |px: &[u32], x: f32, y: f32| rgb(px[y as usize * w + x as usize]);
-        for (page, sel) in [(Page::Games, 2), (Page::Settings, 4)] {
+        let mods = mods();
+        for (page, sel) in [(Page::Games, 2), (Page::Mods, 5), (Page::Settings, 4)] {
             let mut v = view(&games, &s);
+            v.mods = &mods;
             v.page = page;
             v.sel = sel;
             v.note = None;
@@ -1818,6 +1920,23 @@ mod tests {
         assert_eq!(setting(&v, 0), "1280");
         v.settings_err = Some("broken");
         assert_eq!(setting(&v, 0), "?");
+    }
+
+    /// The Mods page lists the folder's entries and offers to open it.
+    #[test]
+    fn mods_page() {
+        let s = Settings::default();
+        let mods = mods();
+        let mut v = view(&[], &s);
+        v.mods = &mods;
+        v.page = Page::Mods;
+        let r = rows(&v);
+        assert_eq!(r.len(), mods.len());
+        assert_eq!((&*r[0].title, &*r[0].sub), ("Mod 0", "folder"));
+        assert_eq!(r[1].sub, "file");
+        assert_eq!(hints(Page::Mods).0[2].3, "Open");
+        // Its blade sits between Games and Settings.
+        assert_eq!(index(Page::Mods), 1);
     }
 
     #[test]
