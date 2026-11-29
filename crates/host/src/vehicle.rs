@@ -20,8 +20,6 @@ use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 use std::sync::OnceLock;
 use xenon_rt::{Context, GuestFn, Runtime};
 
-include!(concat!(env!("OUT_DIR"), "/games.rs"));
-
 /// The player's character handle, as the last `script_player_char` gave it.
 static PLAYER: AtomicU32 = AtomicU32::new(u32::MAX);
 /// The last answer for the player, for the log: 0 none yet, 1 no, 2 yes.
@@ -41,11 +39,7 @@ fn roles(text: &str, sha256: &str) -> Option<(u32, u32)> {
 /// Wraps the game's natives, when its hook file names them. Call before
 /// [`Runtime::share`], after the game's functions are registered.
 pub fn install(rt: &mut Runtime, sha256: &str) {
-    let Some((player, vehicle)) = GAMES
-        .iter()
-        .find(|g| g.0.eq_ignore_ascii_case(sha256))
-        .and_then(|g| roles(g.1, sha256))
-    else {
+    let Some((player, vehicle)) = crate::hook_file(sha256).and_then(|t| roles(t, sha256)) else {
         return;
     };
     let (Some(p), Some(v)) = (rt.function(player), rt.function(vehicle)) else {

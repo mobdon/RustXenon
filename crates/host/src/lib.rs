@@ -9,10 +9,21 @@
 //! and the register functions of its code crates.
 
 pub mod cpu_profile;
+pub mod frame_wait;
 pub mod heap;
 pub mod kernel;
 pub mod settings;
 pub mod vehicle;
+
+include!(concat!(env!("OUT_DIR"), "/games.rs"));
+
+/// The text of the hook file baked in for the executable `sha256`, if any.
+fn hook_file(sha256: &str) -> Option<&'static str> {
+    GAMES
+        .iter()
+        .find(|g| g.0.eq_ignore_ascii_case(sha256))
+        .map(|g| g.1)
+}
 
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
@@ -788,6 +799,7 @@ pub fn run(sha256: &str, regs: &[fn(&mut Runtime)]) -> ExitCode {
     // After the kernel: the hook needs the thunk range.
     install_trace(&mut rt);
     vehicle::install(&mut rt, sha256);
+    frame_wait::install(&mut rt, sha256);
     let rt = rt.share();
     set_runtime(rt.clone());
     log(&format!("call table: {} MB", rt.table_bytes() >> 20));
