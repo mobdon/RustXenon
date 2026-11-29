@@ -13,6 +13,7 @@ pub mod frame_wait;
 pub mod heap;
 mod hook_roles;
 pub mod kernel;
+pub mod pipeline_dirs;
 pub mod settings;
 pub mod vehicle;
 
