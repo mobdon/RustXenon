@@ -5106,8 +5106,9 @@ impl Drawer {
                 self.window_memo.remove(&a);
             }
         } else {
-            self.window_memo
-                .retain(|&a, &mut (b, _)| !meets(ranges, a, b));
+            for a in windows_met(&self.window_memo, ranges) {
+                self.window_memo.remove(&a);
+            }
         }
         if meets(ranges, self.index_memo_span.0, self.index_memo_span.1) {
             self.index_memo
@@ -10324,6 +10325,27 @@ fn meets(ranges: &[(u64, u64)], a: u64, b: u64) -> bool {
     ranges.get(i).is_some_and(|&(lo, _)| lo < b)
 }
 
+/// The starts of the windows of `memo` (start to end, and more) that share
+/// a byte with one of `ranges`, which [`merge_ranges`] made: what
+/// [`meets`] finds of each window, in one walk of both in order (the first
+/// range ending past a window's start only moves forward) instead of a
+/// search a window.
+fn windows_met<V>(memo: &BTreeMap<u64, (u64, V)>, ranges: &[(u64, u64)]) -> Vec<u64> {
+    let mut met = Vec::new();
+    let mut i = 0;
+    for (&a, (b, _)) in memo {
+        while ranges.get(i).is_some_and(|&(_, hi)| hi <= a) {
+            i += 1;
+        }
+        // No range ends past this window's start: none meets a later one.
+        let Some(&(lo, _)) = ranges.get(i) else { break };
+        if lo < *b {
+            met.push(a);
+        }
+    }
+    met
+}
+
 /// A tiled front buffer's bytes as a frame.
 fn detile_front(
     mut raw: Vec<u8>,
@@ -11093,6 +11115,32 @@ mod tests {
         }
         assert!(!meets(&[], 0, 10));
         assert!(merge_ranges(Vec::new()).is_empty());
+    }
+
+    /// The walk finds the windows `meets` finds, on windows of every
+    /// placement around merged ranges (inside, across, between, past the
+    /// last, none at all).
+    #[test]
+    fn windows_met_agrees_with_meets() {
+        let ranges = merge_ranges(vec![(10, 20), (30, 31), (50, 70)]);
+        let mut memo = BTreeMap::new();
+        let mut seed = 7u64;
+        for _ in 0..400 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let a = (seed >> 33) % 90;
+            let len = 1 + (seed >> 20) % 25;
+            memo.insert(a, (a + len, ()));
+        }
+        let want: Vec<u64> = (memo.iter())
+            .filter(|&(&a, &(b, _))| meets(&ranges, a, b))
+            .map(|(&a, _)| a)
+            .collect();
+        assert!(!want.is_empty() && want.len() < memo.len());
+        assert_eq!(windows_met(&memo, &ranges), want);
+        assert!(windows_met(&memo, &[]).is_empty());
+        assert!(windows_met(&BTreeMap::<u64, (u64, ())>::new(), &ranges).is_empty());
     }
 
     /// Every byte, in every lane and in the tail, and the length change
