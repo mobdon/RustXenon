@@ -39,6 +39,10 @@ fn main() {
                 xenon_cpu_tests_start(),
                 &words,
             )));
+            // And written through, as a function that makes calls is.
+            out.push_str(&xenon_recomp::emit::promote_written_through(
+                &xenon_recomp::emit::function(&format!("{f}_w"), xenon_cpu_tests_start(), &words),
+            ));
             let test = format!("{stem}_{name}").replace(['.', '-'], "_");
             let _ = writeln!(
                 out,
@@ -46,7 +50,7 @@ fn main() {
             );
             let _ = writeln!(
                 out,
-                "#[test]\nfn {test}_promoted() {{ xenon_cpu_tests::check({line:?}, {f}_p); }}\n"
+                "#[test]\nfn {test}_promoted() {{ xenon_cpu_tests::check({line:?}, {f}_p); xenon_cpu_tests::check({line:?}, {f}_w); }}\n"
             );
             n += 1;
         }

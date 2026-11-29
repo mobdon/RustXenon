@@ -433,14 +433,68 @@ fn tail_call(s: &str, at: usize, i: usize) -> bool {
 /// drop updates nothing reads (most condition register fields are
 /// overwritten by the next compare before anything reads them).
 ///
-/// The locals are loaded at entry. The ones the function writes are stored
-/// back before each call and each return. After a call that returns into
-/// the function every local is loaded again, since the callee may change
-/// any register (the host compiler drops the loads nothing reads). Paths
-/// that stop the thread (`rt.trap` and friends, bounds-check panics) store
-/// nothing: nothing reads a stopped context. A function that uses the
-/// context in any other way is returned unchanged.
+/// The locals are loaded at entry. In a function whose calls are all tail
+/// calls, the ones it writes are stored back before each call and each
+/// return. A function with a call that returns into it writes through
+/// instead: each statement that writes a register stores it right after,
+/// so nothing is stored at the calls (storing every written register at
+/// each call made the hottest callers larger and slower, as most of them
+/// are unchanged since the last call). After such a call every local is
+/// loaded again, since the callee may change any register (the host
+/// compiler drops the loads nothing reads). Paths that stop the thread
+/// (`rt.trap` and friends, bounds-check panics) store nothing: nothing
+/// reads a stopped context. A function that uses the context in any other
+/// way, or writes a register in a statement whose end the pass cannot
+/// find, is returned unchanged.
 pub fn promote(f: &str) -> String {
+    promote_with(f, false)
+}
+
+/// [`promote`] with every function written through, as if it made a call
+/// that returns: lets the tests run each instruction case in that form.
+pub fn promote_written_through(f: &str) -> String {
+    promote_with(f, true)
+}
+
+/// Where the statement holding the register use that ends at `s[i..]`
+/// ends: just after its `;`. The use may sit inside the statement's
+/// parentheses or brackets (`f(&mut x, ..);`), but not at the end of a
+/// block or an expression without a `;` (`None`), nor across a line.
+fn statement_end(s: &str, i: usize) -> Option<usize> {
+    let mut depth = 0i32;
+    for (k, b) in s.bytes().enumerate().skip(i) {
+        match b {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' => depth -= 1,
+            b'}' if depth <= 0 => return None,
+            b'}' => depth -= 1,
+            b';' if depth <= 0 => return Some(k + 1),
+            b'\n' => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Appends `s[from..to]` to `out`, with each of `stores` whose position is
+/// in `from + 1..=to` put in at that position.
+fn copy_with_stores(
+    out: &mut String,
+    s: &str,
+    from: usize,
+    to: usize,
+    stores: &std::collections::BTreeMap<usize, String>,
+) {
+    let mut at = from;
+    for (&k, text) in stores.range(from + 1..=to) {
+        out.push_str(&s[at..k]);
+        out.push_str(text);
+        at = k;
+    }
+    out.push_str(&s[at..to]);
+}
+
+fn promote_with(f: &str, write_through: bool) -> String {
     let Some(open) = f.find(") {\n").map(|i| i + 4) else {
         return f.into();
     };
@@ -468,10 +522,28 @@ pub fn promote(f: &str) -> String {
     if regs.is_empty() {
         return f.into();
     }
-    let store: String = written
-        .iter()
-        .map(|r| format!("{} = {}; ", r.field(), r.local()))
-        .collect();
+    let through = write_through || toks.iter().any(|t| matches!(t.2, Tok::Call(Some(_))));
+    // Written through: the store after each writing statement, by position.
+    let mut stores = std::collections::BTreeMap::<usize, String>::new();
+    if through {
+        for (i, n, t) in &toks {
+            if let Tok::Reg(r, true) = t {
+                let Some(end) = statement_end(body, i + n) else {
+                    return f.into();
+                };
+                let text = stores.entry(end).or_default();
+                let _ = write!(text, " {} = {};", r.field(), r.local());
+            }
+        }
+    }
+    let store: String = if through {
+        String::new()
+    } else {
+        written
+            .iter()
+            .map(|r| format!("{} = {}; ", r.field(), r.local()))
+            .collect()
+    };
     let reload: String = regs
         .iter()
         .map(|r| format!(" {} = {};", r.local(), r.field()))
@@ -492,11 +564,11 @@ pub fn promote(f: &str) -> String {
     let mut reload_at = None;
     for (i, n, t) in toks {
         if let Some(end) = reload_at.take() {
-            out.push_str(&body[last..end]);
+            copy_with_stores(&mut out, body, last, end, &stores);
             out.push_str(&reload);
             last = end;
         }
-        out.push_str(&body[last..i]);
+        copy_with_stores(&mut out, body, last, i, &stores);
         last = i + n;
         match t {
             Tok::Reg(r, _) => out.push_str(&r.local()),
@@ -506,7 +578,7 @@ pub fn promote(f: &str) -> String {
                 after_tail_call = end.is_none();
                 reload_at = end;
             }
-            Tok::Return if after_tail_call => {
+            Tok::Return if after_tail_call || through => {
                 out.push_str("return");
                 after_tail_call = false;
             }
@@ -522,11 +594,11 @@ pub fn promote(f: &str) -> String {
         }
     }
     if let Some(end) = reload_at {
-        out.push_str(&body[last..end]);
+        copy_with_stores(&mut out, body, last, end, &stores);
         out.push_str(&reload);
         last = end;
     }
-    out.push_str(&body[last..]);
+    copy_with_stores(&mut out, body, last, body.len(), &stores);
     out
 }
 
@@ -570,10 +642,11 @@ mod tests {
         }
     }
 
-    /// Around a call that returns into the function: written registers are
-    /// stored before it and every local is loaded again after it.
+    /// With a call that returns into the function: each write is stored
+    /// right after its statement, nothing before the call, and every local
+    /// is loaded again after it.
     #[test]
-    fn promote_reloads_locals_after_a_returning_call() {
+    fn promote_writes_through_and_reloads_after_a_returning_call() {
         // li r3,1; bl 0x82100000; addi r3,r3,1; blr
         let g = block_function(
             "g",
@@ -584,11 +657,45 @@ mod tests {
             None,
         );
         assert!(g.contains(PROMOTED), "{g}");
+        assert!(g.contains("pr3 = 0x1u64; c.r[3] = pr3;"), "{g}");
         assert!(
-            g.contains("c.r[3] = pr3; c.lr = plr; rt.call(c, t); pr3 = c.r[3]; plr = c.lr; }\n"),
+            g.contains("rt.call(c, t); pr3 = c.r[3]; plr = c.lr; }\n"),
             "{g}"
         );
-        assert!(g.contains("pr3 = pr3.wrapping_add(0x1);"), "{g}");
+        assert!(
+            g.contains("pr3 = pr3.wrapping_add(0x1); c.r[3] = pr3;"),
+            "{g}"
+        );
+        assert!(!g.contains("c.r[3] = pr3; c.lr = plr; rt.call"), "{g}");
+    }
+
+    #[test]
+    fn statement_ends_follow_brackets_and_stop_at_blocks() {
+        let end = |s: &str, after: &str| statement_end(s, s.find(after).unwrap() + after.len());
+        let s = "{ let ea = pr1; pr3 = f(ea, [1, 2]); } x";
+        assert_eq!(end(s, "pr3"), Some(s.find("; }").unwrap() + 1));
+        let s = "vmx::g(&mut pv3, (pr1 as u32)); y";
+        assert_eq!(end(s, "pv3"), Some(s.find("; y").unwrap() + 1));
+        assert_eq!(end("{ pr3 = 1 } z;", "pr3"), None);
+        assert_eq!(end("pr3 = 1\n;", "pr3"), None);
+        assert_eq!(end("0x1 => pr3 = 1, 2 => {}", "pr3"), None);
+    }
+
+    /// A write whose statement end the pass cannot find leaves the
+    /// function as it is once it writes through.
+    #[test]
+    fn written_through_needs_each_statement_end() {
+        let f = "pub fn f(rt: &Runtime, c: &mut Context) {\n    { c.r[3] = 1 }\n    rt.call(c, 0x82000000);\n    c.r[4] = c.r[3];\n}\n";
+        assert_eq!(promote(f), f);
+        let g = f.replace("c.r[3] = 1 }", "c.r[3] = 1; }");
+        let p = promote(&g);
+        assert!(p.contains("pr3 = 1; c.r[3] = pr3; }"), "{p}");
+        assert!(
+            p.contains("rt.call(c, 0x82000000); pr3 = c.r[3]; pr4 = c.r[4];"),
+            "{p}"
+        );
+        assert!(p.contains("pr4 = pr3; c.r[4] = pr4;"), "{p}");
+        assert_eq!(promote_written_through(&g), p);
     }
 
     /// Uses of the context the pass cannot follow leave the function as it is.
@@ -636,9 +743,9 @@ mod tests {
         );
     }
 
-    /// With direct calls the entry is exported, and promotion stores before
-    /// and reloads after a direct call that returns, and returns right after
-    /// a direct tail call.
+    /// With direct calls the entry is exported, and promotion reloads after
+    /// a direct call that returns and returns right after a direct tail
+    /// call (the function writes through, so nothing is stored there).
     #[test]
     fn direct_calls_are_exported_and_promoted() {
         // li r3,1; bl 0x82100000; b 0x82200000
@@ -651,15 +758,12 @@ mod tests {
             Some(&|_| true),
         );
         assert!(f.contains("#[no_mangle]\npub fn f_82000000("), "{f}");
-        let store = "c.r[3] = pr3; c.lr = plr; ";
         assert!(
-            f.contains(&format!(
-                "{store}rt.call_to(c, t, f_82100000); pr3 = c.r[3]; plr = c.lr; }}"
-            )),
+            f.contains("{ let t: u32 = 0x82100000; rt.call_to(c, t, f_82100000); pr3 = c.r[3]; plr = c.lr; }"),
             "{f}"
         );
         assert!(
-            f.contains(&format!("{store}rt.call_to(c, t, f_82200000); }} return;")),
+            f.contains("{ let t: u32 = 0x82200000; rt.call_to(c, t, f_82200000); } return;"),
             "{f}"
         );
     }
