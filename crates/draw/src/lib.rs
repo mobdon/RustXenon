@@ -607,6 +607,14 @@ pub struct Timings {
     /// Draws whose constants block equals the last one staged in the same
     /// batch, bound from there instead of staged again.
     pub consts_reused: u32,
+    /// Draws that staged their constants block although the last one
+    /// staged had the same prefix (generation) and differed only in its
+    /// suffix (window base, rebase words and the other per-draw words): a
+    /// fixed suffix would have bound it again.
+    pub consts_suffix_only: u32,
+    /// Index and float constant bytes staged (not bound again).
+    pub index_bytes: u64,
+    pub float_bytes: u64,
     /// Draws that bound group 0 (the arena's slices) again: each costs a
     /// bind on the draw thread and its validation at submit.
     pub group0_binds: u32,
@@ -723,6 +731,9 @@ impl std::ops::AddAssign<&Timings> for Timings {
         self.windows_reused += t.windows_reused;
         self.reused_bytes += t.reused_bytes;
         self.consts_reused += t.consts_reused;
+        self.consts_suffix_only += t.consts_suffix_only;
+        self.index_bytes += t.index_bytes;
+        self.float_bytes += t.float_bytes;
         self.group0_binds += t.group0_binds;
         self.indices_reused += t.indices_reused;
         self.texture_groups_reused += t.texture_groups_reused;
@@ -8357,6 +8368,10 @@ impl Drawer {
         let mut kept_consts = (self.staged_consts.as_ref())
             .filter(|(g, s, _)| *g == gen && *s == suffix)
             .map(|&(_, _, s)| s);
+        // Decided here: the fit check can drop kept_consts, and `reserve`
+        // and staging change staged_consts.
+        let suffix_only =
+            (self.staged_consts.as_ref()).is_some_and(|(g, s, _)| *g == gen && *s != suffix);
         // Each stage's float constants: those it reads, staged again only
         // when one of the stage's registers was written since.
         let float_masks = [&vs_t.info, &ps_t.info].map(|info| info.float_consts_bound());
@@ -8473,6 +8488,7 @@ impl Drawer {
                 s
             }
             None => {
+                self.timings.consts_suffix_only += u32::from(suffix_only);
                 let s = (self.push(CONSTS_BYTES, |b| {
                     let (prefix, rest) = b.split_at_mut(4 * consts.len());
                     words_into(&consts, prefix);
@@ -8493,6 +8509,7 @@ impl Drawer {
                 Some(s) => s,
                 None => {
                     let len = float_len[i].expect("float constants read");
+                    self.timings.float_bytes += len as u64;
                     let s = self.push(len, |_| true).expect("float constants staged");
                     let at = (s.0 - self.staged_base) as usize;
                     float_consts(&self.regs, i as u32, &key.1, &mut self.staged[at..at + len]);
@@ -8507,6 +8524,7 @@ impl Drawer {
                 s
             }
             None => {
+                self.timings.index_bytes += idx.bytes.len() as u64;
                 let s = self.push_bytes(&idx.bytes);
                 idx.set_staged(self.arena_epoch, s.0);
                 s
