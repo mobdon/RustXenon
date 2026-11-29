@@ -356,6 +356,52 @@ fn decodes_join_the_batch() {
     assert_eq!(px(&img, W, 5, 5), [10, 20, 230, 255]);
 }
 
+/// Two resolves back to back, then a draw sampling the second: both
+/// resolves and the decode after them share one compute pass (the
+/// decode's texel copy ends it), and draw what the guest path draws; the
+/// first resolve, written back, holds the same bytes as the second.
+#[test]
+fn back_to_back_resolves_share_a_compute_pass() {
+    let f = fetch(6, 2, BGR1);
+    let other = DEST + 0x4_0000;
+    let f_other = {
+        let mut c = f;
+        c[1] = (c[1] & 0xFFF) | other;
+        c
+    };
+    let Some(mut d) = drawer() else { return };
+    let mut mem = memory();
+    vertices(&mut mem);
+    let mut s = Stream::default();
+    paint(s.setup());
+    resolve_to(&mut s, &mut mem, W, H, DEST);
+    resolve_to(&mut s, &mut mem, W, H, other);
+    sample(&mut s, f_other);
+    let r = run(&mut d, &s, &mut mem);
+    assert!(r.unsupported.is_empty(), "{r:?}");
+    let t = &r.timings;
+    assert_eq!((t.textures_kept, t.textures_uploaded), (1, 0), "{r:?}");
+    assert_eq!(t.compute_passes, 1, "{t:?}");
+    let end = |name: &str| {
+        let i = xenon_draw::PASS_END_NAMES.iter().position(|n| *n == name);
+        t.pass_ends[i.expect("a pass end name")]
+    };
+    // The paint's pass ends at the first resolve, the dispatches' at the
+    // decode's copy, the sample's at the flush.
+    assert_eq!(
+        (end("resolve"), end("copy"), end("flush")),
+        (1, 1, 1),
+        "{t:?}"
+    );
+    let img = d.read_render_target(OUT, 0, 0, W, H).unwrap();
+    drop(d);
+    assert_eq!(img, guest_path(&mem, f_other));
+    let bytes = (W * H * 4) as usize;
+    let (a, b) = (DEST as usize, other as usize);
+    assert_eq!(mem.data[a..a + bytes], mem.data[b..b + bytes]);
+    assert!(mem.data[a..a + bytes].iter().any(|&x| x != 0));
+}
+
 /// Two resolves one under the other, as tiles of one surface (the second
 /// at the address of row 32): one texture over both is decoded on the GPU.
 #[test]

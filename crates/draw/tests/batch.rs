@@ -124,9 +124,9 @@ fn resolve_sees_batched_draws() {
     assert_eq!(px(&img, W, 40, 40), GREEN);
 }
 
-/// Each draw pass ends once and counts why: the resolve ends the first, the
-/// replay's flush the second; the clears after the resolve meet no open
-/// pass and count nothing.
+/// Each batch pass ends once and counts why: the resolve ends the first
+/// draw pass, the colour clear the resolve's compute pass, the replay's
+/// flush the second draw pass; the depth clear meets no open pass.
 #[test]
 fn pass_ends_count_why_each_draw_pass_ended() {
     let Some(mut d) = drawer() else { return };
@@ -149,9 +149,14 @@ fn pass_ends_count_why_each_draw_pass_ended() {
         let i = xenon_draw::PASS_END_NAMES.iter().position(|n| *n == name);
         t.pass_ends[i.expect("a pass end name")]
     };
-    assert_eq!(t.pass_ends.iter().sum::<u32>(), t.render_passes, "{t:?}");
-    assert_eq!((end("resolve"), end("flush")), (1, 1), "{t:?}");
-    assert!(t.compute_passes >= 1, "{t:?}");
+    let passes = t.render_passes + t.compute_passes;
+    assert_eq!(t.pass_ends.iter().sum::<u32>(), passes, "{t:?}");
+    assert_eq!(
+        (end("resolve"), end("clear"), end("flush")),
+        (1, 1, 1),
+        "{t:?}"
+    );
+    assert_eq!(t.compute_passes, 1, "{t:?}");
     // The colour and the depth clear, a pass each.
     assert_eq!(t.clear_passes, 2, "{t:?}");
 }
