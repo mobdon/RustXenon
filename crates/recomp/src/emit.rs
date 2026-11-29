@@ -57,20 +57,34 @@ pub fn {name}(rt: &Runtime, c: &mut Context) {{"
 /// A function longer than `max_part` instructions becomes several Rust
 /// functions over consecutive block ranges plus a dispatcher, so the host
 /// compiler never sees one enormous function.
+///
+/// With `direct`, a call to a constant address it accepts goes straight to
+/// that function ([`direct_calls`]), and the entry is exported under its
+/// own name (`#[no_mangle]`) so calls from other generated crates link to
+/// it; `name` must then be [`function_name`] of `start`.
 pub fn block_function(
     name: &str,
     start: u32,
     words: &[u32],
     extra: &[u32],
     max_part: usize,
+    direct: Option<&dyn Fn(u32) -> bool>,
 ) -> String {
     let end = start + 4 * words.len() as u32;
     let func = Func { start, end };
-    let ins: Vec<_> = words
+    let mut ins: Vec<_> = words
         .iter()
         .enumerate()
         .map(|(i, &w)| translate(w, start + 4 * i as u32, &func))
         .collect();
+    let export = if let Some(direct) = direct {
+        for x in &mut ins {
+            x.code = direct_calls(&x.code, direct);
+        }
+        "#[no_mangle]\n"
+    } else {
+        ""
+    };
     let mut starts = std::collections::BTreeSet::from([start]);
     for (i, x) in ins.iter().enumerate() {
         starts.extend(x.targets.iter().copied().filter(|t| func.local(*t)));
@@ -127,7 +141,7 @@ pub fn block_function(
         let _ = writeln!(
             s,
             "#[allow(unused_mut, unused_variables, unreachable_code, unused_braces, clippy::all)]
-pub fn {name}(rt: &Runtime, c: &mut Context) {{"
+{export}pub fn {name}(rt: &Runtime, c: &mut Context) {{"
         );
         let _ = writeln!(s, "    let mut pc: u32 = {start:#010x};");
         let _ = writeln!(s, "    loop {{\n        match pc {{");
@@ -141,7 +155,7 @@ pub fn {name}(rt: &Runtime, c: &mut Context) {{"
     let _ = writeln!(
         s,
         "#[allow(unused_mut, unused_variables, unreachable_code, unused_braces, clippy::all)]
-pub fn {name}(rt: &Runtime, c: &mut Context) {{"
+{export}pub fn {name}(rt: &Runtime, c: &mut Context) {{"
     );
     let _ = writeln!(s, "    let mut next: u32 = {start:#010x};");
     let _ = writeln!(s, "    loop {{\n        match next {{");
@@ -175,6 +189,57 @@ fn {name}_p{k}(rt: &Runtime, c: &mut Context, next: &mut u32) {{"
         out.push_str(&promote(&s));
     }
     out
+}
+
+/// The Rust name of the generated function for the guest function at `addr`.
+pub fn function_name(addr: u32) -> String {
+    format!("f_{addr:08x}")
+}
+
+/// `code` with each call to a constant address that `direct` accepts made
+/// straight to that address's [`function_name`] through
+/// `Runtime::call_to`, instead of through the runtime's table. The target
+/// must be a function the generated workspace defines and no hook
+/// replaces: a direct call never sees an override.
+pub fn direct_calls(code: &str, direct: &dyn Fn(u32) -> bool) -> String {
+    const HEAD: &str = "{ let t: u32 = 0x";
+    const ADDR_DIGITS: usize = 8;
+    let mut out = String::with_capacity(code.len());
+    let mut rest = code;
+    while let Some(i) = rest.find(HEAD) {
+        let after = &rest[i + HEAD.len()..];
+        let target = after
+            .get(..ADDR_DIGITS)
+            .and_then(|h| u32::from_str_radix(h, 16).ok());
+        let call = target.map(crate::ppc::static_call);
+        match (target, call) {
+            (Some(t), Some(call)) if direct(t) && rest[i..].starts_with(&call) => {
+                out.push_str(&rest[..i]);
+                let _ = write!(
+                    out,
+                    "{{ let t: u32 = {t:#010x}; rt.call_to(c, t, {}); }}",
+                    function_name(t)
+                );
+                rest = &rest[i + call.len()..];
+            }
+            _ => {
+                out.push_str(&rest[..i + HEAD.len()]);
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The targets of the direct calls ([`direct_calls`]) in `code`.
+pub fn direct_targets(code: &str) -> std::collections::BTreeSet<u32> {
+    const HEAD: &str = "rt.call_to(c, t, f_";
+    const ADDR_DIGITS: usize = 8;
+    code.match_indices(HEAD)
+        .filter_map(|(i, _)| code.get(i + HEAD.len()..i + HEAD.len() + ADDR_DIGITS))
+        .filter_map(|h| u32::from_str_radix(h, 16).ok())
+        .collect()
 }
 
 /// Marks a Rust function [`promote`] rewrote (counted by codegen).
@@ -484,7 +549,7 @@ mod tests {
             0xD824_0000,
             0x4E80_0020,
         ];
-        let f = block_function("f", 0x8200_0000, &words, &[], 4000);
+        let f = block_function("f", 0x8200_0000, &words, &[], 4000, None);
         assert!(f.contains(PROMOTED), "{f}");
         let store = "c.r[3] = pr3; c.r[4] = pr4; c.cr = pcr; ";
         let mut rest = f.split_once(PROMOTED).unwrap().1.to_string();
@@ -516,6 +581,7 @@ mod tests {
             &[0x3860_0001, 0x480F_FFFD, 0x3863_0001, 0x4E80_0020],
             &[],
             4000,
+            None,
         );
         assert!(g.contains(PROMOTED), "{g}");
         assert!(
@@ -529,11 +595,73 @@ mod tests {
     #[test]
     fn promote_leaves_unknown_context_uses_alone() {
         // lmw indexes registers at run time.
-        let h = block_function("h", 0x8200_0000, &[0xBBA1_FFF4, 0x4E80_0020], &[], 4000);
+        let h = block_function(
+            "h",
+            0x8200_0000,
+            &[0xBBA1_FFF4, 0x4E80_0020],
+            &[],
+            4000,
+            None,
+        );
         assert!(!h.contains(PROMOTED), "{h}");
         // mfxer reads the carry through a method.
-        let x = block_function("x", 0x8200_0000, &[0x7C61_02A6, 0x4E80_0020], &[], 4000);
+        let x = block_function(
+            "x",
+            0x8200_0000,
+            &[0x7C61_02A6, 0x4E80_0020],
+            &[],
+            4000,
+            None,
+        );
         assert!(!x.contains(PROMOTED), "{x}");
+    }
+
+    #[test]
+    fn direct_calls_replace_only_accepted_constant_targets() {
+        let code = format!(
+            "{} {} {{ let t: u32 = c.ctr as u32; rt.call(c, t); }}",
+            crate::ppc::static_call(0x8210_0000),
+            crate::ppc::static_call(0x8220_0000)
+        );
+        let d = direct_calls(&code, &|t| t == 0x8210_0000);
+        assert_eq!(
+            d,
+            "{ let t: u32 = 0x82100000; rt.call_to(c, t, f_82100000); } \
+             { let t: u32 = 0x82200000; rt.call(c, t); } \
+             { let t: u32 = c.ctr as u32; rt.call(c, t); }"
+        );
+        assert_eq!(
+            direct_targets(&d),
+            std::collections::BTreeSet::from([0x8210_0000])
+        );
+    }
+
+    /// With direct calls the entry is exported, and promotion stores before
+    /// and reloads after a direct call that returns, and returns right after
+    /// a direct tail call.
+    #[test]
+    fn direct_calls_are_exported_and_promoted() {
+        // li r3,1; bl 0x82100000; b 0x82200000
+        let f = block_function(
+            &function_name(0x8200_0000),
+            0x8200_0000,
+            &[0x3860_0001, 0x480F_FFFD, 0x481F_FFF8],
+            &[],
+            4000,
+            Some(&|_| true),
+        );
+        assert!(f.contains("#[no_mangle]\npub fn f_82000000("), "{f}");
+        let store = "c.r[3] = pr3; c.lr = plr; ";
+        assert!(
+            f.contains(&format!(
+                "{store}rt.call_to(c, t, f_82100000); pr3 = c.r[3]; plr = c.lr; }}"
+            )),
+            "{f}"
+        );
+        assert!(
+            f.contains(&format!("{store}rt.call_to(c, t, f_82200000); }} return;")),
+            "{f}"
+        );
     }
 
     #[test]

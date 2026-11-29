@@ -12,10 +12,10 @@
 //!
 //! The output is derived from the player's game and never goes in git.
 
-use crate::analysis::{Analysis, Source};
+use crate::analysis::{Analysis, Function, Source};
 use crate::emit;
 use crate::xex::Image;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -31,6 +31,9 @@ pub struct Options {
     pub crates: PathBuf,
     /// Executable SHA-256, checked by the host at start.
     pub sha256: String,
+    /// Functions the host may replace (the hook roles' addresses): calls to
+    /// them always go through the runtime, which applies overrides.
+    pub hooked: BTreeSet<u32>,
 }
 
 /// Default guest bytes per generated crate. Measured on a synthetic
@@ -57,8 +60,37 @@ pub struct Stats {
     pub promoted: usize,
     pub promoted_instructions: usize,
     pub instructions: usize,
+    /// Calls made straight to a known recompiled function
+    /// ([`emit::direct_calls`]) rather than through the runtime's table.
+    pub direct_calls: usize,
     pub written: usize,
     pub unchanged: usize,
+}
+
+/// Declarations of the functions other generated crates define that `src`
+/// (the crate holding `fns`, in address order) calls directly. They link
+/// by their unmangled names: the crates cannot depend on each other, as
+/// calls go both ways.
+fn extern_functions(src: &str, fns: &[u32], st: &mut Stats) -> String {
+    st.direct_calls += src.matches("rt.call_to(c, t, ").count();
+    let mut out = String::new();
+    for t in emit::direct_targets(src) {
+        if fns.binary_search(&t).is_ok() {
+            continue;
+        }
+        if out.is_empty() {
+            out.push_str("\nunsafe extern \"Rust\" {\n");
+        }
+        let _ = writeln!(
+            out,
+            "    safe fn {}(rt: &Runtime, c: &mut Context);",
+            emit::function_name(t)
+        );
+    }
+    if !out.is_empty() {
+        out.push_str("}\n");
+    }
+    out
 }
 
 /// Writes `path` only when `text` differs from what is there.
@@ -89,13 +121,24 @@ pub fn write(img: &Image, a: &Analysis, out: &Path, o: &Options) -> io::Result<S
             e.extend(t.default);
         }
     }
+    // Imports are the host's; a function outside the image cannot be built.
+    let bytes_of = |f: &Function| {
+        (f.source != Source::Import && f.size > 0)
+            .then(|| img.bytes(f.start, f.size as usize))
+            .flatten()
+    };
+    // Every function this workspace defines can be called directly, unless
+    // a hook may replace it.
+    let direct: BTreeSet<u32> = a
+        .functions
+        .values()
+        .filter(|f| bytes_of(f).is_some() && !o.hooked.contains(&f.start))
+        .map(|f| f.start)
+        .collect();
+    let direct = |t: u32| direct.contains(&t);
     let mut chunks: BTreeMap<u32, (String, Vec<u32>)> = BTreeMap::new();
     for f in a.functions.values() {
-        // Imports are the host's; a function outside the image cannot be built.
-        if f.source == Source::Import || f.size == 0 {
-            continue;
-        }
-        let Some(bytes) = img.bytes(f.start, f.size as usize) else {
+        let Some(bytes) = bytes_of(f) else {
             continue;
         };
         let words: Vec<u32> = bytes
@@ -106,11 +149,12 @@ pub fn write(img: &Image, a: &Analysis, out: &Path, o: &Options) -> io::Result<S
         let (src, fns) = chunks.entry(k).or_default();
         let ex = extra.get(&f.start).map_or(&[][..], Vec::as_slice);
         let code = emit::block_function(
-            &format!("f_{:08x}", f.start),
+            &emit::function_name(f.start),
             f.start,
             &words,
             ex,
             o.max_part,
+            Some(&direct),
         );
         if code.contains("_p1(") {
             st.split += 1;
@@ -143,9 +187,14 @@ pub fn write(img: &Image, a: &Analysis, out: &Path, o: &Options) -> io::Result<S
             String::from("//! Generated from the player's own executable. Never commit.\n");
         lib.push_str(emit::PRELUDE);
         lib.push_str(src);
+        lib.push_str(&extern_functions(src, fns, &mut st));
         lib.push_str("\npub fn register(rt: &mut Runtime) {\n");
-        for f in fns {
-            let _ = writeln!(lib, "    rt.register({f:#010x}, f_{f:08x});");
+        for &f in fns {
+            let _ = writeln!(
+                lib,
+                "    rt.register({f:#010x}, {});",
+                emit::function_name(f)
+            );
         }
         lib.push_str("}\n");
         put(&dir.join("src/lib.rs"), &lib, &mut st)?;
@@ -290,9 +339,26 @@ mod tests {
             jobs: 4,
             crates: Path::new(env!("CARGO_MANIFEST_DIR")).join(".."),
             sha256: "0".repeat(64),
+            hooked: BTreeSet::new(),
         };
         let st = write(&img, &a, Path::new(&out), &o).unwrap();
         eprintln!("{st:?}");
+    }
+
+    /// Only calls into other crates need declarations; every direct call
+    /// counts.
+    #[test]
+    fn extern_declarations_name_other_crates_functions() {
+        let src = "rt.call_to(c, t, f_82000010); rt.call_to(c, t, f_82000020); \
+                   rt.call_to(c, t, f_82000020); rt.call(c, t);";
+        let mut st = Stats::default();
+        let d = extern_functions(src, &[0x8200_0000, 0x8200_0010], &mut st);
+        assert_eq!(
+            d,
+            "\nunsafe extern \"Rust\" {\n    safe fn f_82000020(rt: &Runtime, c: &mut Context);\n}\n"
+        );
+        assert_eq!(st.direct_calls, 3);
+        assert_eq!(extern_functions("", &[], &mut st), "");
     }
 
     #[test]

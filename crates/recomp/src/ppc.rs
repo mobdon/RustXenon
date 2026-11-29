@@ -108,13 +108,19 @@ fn call(target: &str) -> String {
     format!("{{ let t: u32 = {target}; rt.call(c, t); }}")
 }
 
+/// A call to the constant address `t` through the runtime: the form
+/// [`crate::emit::direct_calls`] can turn into a direct call.
+pub(crate) fn static_call(t: u32) -> String {
+    call(&format!("{t:#010x}"))
+}
+
 /// Branch to `t` without link: a local jump, or a tail call out of the function.
 fn goto(f: &Func, t: u32, targets: &mut Vec<u32>) -> String {
     if f.local(t) || t == f.end {
         targets.push(t);
         format!("pc = {t:#010x}; continue;")
     } else {
-        format!("{} return;", call(&format!("{t:#010x}")))
+        format!("{} return;", static_call(t))
     }
 }
 
@@ -715,10 +721,7 @@ pub fn translate(w: u32, pc: u32, func: &Func) -> Ins {
             let (pre, cond) = bc_cond(d, a);
             // LK sets LR whether or not the branch is taken.
             let code = if w & 1 != 0 {
-                format!(
-                    "{pre}c.lr = {next:#x}; if {cond} {{ {} }}",
-                    call(&format!("{t:#010x}"))
-                )
+                format!("{pre}c.lr = {next:#x}; if {cond} {{ {} }}", static_call(t))
             } else {
                 if cond == "true" {
                     ends = true;
@@ -736,10 +739,7 @@ pub fn translate(w: u32, pc: u32, func: &Func) -> Ins {
                 pc.wrapping_add(li as u32)
             };
             if w & 1 != 0 {
-                Some((
-                    "bl",
-                    format!("c.lr = {next:#x}; {}", call(&format!("{t:#010x}"))),
-                ))
+                Some(("bl", format!("c.lr = {next:#x}; {}", static_call(t))))
             } else {
                 ends = true;
                 Some(("b", goto(func, t, &mut targets)))

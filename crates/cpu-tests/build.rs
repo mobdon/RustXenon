@@ -255,8 +255,20 @@ fn main() {
     let mut blocks = String::from(xenon_recomp::emit::PRELUDE);
     let mut promoted = 0;
     for (name, words, extra) in funcs {
-        let code = xenon_recomp::emit::block_function(name, start, words, extra, 2);
+        let code = xenon_recomp::emit::block_function(name, start, words, extra, 2, None);
         promoted += code.matches(xenon_recomp::emit::PROMOTED).count();
+        blocks.push_str(&code);
+    }
+    // A caller and its callee, called directly (emit::direct_calls):
+    // bl +0x100; addi r3,r3,1; blr | li r3,41; blr
+    let callee = start + 0x100;
+    let only_callee = |t: u32| t == callee;
+    for (at, words) in [
+        (start, &[0x4800_0101, 0x3863_0001, 0x4E80_0020][..]),
+        (callee, &[0x3860_0029, 0x4E80_0020][..]),
+    ] {
+        let name = xenon_recomp::emit::function_name(at);
+        let code = xenon_recomp::emit::block_function(&name, at, words, &[], 2, Some(&only_callee));
         blocks.push_str(&code);
     }
     let _ = writeln!(blocks, "pub const PROMOTED_PARTS: usize = {promoted};");

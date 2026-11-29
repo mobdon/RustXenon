@@ -176,7 +176,7 @@ fn num(args: &[String], name: &str, default: u64) -> Result<u64, String> {
 
 fn build(exe: &str, args: &[String]) -> Result<(), String> {
     let out = opt(args, "--out").ok_or("build needs --out <dir>")?;
-    let (sha, img, _, a) = load(exe, args)?;
+    let (sha, img, _, hooks, a) = load(exe, args)?;
     let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
     let range = num(args, "--range", codegen::DEFAULT_RANGE as u64)? as u32;
     if range == 0 || range % 4 != 0 {
@@ -188,6 +188,7 @@ fn build(exe: &str, args: &[String]) -> Result<(), String> {
         jobs: codegen::jobs_for(num(args, "--mem-gb", 16)? as usize, cpus),
         crates: Path::new(env!("CARGO_MANIFEST_DIR")).join(".."),
         sha256: sha.clone(),
+        hooked: hooks.hooks.values().copied().collect(),
     };
     let st = codegen::write(&img, &a, Path::new(out), &o).map_err(|e| format!("{out}: {e}"))?;
     println!("sha256      {sha}");
@@ -199,6 +200,7 @@ fn build(exe: &str, args: &[String]) -> Result<(), String> {
         "promoted    {} functions, {} instructions (registers in locals)",
         st.promoted, st.promoted_instructions
     );
+    println!("direct      {} calls to known functions", st.direct_calls);
     println!(
         "files       {} written, {} unchanged; {} jobs",
         st.written, st.unchanged, o.jobs
@@ -209,7 +211,16 @@ fn build(exe: &str, args: &[String]) -> Result<(), String> {
 fn load(
     exe: &str,
     args: &[String],
-) -> Result<(String, xex::Image, Option<PathBuf>, analysis::Analysis), String> {
+) -> Result<
+    (
+        String,
+        xex::Image,
+        Option<PathBuf>,
+        Hooks,
+        analysis::Analysis,
+    ),
+    String,
+> {
     let env_key = std::env::var("XENON_CONSOLE_KEY").ok();
     let keys = match opt(args, "--key").or(env_key.as_deref()) {
         Some(k) => vec![parse_key(k)?],
@@ -241,11 +252,11 @@ fn load(
         None => Hooks::default(),
     };
     let a = analysis::analyze(&img, &hooks);
-    Ok((sha, img, hooks_path, a))
+    Ok((sha, img, hooks_path, hooks, a))
 }
 
 fn scan(exe: &str, args: &[String]) -> Result<(), String> {
-    let (sha, img, hooks_path, a) = load(exe, args)?;
+    let (sha, img, hooks_path, _, a) = load(exe, args)?;
     println!("sha256      {sha}");
     println!(
         "hooks       {}",

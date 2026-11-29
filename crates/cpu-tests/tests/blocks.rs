@@ -62,3 +62,14 @@ fn a_jump_into_the_middle_of_a_block_reports_it() {
 /// Every part of these leaf functions keeps registers in locals, so the
 /// tests above cover locals stored and reloaded at part boundaries.
 const _: () = assert!(PROMOTED_PARTS >= 4);
+
+/// A direct call reaches its callee without the runtime's table: the
+/// callee is not registered, yet the shared runtime runs it, and the call
+/// is counted.
+#[test]
+fn direct_calls_skip_the_table() {
+    let rt = rt().share();
+    let mut c = Context::new();
+    f_82000000(&rt, &mut c);
+    assert_eq!((c.r[3], c.calls), (42, 1));
+}
