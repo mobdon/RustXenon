@@ -1310,13 +1310,17 @@ struct PipelineKey {
 
 /// The [`Drawer::pipelines`] entry the last draw found, so the next draw
 /// with the same key takes it without a lookup. Its draws stamp `used`, not
-/// the entry: [`Drawer::drop_pipelines`] copies it to the entry before it
-/// evicts, and every change that removes entries drops the memo.
+/// the entry: [`Drawer::settle_last_pipeline`] copies it to the entry when
+/// the memo is replaced or before [`Drawer::drop_pipelines`] evicts, and
+/// every change that removes entries drops the memo.
 struct LastPipeline {
     key: PipelineKey,
     pipeline: wgpu::RenderPipeline,
     g1: wgpu::BindGroupLayout,
     used: u64,
+    /// The stamp the entry holds, so a memo drawn only once is settled
+    /// without hashing its key again.
+    entry_used: u64,
 }
 
 const CLEAR_WGSL: &str = "
@@ -4201,12 +4205,7 @@ impl Drawer {
         if self.pipelines.len() <= self.pipeline_cap {
             return;
         }
-        // The memo's draws stamped only the memo.
-        if let Some(l) = self.last_pipeline.take() {
-            if let Some((_, used, _)) = self.pipelines.get_mut(&l.key) {
-                *used = l.used;
-            }
-        }
+        self.settle_last_pipeline();
         while self.pipelines.len() > self.pipeline_cap {
             let Some(old) = self
                 .pipelines
@@ -5460,14 +5459,29 @@ impl Drawer {
         }
         let cached = self.cached_pipeline(key);
         if let Cached::Made(p, g1) = &cached {
+            self.settle_last_pipeline();
             self.last_pipeline = Some(LastPipeline {
                 key: key.clone(),
                 pipeline: p.clone(),
                 g1: g1.clone(),
                 used: self.pipeline_uses,
+                entry_used: self.pipeline_uses,
             });
         }
         cached
+    }
+
+    /// Takes the memo and copies its draws' stamp to its cache entry (they
+    /// stamped only the memo), so the eviction order sees a run's last draw.
+    fn settle_last_pipeline(&mut self) {
+        let Some(l) = self.last_pipeline.take() else {
+            return;
+        };
+        if l.used != l.entry_used {
+            if let Some((_, used, _)) = self.pipelines.get_mut(&l.key) {
+                *used = l.used;
+            }
+        }
     }
 
     /// `key`'s pipeline when the cache holds it, stamped as used now.
