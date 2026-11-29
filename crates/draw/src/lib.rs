@@ -2172,7 +2172,8 @@ struct Batch {
 
 impl Batch {
     /// The batch in `slot`, begun on a new command encoder when none is
-    /// recorded; a free function, so callers keep other fields borrowed.
+    /// recorded. It takes the slot, not the drawer, so callers keep the
+    /// drawer's other fields borrowed.
     fn of<'a>(slot: &'a mut Option<Batch>, device: &wgpu::Device) -> &'a mut Batch {
         slot.get_or_insert_with(|| Batch {
             pass: None,
@@ -9846,12 +9847,22 @@ mod tests {
         let mut want = [0; PASS_END_KINDS];
         want[PassEnd::Clear as usize] = 1;
         assert_eq!(d.timings.pass_ends, want);
+        d.batch = None;
+    }
+
+    /// The `[draw]` line's pass end names are in [`PassEnd`] order, each
+    /// once, so a count looked up by name is that kind's; no GPU needed.
+    #[test]
+    fn pass_end_names_follow_the_kinds() {
+        assert_eq!(PASS_END_NAMES[PassEnd::Key as usize], "key");
         assert_eq!(PASS_END_NAMES[PassEnd::Clear as usize], "clear");
         assert_eq!(
             PASS_END_NAMES[PassEnd::TargetClear as usize],
             "target clear"
         );
-        d.batch = None;
+        for (i, name) in PASS_END_NAMES.iter().enumerate() {
+            assert!(!PASS_END_NAMES[..i].contains(name), "{name} twice");
+        }
     }
 
     /// transfer.wgsl's `word_depth` makes exactly the depth the depth clear
