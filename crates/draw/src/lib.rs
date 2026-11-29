@@ -5475,7 +5475,7 @@ impl Drawer {
     /// A draw's own pipeline: [`Drawer::cached_pipeline`], or the last
     /// draw's when its key is the same (compared, not hashed: most draws
     /// follow one with the same state).
-    fn draw_pipeline(&mut self, key: &PipelineKey) -> Cached {
+    fn own_pipeline(&mut self, key: &PipelineKey) -> Cached {
         if let Some(l) = self.last_pipeline.as_mut().filter(|l| l.key == *key) {
             l.used = self.pipeline_uses;
             return Cached::Made(l.pipeline.clone(), l.g1.clone());
@@ -8132,7 +8132,7 @@ impl Drawer {
         self.pipeline_uses += 1;
         // The key names the modules and the texture layout: a cached
         // pipeline needs neither looked up.
-        let (pipeline, g1_layout) = match self.draw_pipeline(&key) {
+        let (pipeline, g1_layout) = match self.own_pipeline(&key) {
             Cached::Made(p, g1) => (p, g1),
             Cached::Failed(e) => return unsupported(e),
             Cached::Missing if self.async_pipelines => {
