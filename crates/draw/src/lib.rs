@@ -604,11 +604,16 @@ pub struct Timings {
     /// Render passes begun for resolve clears (also in `render_passes`)
     /// and for clearing reused targets.
     pub clear_passes: u32,
-    /// GPU time measured by timestamps around the batch's draw passes,
-    /// clear passes and resolve copies, with
-    /// [`Drawer::enable_gpu_timestamps`] on (zero otherwise); and the
-    /// passes measured.
-    pub gpu_passes: [Duration; 3],
+    /// GPU time measured by timestamps around the batch's passes, with
+    /// [`Drawer::enable_gpu_timestamps`] on (zero otherwise), indexed by
+    /// the kind of call that began each pass: [`TIMED_DRAWS`],
+    /// [`TIMED_CLEARS`] or [`TIMED_DISPATCHES`]. A shared pass is timed
+    /// whole under the kind of the call that began it: draws after a
+    /// resolve clear in its pass count as clear time, a clear in an open
+    /// draw pass as draw time, and texture and front buffer decodes in a
+    /// resolve's compute pass as dispatch time.
+    pub gpu_passes: [Duration; TIMED_KINDS],
+    /// Passes timed into `gpu_passes`.
     pub passes_timed: u32,
 }
 
@@ -689,8 +694,19 @@ impl std::ops::AddAssign<&Timings> for Timings {
     }
 }
 
-/// Kinds of [`PassEnd`], the length of [`Timings::pass_ends`].
-pub const PASS_END_KINDS: usize = 9;
+/// [`Timings::gpu_passes`] index of a pass begun for draws.
+pub const TIMED_DRAWS: usize = 0;
+/// [`Timings::gpu_passes`] index of a pass begun for a clear.
+pub const TIMED_CLEARS: usize = 1;
+/// [`Timings::gpu_passes`] index of a compute pass: resolves, their scaled
+/// copies and decodes.
+pub const TIMED_DISPATCHES: usize = 2;
+/// Kinds of timed pass, the length of [`Timings::gpu_passes`].
+pub const TIMED_KINDS: usize = TIMED_DISPATCHES + 1;
+
+/// Kinds of [`PassEnd`], the length of [`Timings::pass_ends`]: taken from
+/// its last variant, so a new one cannot index past the end.
+pub const PASS_END_KINDS: usize = PassEnd::TargetClear as usize + 1;
 
 /// Names of [`Timings::pass_ends`], in its order.
 pub const PASS_END_NAMES: [&str; PASS_END_KINDS] = [
@@ -1025,8 +1041,9 @@ struct GpuClock {
     set: wgpu::QuerySet,
     resolve: wgpu::Buffer,
     read: wgpu::Buffer,
-    /// Kind of each timed pass in the batch: 0 draw, 1 clear, 2 resolve.
-    kinds: Vec<u8>,
+    /// Kind of each timed pass in the batch, a [`Timings::gpu_passes`]
+    /// index ([`TIMED_DRAWS`] and so on).
+    kinds: Vec<usize>,
     /// Nanoseconds per tick.
     period: f32,
 }
@@ -1034,7 +1051,7 @@ struct GpuClock {
 impl GpuClock {
     /// The query set and the begin and end indices for the next `kind`
     /// pass, or `None` when the batch has timed as many as fit.
-    fn next(clock: &mut Option<GpuClock>, kind: u8) -> Option<(&wgpu::QuerySet, u32)> {
+    fn next(clock: &mut Option<GpuClock>, kind: usize) -> Option<(&wgpu::QuerySet, u32)> {
         let c = clock.as_mut()?;
         if c.kinds.len() as u64 >= GPU_CLOCK_PASSES {
             return None;
@@ -1045,7 +1062,7 @@ impl GpuClock {
 
     fn render(
         clock: &mut Option<GpuClock>,
-        kind: u8,
+        kind: usize,
     ) -> Option<wgpu::RenderPassTimestampWrites<'_>> {
         Self::next(clock, kind).map(|(query_set, i)| wgpu::RenderPassTimestampWrites {
             query_set,
@@ -1056,7 +1073,7 @@ impl GpuClock {
 
     fn compute(
         clock: &mut Option<GpuClock>,
-        kind: u8,
+        kind: usize,
     ) -> Option<wgpu::ComputePassTimestampWrites<'_>> {
         Self::next(clock, kind).map(|(query_set, i)| wgpu::ComputePassTimestampWrites {
             query_set,
@@ -1190,6 +1207,16 @@ impl RenderTargetKey {
             },
         }
     }
+}
+
+/// A draw pipeline looked up in the cache ([`Drawer::cached_pipeline`]).
+enum Cached {
+    /// Made, with the texture bind group layout of its slots.
+    Made(wgpu::RenderPipeline, wgpu::BindGroupLayout),
+    /// Not made, and why.
+    Failed(String),
+    /// Neither made nor failed yet.
+    Missing,
 }
 
 /// Why one draw or resolve was not done.
@@ -2062,6 +2089,9 @@ pub struct Drawer {
     compiler: Option<Compiler>,
     /// Pipelines the workers failed to make, and why.
     pipeline_errors: HashMap<PipelineKey, String>,
+    /// Keys of the pipelines made or queued for [`Self::superset_pass`],
+    /// counted in [`Self::memory_line`]; dropped with their pipeline.
+    widened: HashSet<PipelineKey>,
     /// Queue the end-of-replay write-back of kept resolves without waiting
     /// for it, and write it to guest memory when the next replay starts:
     /// the CPU sees resolve output one frame late, in exchange for no GPU
@@ -3407,6 +3437,7 @@ impl Drawer {
             superset_passes: std::env::var("XENON_SUPERSET_PASSES").as_deref() != Ok("0"),
             compiler: None,
             pipeline_errors: HashMap::default(),
+            widened: HashSet::default(),
             skip_resolve_writeback: std::env::var("XENON_RESOLVE_WRITEBACK").as_deref() == Ok("skip"),
             late_writeback: std::env::var("XENON_RESOLVE_WRITEBACK").as_deref() == Ok("late"),
             late_front_buffer: std::env::var("XENON_LATE_FRAME").as_deref() == Ok("1"),
@@ -3737,10 +3768,8 @@ impl Drawer {
             self.staged.capacity() >> 20,
             self.pipelines.len() + self.clear_pipelines.len(),
             pairs.len(),
-            // Widened for a superset pass: only those have a colour slot
-            // with no channel written (a draw's own slots each write some).
             (self.pipelines.keys())
-                .filter(|k| k.color.iter().flatten().any(|c| c.2.is_empty()))
+                .filter(|k| self.widened.contains(k))
                 .count(),
             self.pipeline_drops,
             self.modules.len(),
@@ -3928,6 +3957,7 @@ impl Drawer {
                 break;
             };
             self.pipelines.remove(&old);
+            self.widened.remove(&old);
             self.pipeline_drops += 1;
             for m in module_keys(&old) {
                 if self.pipelines.keys().any(|k| module_keys(k).contains(&m)) {
@@ -4929,7 +4959,7 @@ impl Drawer {
         for (i, &kind) in kinds.iter().enumerate() {
             let tick = |j: usize| u64::from_le_bytes(data[8 * j..][..8].try_into().unwrap());
             let ns = tick(2 * i + 1).saturating_sub(tick(2 * i)) as f64 * period;
-            self.timings.gpu_passes[kind as usize] += Duration::from_nanos(ns as u64);
+            self.timings.gpu_passes[kind] += Duration::from_nanos(ns as u64);
         }
         self.timings.passes_timed += kinds.len() as u32;
         self.timings.gpu_wait += t.elapsed();
@@ -5096,17 +5126,14 @@ impl Drawer {
             let format = self.host_format(k.format);
             wide.depth = Some((format, false, wgpu::CompareFunction::Always, None));
         }
-        self.pipeline_uses += 1;
-        if self.async_pipelines && !self.pipelines.contains_key(&wide) {
-            self.take_made();
+        // Unlike the draw's own pipeline, a widened one that is missing or
+        // failed is no reason to skip the draw: it keeps its own pass.
+        match self.cached_pipeline(&wide) {
+            Cached::Made(p, _) => return Ok(Some((p, open))),
+            Cached::Failed(_) => return Ok(None),
+            Cached::Missing => {}
         }
-        if let Some((p, used, _)) = self.pipelines.get_mut(&wide) {
-            *used = self.pipeline_uses;
-            return Ok(Some((p.clone(), open)));
-        }
-        if self.pipeline_errors.contains_key(&wide) {
-            return Ok(None);
-        }
+        self.widened.insert(wide.clone());
         if self.async_pipelines {
             self.queue_pipeline(wide, vs_t.clone(), ps_t.clone());
             return Ok(None);
@@ -5114,12 +5141,38 @@ impl Drawer {
         match self.make_pipeline(wide.clone(), vs_t, ps_t) {
             Ok((p, _)) => Ok(Some((p, open))),
             Err(Skip::Unsupported(why)) => {
-                // Drawn in a pass of its own, as before; not tried again.
-                self.pipeline_errors.insert(wide, why);
+                // Not tried again.
+                self.pipeline_failed(wide, why);
                 Ok(None)
             }
             Err(e) => Err(e),
         }
+    }
+
+    /// `key`'s pipeline from the cache, stamped as used now, after taking
+    /// in what the workers made; or why it could not be made.
+    fn cached_pipeline(&mut self, key: &PipelineKey) -> Cached {
+        if !self.pipelines.contains_key(key) && self.async_pipelines {
+            self.take_made();
+        }
+        if let Some((p, used, g1)) = self.pipelines.get_mut(key) {
+            *used = self.pipeline_uses;
+            return Cached::Made(p.clone(), g1.clone());
+        }
+        match self.pipeline_errors.get(key) {
+            Some(e) => Cached::Failed(e.clone()),
+            None => Cached::Missing,
+        }
+    }
+
+    /// Keeps why `key`'s pipeline could not be made, so it is not tried
+    /// again; the record is cleared when it reaches [`PIPELINE_CAP`].
+    fn pipeline_failed(&mut self, key: PipelineKey, why: String) {
+        if self.pipeline_errors.len() >= PIPELINE_CAP {
+            self.pipeline_errors.clear();
+        }
+        self.widened.remove(&key);
+        self.pipeline_errors.insert(key, why);
     }
 
     /// Makes `key`'s draw pipeline here from its translated shaders and
@@ -5160,8 +5213,7 @@ impl Drawer {
         if !matches!(open, Some(OpenPass::Compute(_))) {
             self.end_pass(why);
             self.timings.compute_passes += 1;
-            // Timed as a resolve: most dispatches in a batch are resolves.
-            let timestamp_writes = GpuClock::compute(&mut self.gpu_clock, 2);
+            let timestamp_writes = GpuClock::compute(&mut self.gpu_clock, TIMED_DISPATCHES);
             let batch = Batch::of(&mut self.batch, &self.device);
             let pass = (batch.enc)
                 .begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -5200,13 +5252,14 @@ impl Drawer {
     }
 
     /// The batch's render pass, begun on `key`'s targets (and timed as a
-    /// GpuClock `kind` pass) unless the open pass already draws to them.
+    /// [`Timings::gpu_passes`] `kind` pass) unless the open pass already
+    /// draws to them.
     fn pass(
         &mut self,
         key: PassKey,
         color: &[Option<wgpu::Texture>; 4],
         depth: Option<&wgpu::Texture>,
-        kind: u8,
+        kind: usize,
     ) -> (&mut wgpu::RenderPass<'static>, &mut Bound) {
         if !self.pass_open(&key) {
             self.end_pass(PassEnd::Key);
@@ -6106,12 +6159,7 @@ impl Drawer {
                         self.pipelines.insert(key, (p, self.pipeline_uses, g1));
                         self.drop_pipelines();
                     }
-                    Err(e) => {
-                        if self.pipeline_errors.len() >= PIPELINE_CAP {
-                            self.pipeline_errors.clear();
-                        }
-                        self.pipeline_errors.insert(key, e);
-                    }
+                    Err(e) => self.pipeline_failed(key, e),
                 }
             }
         }
@@ -7682,33 +7730,16 @@ impl Drawer {
         self.pipeline_uses += 1;
         // The key names the modules and the texture layout: a cached
         // pipeline needs neither looked up.
-        // The cached pipeline found with one lookup of the key (most draws).
-        let hit = (self.pipelines.get_mut(&key)).map(|(p, used, g1)| {
-            *used = self.pipeline_uses;
-            (p.clone(), g1.clone())
-        });
-        if hit.is_none() && self.async_pipelines {
-            self.take_made();
-            if let Some(e) = self.pipeline_errors.get(&key) {
-                return unsupported(e.clone());
-            }
-        }
-        let found = match hit {
-            Some(h) => Some(h),
-            None => (self.pipelines.get_mut(&key)).map(|(p, used, g1)| {
-                *used = self.pipeline_uses;
-                (p.clone(), g1.clone())
-            }),
-        };
-        let (pipeline, g1_layout) = match found {
-            Some(h) => h,
-            None if self.async_pipelines => {
+        let (pipeline, g1_layout) = match self.cached_pipeline(&key) {
+            Cached::Made(p, g1) => (p, g1),
+            Cached::Failed(e) => return unsupported(e),
+            Cached::Missing if self.async_pipelines => {
                 // Drawn from a later replay on, once a worker made it.
                 self.queue_pipeline(key, vs_t, ps_t);
                 self.timings.draws_waiting += 1;
                 return Ok(false);
             }
-            None => self.make_pipeline(key.clone(), &vs_t, &ps_t)?,
+            Cached::Missing => self.make_pipeline(key.clone(), &vs_t, &ps_t)?,
         };
         let wide = self.superset_pass(&key, pass_key, &vs_t, &ps_t)?;
         let t0 = t;
@@ -8080,7 +8111,7 @@ impl Drawer {
             (color_tex, depth_tex) = self.targets_of(pass_key, rows, msaa, report)?;
         }
         let s = self.scale;
-        let (pass, bound) = self.pass(use_key, &color_tex, depth_tex.as_ref(), 0);
+        let (pass, bound) = self.pass(use_key, &color_tex, depth_tex.as_ref(), TIMED_DRAWS);
         let t_pass = stamp();
         if bound.pipeline.as_ref() != Some(&pipeline) {
             pass.set_pipeline(&pipeline);
@@ -8317,7 +8348,7 @@ impl Drawer {
             self.end_pass(PassEnd::Clear);
             self.timings.clear_passes += 1;
         }
-        let (pass, bound) = self.pass(pass_key, &color_tex, depth_tex.as_ref(), 1);
+        let (pass, bound) = self.pass(pass_key, &color_tex, depth_tex.as_ref(), TIMED_CLEARS);
         pass.set_pipeline(&pipeline);
         pass.set_bind_group(0, &bg, &[offset]);
         // Over the whole target, as a pass begins, whatever a draw set.
@@ -8390,8 +8421,8 @@ impl Drawer {
             .then(|| RenderTargetKey::depth(&self.regs));
         // Both clears in one pass on both targets, which the draws after
         // them to the same targets continue; targets at one EDRAM base
-        // stay apart (the second clear's transfer orders them).
-        let apart = matches!(
+        // get a pass each (the second clear's transfer orders them).
+        let share_pass = matches!(
             (color_key, depth_key),
             (Some(c), Some(d)) if c.base_tiles != d.base_tiles
         );
@@ -8407,7 +8438,7 @@ impl Drawer {
                 formats::clear_color(key.format, value),
                 0.0,
                 0,
-                (colors, depth_key.filter(|_| apart)),
+                (colors, depth_key.filter(|_| share_pass)),
                 report,
             )?;
             self.timings.clears += t.elapsed();
@@ -8428,7 +8459,7 @@ impl Drawer {
                 [0.0; 4],
                 depth,
                 r.depth_clear & 0xFF,
-                (if apart { colors } else { [None; 4] }, Some(key)),
+                (if share_pass { colors } else { [None; 4] }, Some(key)),
                 report,
             )?;
             self.timings.clears += t.elapsed();
@@ -10068,7 +10099,12 @@ mod tests {
             format: TargetFormat::Rgba8,
         };
         let color = [Some(tex), None, None, None];
-        d.pass(([Some(key), None, None, None], None), &color, None, 0);
+        d.pass(
+            ([Some(key), None, None, None], None),
+            &color,
+            None,
+            TIMED_DRAWS,
+        );
         d.end_pass(PassEnd::Clear);
         d.end_pass(PassEnd::Flush);
         let mut want = [0; PASS_END_KINDS];
