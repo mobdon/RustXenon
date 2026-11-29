@@ -27,6 +27,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Fullscreen, Window, WindowId};
 use xenon_play::draw::{self, Hit, Page, View, ROWS};
+use xenon_play::gate::Owner;
 use xenon_play::settings::{Settings, FIELDS};
 use xenon_play::Game;
 
@@ -173,6 +174,10 @@ struct App {
     /// A message about the last thing done; it goes when the player moves on.
     note: Option<String>,
     running: Option<(Game, Child)>,
+    /// Holds every game started, so the game dies with the launcher; `None`
+    /// when Windows refused one, and then games run without it.
+    #[cfg(windows)]
+    job: Option<xenon_play::job::Job>,
     window: Option<(Rc<Window>, Surface)>,
     /// The backdrop of each page seen at this size, so a page switch is free.
     back: Vec<(usize, usize, Page, Vec<u32>)>,
@@ -199,6 +204,14 @@ impl App {
             scroll: [0; 2],
             note: None,
             running: None,
+            #[cfg(windows)]
+            job: xenon_play::job::Job::new()
+                .map_err(|e| {
+                    log(&format!(
+                        "no job object, a game may outlive the launcher: {e}"
+                    ))
+                })
+                .ok(),
             window: None,
             back: Vec::new(),
             pad: xinput::Reader::default(),
@@ -225,6 +238,14 @@ impl App {
             note: self.note.as_deref(),
             settings_err: self.settings_err.as_deref(),
             home: &self.home,
+        }
+    }
+
+    /// What holds the games now.
+    fn owner(&self) -> Owner<'_> {
+        match &self.running {
+            Some((g, _)) => Owner::Game(&g.title),
+            None => Owner::Free,
         }
     }
 
@@ -325,6 +346,10 @@ impl App {
         let Some(g) = self.games.get(self.sel[0]).cloned() else {
             return;
         };
+        if let Some(b) = self.owner().blocked_reason() {
+            self.note = Some(b.to_string());
+            return;
+        }
         self.note = None;
         // Its folder may have gone since the list was read.
         let spawned = xenon_play::load_game(&g.dir).and_then(|_| {
@@ -334,6 +359,14 @@ impl App {
         match spawned {
             Ok(child) => {
                 log(&format!("started {} (pid {})", g.dir.display(), child.id()));
+                #[cfg(windows)]
+                if let Some(job) = &self.job {
+                    if let Err(e) = job.add(&child) {
+                        log(&format!(
+                            "game not in the job, it may outlive the launcher: {e}"
+                        ));
+                    }
+                }
                 // Only a game that started goes to the top of the list.
                 let recent = xenon_play::add_recent(&xenon_play::load_recent(&self.home), &g.dir);
                 if let Err(e) = xenon_play::save_recent(&self.home, &recent) {
@@ -676,13 +709,10 @@ impl ApplicationHandler for App {
                     self.act(a);
                 }
             }
-            WindowEvent::DroppedFile(p) => {
-                if self.running.is_none() {
-                    self.add_folder(&p);
-                } else {
-                    self.note = Some("Close the game first, then drop the folder again.".into());
-                }
-            }
+            WindowEvent::DroppedFile(p) => match self.owner().blocked_reason() {
+                None => self.add_folder(&p),
+                Some(b) => self.note = Some(format!("{b} Then drop the folder again.")),
+            },
             WindowEvent::RedrawRequested => self.draw(),
             _ => {}
         }
