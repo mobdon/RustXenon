@@ -499,6 +499,14 @@ pub struct Timings {
     /// Guest vertex window, constants and index buffers: reading guest
     /// memory and uploading it, per draw.
     pub guest_data: Duration,
+    /// `guest_data` split by step: the window lookup (with the page counts
+    /// of [`Timings::frame_pages`]), syncing the window's parts, planning
+    /// what is staged and what bound again (constants, epilogue, the fit
+    /// check and a kept window read again), making room (`reserve`),
+    /// copying the window, then staging the rest (constants, float
+    /// constants, indices and record). Sampled like `setup_parts`; sampled
+    /// draws that took a slow path or flushed the batch are left out.
+    pub guest_parts: [Duration; 6],
     /// Texture decode (detile and convert) and upload, per draw.
     pub textures: Duration,
     /// Encoding and submitting draws (the GPU runs them asynchronously).
@@ -694,6 +702,9 @@ impl std::ops::AddAssign<&Timings> for Timings {
             *a += b;
         }
         self.guest_data += t.guest_data;
+        for (a, b) in self.guest_parts.iter_mut().zip(t.guest_parts) {
+            *a += b;
+        }
         self.textures += t.textures;
         self.submit += t.submit;
         self.gpu_wait += t.gpu_wait;
@@ -6820,10 +6831,10 @@ impl Drawer {
 
     /// The guest memory the vertex fetch constants in `mask` point at, as
     /// far as `reach` reads with vertex indices in `indices` (see
-    /// [`fetch_range`]), made ready to read (kept resolves under it written
-    /// back). Ranges less than [`WINDOW_GAP`] apart share one part (all of
-    /// them when some fetch reads past its buffer); the parts are staged
-    /// one after the other as one window. Returns the
+    /// [`fetch_range`]), for the caller to sync (write back kept resolves
+    /// under it) and read. Ranges less than [`WINDOW_GAP`] apart share one
+    /// part (all of them when some fetch reads past its buffer); the parts
+    /// are staged one after the other as one window. Returns the
     /// parts' physical `[lo, hi)` (none for no window), the window base and
     /// each constant's rebase words (see the shader binding contract); or,
     /// when the window is one part and a window staged in the arena holds
@@ -6834,7 +6845,6 @@ impl Drawer {
         &mut self,
         mask: u128,
         indices: Option<(u32, u32)>,
-        mem: &mut Tracked,
         report: &mut Report,
     ) -> Result<
         (
@@ -6846,7 +6856,7 @@ impl Drawer {
         Skip,
     > {
         let mut scratch = std::mem::take(&mut self.window_scratch);
-        let window = self.guest_window_in(&mut scratch, mask, indices, mem, report);
+        let window = self.guest_window_in(&mut scratch, mask, indices, report);
         self.window_scratch = scratch;
         window
     }
@@ -6858,7 +6868,6 @@ impl Drawer {
         scratch: &mut WindowScratch,
         mask: u128,
         indices: Option<(u32, u32)>,
-        mem: &mut Tracked,
         report: &mut Report,
     ) -> Result<
         (
@@ -6938,9 +6947,6 @@ impl Drawer {
         }
         for &(k, p) in part_of.iter() {
             rebase[k as usize] = ((lo + at[p]) as i64 - parts[p].0 as i64) as i32 / 4;
-        }
-        for &(lo, hi) in &parts {
-            self.sync(mem, lo, hi)?;
         }
         Ok((parts, lo as u32, rebase, None))
     }
@@ -8341,9 +8347,15 @@ impl Drawer {
         reach.extend(&vs_t.info.vertex_fetch_reach);
         reach.extend(&ps_t.info.vertex_fetch_reach);
         let indices = offset_range(idx.min_max, self.regs.get(regs::VGT_INDX_OFFSET));
+        let t_guest = t;
         let (mut read, window_base, rebase, staged) =
-            self.guest_window(vf_mask, indices, mem, report)?;
+            self.guest_window(vf_mask, indices, report)?;
         self.count_reads(index_guest);
+        let t_lookup = stamp();
+        for &(lo, hi) in &read {
+            self.sync(mem, lo, hi)?;
+        }
+        let t_sync = stamp();
         let gen = self.consts_gen;
         let consts = match &self.consts_built {
             Some((g, c)) if *g == gen => *c,
@@ -8434,6 +8446,7 @@ impl Drawer {
         if kept_window.is_none() {
             report.timings.guest_bytes += read.iter().map(|(lo, hi)| hi - lo).sum::<u64>();
         }
+        let t_plan = stamp();
         // A full arena submits the batch in `reserve`: submit time, not
         // guest data.
         let submit = self.timings.submit;
@@ -8443,6 +8456,7 @@ impl Drawer {
             kept_floats.map(|k| k.is_none()),
             kept_index.is_none(),
         ))?;
+        let t_reserve = stamp();
         let window_slice = match kept_window {
             Some((w, len)) => {
                 self.timings.windows_reused += 1;
@@ -8482,6 +8496,7 @@ impl Drawer {
                 (first.0, last.0 + last.1 - first.0)
             }
         };
+        let t_window = stamp();
         let consts_slice = match kept_consts {
             Some(s) => {
                 self.timings.consts_reused += 1;
@@ -8549,6 +8564,15 @@ impl Drawer {
         ];
         let flushed = self.timings.submit - submit;
         self.timings.guest_data += lap(&mut t).saturating_sub(flushed);
+        // Left out, as in `setup_parts`: a slow path scaled by PART_SAMPLE
+        // would swamp the split, and a flush is submit time.
+        let slow = slow0.is_some_and(|s| s != self.slow_work());
+        let marks = (t_lookup, t_sync, t_plan, t_reserve, t_window);
+        if let (false, true, (Some(a), Some(b), Some(c), Some(d), Some(e))) =
+            (slow, flushed.is_zero(), marks)
+        {
+            add_sampled(&mut self.timings.guest_parts, &[t_guest, a, b, c, d, e, t]);
+        }
         if self
             .texture_log
             .is_some_and(|h| h.is_none_or(|h| h == ps.hash))
