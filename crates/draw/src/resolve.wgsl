@@ -422,7 +422,8 @@ struct DecodeParams {
     // Texels out per texel read on each axis (0 as 1): a guest texture
     // drawn at a scale above 1 where no scaled copy holds its rows.
     up: u32,
-    pad1: u32,
+    // kept_* only: the texture row of decoded row 0.
+    to_y: u32,
     pad2: u32,
 }
 
@@ -430,11 +431,33 @@ struct DecodeParams {
 @group(0) @binding(6) var<storage, read_write> texels: array<u32>;
 @group(0) @binding(7) var<uniform> dp: DecodeParams;
 
+// Kept-resolve textures take their texels in place (a storage write
+// instead of rows in `texels` and a copy, which at a scale above 1 was most
+// of their cost): decode_8888's or decode_float's texel, at row
+// dp.to_y + id.y of the level bound.
+@group(0) @binding(8) var kept_rgba8: texture_storage_2d<rgba8unorm, write>;
+@group(0) @binding(9) var kept_rgba16f: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(10) var kept_rgba32f: texture_storage_2d<rgba32float, write>;
+
 @compute @workgroup_size(8, 8)
 fn decode_8888(@builtin(global_invocation_id) id: vec3<u32>) {
     if id.x >= dp.w || id.y >= dp.h {
         return;
     }
+    texels[id.y * dp.row_words + id.x] = texel_8888(id.xy);
+}
+
+@compute @workgroup_size(8, 8)
+fn kept_8888(@builtin(global_invocation_id) id: vec3<u32>) {
+    if id.x >= dp.w || id.y >= dp.h {
+        return;
+    }
+    // k / 255 stores back as k.
+    textureStore(kept_rgba8, vec2<u32>(id.x, dp.to_y + id.y), unpack4x8unorm(texel_8888(id.xy)));
+}
+
+// decode_8888's texel `id`: R in the low byte.
+fn texel_8888(id: vec2<u32>) -> u32 {
     let up = max(dp.up, 1u);
     let x = id.x / up;
     let y = (dp.y0 + id.y) / up;
@@ -450,7 +473,7 @@ fn decode_8888(@builtin(global_invocation_id) id: vec3<u32>) {
         }
         out |= b << (8u * i);
     }
-    texels[id.y * dp.row_words + id.x] = out;
+    return out;
 }
 
 // xenon_texture::convert::unorm24_to_f32 (Xenia UNorm24To32): exact, as
@@ -486,6 +509,44 @@ fn decode_float(@builtin(global_invocation_id) id: vec3<u32>) {
     if id.x >= dp.w || id.y >= dp.h {
         return;
     }
+    let out = texel_float(id.xy);
+    if is_f32_mode() {
+        for (var i = 0u; i < 4u; i++) {
+            texels[id.y * dp.row_words + id.x * 4u + i] = out[i];
+        }
+        return;
+    }
+    texels[id.y * dp.row_words + id.x * 2u] = out[0] | (out[1] << 16u);
+    texels[id.y * dp.row_words + id.x * 2u + 1u] = out[2] | (out[3] << 16u);
+}
+
+// The decode_float modes that make Rgba32Float texels.
+fn is_f32_mode() -> bool {
+    return dp.mode == 0u || dp.mode == 3u || dp.mode == 5u;
+}
+
+@compute @workgroup_size(8, 8)
+fn kept_float32(@builtin(global_invocation_id) id: vec3<u32>) {
+    if id.x >= dp.w || id.y >= dp.h {
+        return;
+    }
+    let at = vec2<u32>(id.x, dp.to_y + id.y);
+    textureStore(kept_rgba32f, at, bitcast<vec4<f32>>(texel_float(id.xy)));
+}
+
+@compute @workgroup_size(8, 8)
+fn kept_float16(@builtin(global_invocation_id) id: vec3<u32>) {
+    if id.x >= dp.w || id.y >= dp.h {
+        return;
+    }
+    let o = texel_float(id.xy);
+    let c = vec4<f32>(unpack2x16float(o.x | (o.y << 16u)), unpack2x16float(o.z | (o.w << 16u)));
+    textureStore(kept_rgba16f, vec2<u32>(id.x, dp.to_y + id.y), c);
+}
+
+// decode_float's texel `id`: f32 bits per channel (is_f32_mode), else
+// half bits in the low 16 of each.
+fn texel_float(id: vec2<u32>) -> vec4<u32> {
     let up = max(dp.up, 1u);
     let x = id.x / up;
     let y = (dp.y0 + id.y) / up;
@@ -531,17 +592,10 @@ fn decode_float(@builtin(global_invocation_id) id: vec3<u32>) {
             out[i] = 0u;
         }
     }
-    if dp.mode == 0u || dp.mode == 3u || dp.mode == 5u {
-        for (var i = 0u; i < 4u; i++) {
-            texels[id.y * dp.row_words + id.x * 4u + i] = out[i];
-        }
-        return;
-    }
-    if dp.mode != 2u && dp.mode != 7u {
+    if !is_f32_mode() && dp.mode != 2u && dp.mode != 7u {
         for (var i = 0u; i < 4u; i++) {
             out[i] = half_bits(out[i]);
         }
     }
-    texels[id.y * dp.row_words + id.x * 2u] = out[0] | (out[1] << 16u);
-    texels[id.y * dp.row_words + id.x * 2u + 1u] = out[2] | (out[3] << 16u);
+    return vec4<u32>(out[0], out[1], out[2], out[3]);
 }

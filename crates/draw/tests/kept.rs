@@ -359,7 +359,8 @@ fn decodes_join_the_batch() {
 
 /// Two resolves back to back, then a draw sampling the second: both
 /// resolves and the decode after them share one compute pass (the
-/// decode's texel copy ends it), and draw what the guest path draws; the
+/// decode writes the texture in it, no copy ends it), and draw what the
+/// guest path draws; the
 /// first resolve, written back, holds the same bytes as the second.
 #[test]
 fn back_to_back_resolves_share_a_compute_pass() {
@@ -388,10 +389,10 @@ fn back_to_back_resolves_share_a_compute_pass() {
         t.pass_ends[i.expect("a pass end name")]
     };
     // The paint's pass ends at the first resolve, the dispatches' at the
-    // decode's copy, the sample's at the flush.
+    // sample's draw (a new pass key), the sample's at the flush.
     assert_eq!(
-        (end("resolve"), end("copy"), end("flush")),
-        (1, 1, 1),
+        (end("resolve"), end("key"), end("copy"), end("flush")),
+        (1, 1, 0, 1),
         "{t:?}"
     );
     let img = d.read_render_target(OUT, 0, 0, W, H).unwrap();
