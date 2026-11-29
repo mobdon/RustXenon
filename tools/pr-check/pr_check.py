@@ -257,6 +257,13 @@ def fetch(get, repo, number):
     return pr, files, sizes, messages
 
 
+def log_safe(text):
+    """Escapes control characters, such as newlines in a file name, so
+    pull request text cannot start a log line that the runner reads as a
+    workflow command (`::error::` and the like)."""
+    return "".join(c if c.isprintable() else repr(c)[1:-1] for c in text)
+
+
 def main(environ, get=None):
     """Runs the check; returns the process exit code."""
     try:
@@ -269,12 +276,12 @@ def main(environ, get=None):
             get = api_getter(environ.get("GITHUB_API_URL", "https://api.github.com"), environ["GITHUB_TOKEN"])
         problems = check(*fetch(get, environ["GITHUB_REPOSITORY"], environ["PR_NUMBER"]), hashes)
     except (CheckError, OSError, KeyError, TypeError) as error:
-        print(f"pr-check could not run, failing closed: {error}")
+        print(f"pr-check could not run, failing closed: {log_safe(str(error))}")
         return 2
     if problems:
         print("pr-check found problems (see DATA-RULES.md and AGENTS.md):")
         for problem in problems:
-            print(f"  - {problem}")
+            print(f"  - {log_safe(problem)}")
         return 1
     print("pr-check: no problems")
     return 0

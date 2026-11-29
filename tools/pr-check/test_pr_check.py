@@ -250,6 +250,10 @@ class Main(unittest.TestCase):
 
         self.assertEqual(self.quiet_main(self.ENV, get), 2)
 
+    def test_log_safe_escapes_control_characters(self):
+        self.assertEqual(pr_check.log_safe("a\n::error::x\r\x1b"), "a\\n::error::x\\r\\x1b")
+        self.assertEqual(pr_check.log_safe("crates/x/a.rs"), "crates/x/a.rs")
+
     def test_missing_environment_fails_closed(self):
         self.assertEqual(self.quiet_main({}, self.fake_get([])), 2)
 
