@@ -1235,17 +1235,91 @@ mod sse {
         words(f(ftz(ps(a)), ftz(ps(b))))
     }
 
+    /// `|x|` doubled and rotated so that `0 < |x| < m` is the bottom of the
+    /// signed range, below `limit(m)`. Zeros, NaNs and infinities sit above.
+    #[inline(always)]
+    fn rot(x: __m128) -> __m128i {
+        unsafe {
+            let i = _mm_castps_si128(x);
+            _mm_add_epi32(_mm_add_epi32(i, i), _mm_set1_epi32(0x7FFF_FFFF))
+        }
+    }
+    /// [`rot`] of a lane holding the bits `m`, splatted: `rot(x)` is below
+    /// it exactly when `0 < |x| < m`. Valid for `0 < m < 0x4000_0000` (2.0).
+    #[inline(always)]
+    fn limit(m: u32) -> __m128i {
+        unsafe { _mm_set1_epi32((0x8000_0000 + 2 * m - 1) as i32) }
+    }
+    /// Lanes with `0 < |x| < m`, where `m` is the bits of a positive float.
+    #[inline(always)]
+    fn below(x: __m128, m: u32) -> __m128i {
+        unsafe { _mm_cmpgt_epi32(limit(m), rot(x)) }
+    }
+    /// Bits of the smallest normal float, 2^-126: a nonzero magnitude
+    /// below it is a denormal.
+    const MIN_NORMAL: u32 = 0x0080_0000;
+    /// Lanes where `x` is a denormal.
+    #[inline(always)]
+    fn denormal(x: __m128) -> __m128i {
+        below(x, MIN_NORMAL)
+    }
+    /// True when any lane of `bad` is set or `r` holds a NaN.
+    #[inline(always)]
+    fn any(bad: __m128i, r: __m128) -> bool {
+        unsafe { _mm_movemask_ps(_mm_or_ps(_mm_castsi128_ps(bad), _mm_cmpunord_ps(r, r))) != 0 }
+    }
+
+    // Fast paths that skip the flushing: the unflushed result is returned
+    // when it provably equals the flushed one, else the flushing code runs.
+    //
+    // A sum or difference of unflushed inputs is right when it is zero,
+    // infinite or at least 2^-100 in magnitude. A denormal input `d` then
+    // either cancels another denormal exactly (zero, of the same sign as
+    // with flushing) or meets a `y` above 2^-101, whose half ulp exceeds
+    // `|d|`, so `y + d` rounds to `y`. A NaN result covers NaN operands and
+    // invalid operations. Products and fused sums have no such bound (a
+    // denormal times a large number is a normal; a denormal addend can tip
+    // a rounding tie), so they check their inputs for denormals and their
+    // result for a denormal or NaN.
+    //
+    // The flushing fallback stays inline: as a cold out-of-line call it
+    // made a 4 vmaddfp + 4 vaddfp loop 15% slower (40% with operands by
+    // reference), since the call clobbers the vector registers around it.
+    const SUM_EXACT: u32 = 0x0D80_0000; // 2^-100
+
+    #[inline(always)]
+    fn sum(r: __m128) -> Option<V128> {
+        (!any(below(r, SUM_EXACT), r)).then(|| words(r))
+    }
     #[inline(always)]
     pub fn add(a: V128, b: V128) -> Option<V128> {
-        unsafe { bin(a, b, |x, y| _mm_add_ps(x, y)) }
+        unsafe { sum(_mm_add_ps(ps(a), ps(b))).or_else(|| bin(a, b, |x, y| _mm_add_ps(x, y))) }
     }
     #[inline(always)]
     pub fn sub(a: V128, b: V128) -> Option<V128> {
-        unsafe { bin(a, b, |x, y| _mm_sub_ps(x, y)) }
+        unsafe { sum(_mm_sub_ps(ps(a), ps(b))).or_else(|| bin(a, b, |x, y| _mm_sub_ps(x, y))) }
     }
     #[inline(always)]
     pub fn mul(a: V128, b: V128) -> Option<V128> {
-        unsafe { bin(a, b, |x, y| _mm_mul_ps(x, y)) }
+        unsafe {
+            let (x, y) = (ps(a), ps(b));
+            let r = _mm_mul_ps(x, y);
+            let bad = _mm_or_si128(_mm_or_si128(denormal(x), denormal(y)), denormal(r));
+            if !any(bad, r) {
+                return Some(words(r));
+            }
+            bin(a, b, |x, y| _mm_mul_ps(x, y))
+        }
+    }
+    /// The fast-path test of a fused result `r` of `x`, `y`, `z`.
+    #[cfg(target_feature = "fma")]
+    #[inline(always)]
+    fn fused(x: __m128, y: __m128, z: __m128, r: __m128) -> Option<V128> {
+        unsafe {
+            // `fma` implies SSE4.1: one compare of the signed minimum.
+            let m = _mm_min_epi32(_mm_min_epi32(rot(x), rot(y)), _mm_min_epi32(rot(z), rot(r)));
+            (!any(_mm_cmpgt_epi32(limit(MIN_NORMAL), m), r)).then(|| words(r))
+        }
     }
     // `maxps` / `minps` give the second operand on equality; the scalar code
     // picks +0 (max) or -0 (min) there, which is the AND / OR of the bits.
@@ -1280,6 +1354,10 @@ mod sse {
     pub fn madd(a: V128, c: V128, b: V128) -> Option<V128> {
         unsafe {
             let (x, y, z) = (ps(a), ps(b), ps(c));
+            let r = fused(x, y, z, _mm_fmadd_ps(x, z, y));
+            if r.is_some() {
+                return r;
+            }
             if nans(x, y) | nans(z, z) != 0 {
                 return None;
             }
@@ -1293,6 +1371,11 @@ mod sse {
     pub fn nmsub(a: V128, c: V128, b: V128) -> Option<V128> {
         unsafe {
             let (x, y, z) = (ps(a), ps(b), ps(c));
+            let neg = splat(0x8000_0000);
+            let r = fused(x, y, z, _mm_xor_ps(_mm_fmsub_ps(x, z, y), neg));
+            if r.is_some() {
+                return r;
+            }
             if nans(x, y) | nans(z, z) != 0 {
                 return None;
             }
@@ -1834,6 +1917,55 @@ mod tests {
         assert_eq!(vmsum3fp(one, [0x3F80_0000, 0, 0, 0x7FC0_0000]), one);
         // Denormal products are flushed.
         assert_eq!(vmulfp([0x0080_0000; 4], [0x3F00_0000; 4]), [0; 4]);
+    }
+
+    /// The cases the unflushed fast paths must hand to the flushing code.
+    #[test]
+    fn denormals_flush_on_fast_paths() {
+        let (d, nd) = ([0x0000_0001; 4], [0x8000_0001; 4]);
+        let one = [0x3F80_0000; 4];
+        // A denormal next to a normal sum is absorbed either way.
+        assert_eq!(vaddfp(one, d), one);
+        // Denormals cancelling give +0, as +0 + -0 does after flushing.
+        assert_eq!(vaddfp(d, nd), [0; 4]);
+        assert_eq!(vsubfp(nd, nd), [0; 4]);
+        // Two denormals summing to a normal: flushed, they give zeros.
+        let big_d = [0x007F_FFFF; 4];
+        assert_eq!(vaddfp(big_d, big_d), [0; 4]);
+        assert_eq!(vaddfp(big_d.map(|w| w | 0x8000_0000), nd), [0x8000_0000; 4]);
+        // A small normal plus a denormal: the denormal counts as zero.
+        // `small + d` is a tie that rounds back to `small` anyway; with
+        // `big_d` the unflushed sum would differ.
+        let small = [0x0100_0000; 4];
+        assert_eq!(vaddfp(small, d), small);
+        assert_eq!(vaddfp(small, big_d), small);
+        // Below the sum bound (2^-103 < 2^-100) a denormal still moves the
+        // unflushed sum, so the flushing code must run.
+        assert_eq!(vaddfp([0x0C00_0000; 4], big_d), [0x0C00_0000; 4]);
+        // A normal difference that lands on a denormal is flushed.
+        assert_eq!(vsubfp([0x0080_0001; 4], [0x0080_0000; 4]), [0; 4]);
+        // A denormal times a large number is a normal unless flushed.
+        let huge = [0x7E80_0000; 4];
+        assert_eq!(vmulfp(big_d, huge), [0; 4]);
+        assert_eq!(vmaddfp(big_d, huge, one), one);
+        assert_eq!(vnmsubfp(huge, big_d, one), one);
+        // A denormal addend tips a rounding tie of the exact product
+        // (1 + 2^-12)^2 = 1 + 2^-11 + 2^-24 unless it is flushed.
+        let a = [0x3F80_0800; 4];
+        assert_eq!(vmaddfp(a, a, d), [0x3F80_1000; 4]);
+        assert_eq!(vmaddfp(a, a, [0; 4]), [0x3F80_1000; 4]);
+        // Infinities pass through; invalid sums give the default NaN.
+        let inf = [0x7F80_0000; 4];
+        assert_eq!(vaddfp(inf, one), inf);
+        assert_eq!(vaddfp(inf, inf.map(|w| w | 0x8000_0000)), [DEFAULT_NAN; 4]);
+        assert_eq!(vmulfp(inf, [0; 4]), [DEFAULT_NAN; 4]);
+        assert_eq!(vmaddfp(one, one, inf), inf);
+        // Overflow gives an infinity, not a NaN.
+        assert_eq!(vmulfp(huge, huge), inf);
+        // A quiet NaN result keeps the first NaN operand.
+        let (q1, q2) = ([0x7FC0_0001; 4], [0xFFC0_0002; 4]);
+        assert_eq!(vaddfp(q2, q1), q2);
+        assert_eq!(vmaddfp(one, q1, q2), q2);
     }
 
     /// Fast path against scalar code for the hot helpers:
