@@ -4434,7 +4434,8 @@ impl Drawer {
             return true;
         }
         // Queued by a draw already: it arrives as that draw's, not warmed.
-        if self.compiler().building.contains(key) {
+        // Translating may also have taken that draw's finished pipeline in.
+        if self.pipelines.contains_key(key) || self.compiler().building.contains(key) {
             return true;
         }
         self.queue_pipeline(key.clone(), vs_t, ps_t);
