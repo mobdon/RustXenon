@@ -97,6 +97,12 @@ def word_hash(word):
     return hashlib.sha256(word.lower().encode("utf-8")).hexdigest()
 
 
+def is_doc_image(path):
+    """Documentation images are the only binary files the repo takes."""
+    lower = path.lower()
+    return lower.startswith(ALLOWED_PNG_PREFIX) and lower.endswith(".png")
+
+
 def path_problems(path):
     """Returns the data-rule problems of one added or changed path."""
     lower = path.lower()
@@ -107,7 +113,7 @@ def path_problems(path):
             "(and README.md, tests/<name>/test.toml)"
         )
     suffix = next((s for s in DENIED_SUFFIXES if lower.endswith(s)), None)
-    if suffix and not (suffix == ".png" and lower.startswith(ALLOWED_PNG_PREFIX)):
+    if suffix and not (suffix == ".png" and is_doc_image(path)):
         problems.append(f"{path}: {suffix} files are game data or run output")
     folders = lower.split("/")[:-1]
     folder = next((d for d in folders if d in DENIED_ANY_DIRS), None)
@@ -177,8 +183,12 @@ def check(pr, files, sizes, hashes):
         problems += path_problems(path)
         problems += word_problems(f"path {path}", path, hashes)
         problems += word_problems(f"added lines of {path}", "\n".join(added_lines(f.get("patch"))), hashes)
+        if f.get("patch") is None and f.get("changes") != 0 and not is_doc_image(path):
+            # GitHub leaves the patch out for binary files and very large
+            # diffs; their added text cannot be checked, so they fail.
+            problems.append(f"{path}: no diff from the API (binary or too large), so it cannot be checked")
         size = sizes.get(path)
-        if size is None:
+        if not isinstance(size, int):
             problems.append(f"{path}: size unknown at the head commit")
         elif size > MAX_FILE_BYTES:
             problems.append(f"{path}: {size} bytes is over the {MAX_FILE_BYTES} byte limit")
@@ -225,7 +235,7 @@ def fetch(get, repo, number):
     tree = get(f"/repos/{repo}/git/trees/{pr['head']['sha']}?recursive=1")
     if not isinstance(tree, dict) or tree.get("truncated") or "tree" not in tree:
         raise CheckError("GitHub API returned no complete tree of the head commit")
-    sizes = {e["path"]: e.get("size", 0) for e in tree["tree"] if e.get("type") == "blob"}
+    sizes = {e["path"]: e.get("size") for e in tree["tree"] if e.get("type") == "blob"}
     return pr, files, sizes
 
 

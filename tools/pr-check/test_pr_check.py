@@ -89,14 +89,32 @@ class PathRules(unittest.TestCase):
 class SizeRule(unittest.TestCase):
     def test_limit_is_inclusive(self):
         path = "crates/x/data.bin"
-        at = run_check(files=[changed(path, patch=None)], sizes={path: pr_check.MAX_FILE_BYTES})
-        over = run_check(files=[changed(path, patch=None)], sizes={path: pr_check.MAX_FILE_BYTES + 1})
+        at = run_check(files=[changed(path)], sizes={path: pr_check.MAX_FILE_BYTES})
+        over = run_check(files=[changed(path)], sizes={path: pr_check.MAX_FILE_BYTES + 1})
         self.assertEqual(at, [])
         self.assertEqual(len(over), 1)
         self.assertIn("byte limit", over[0])
 
     def test_unknown_size_fails_closed(self):
         self.assertIn("size unknown", run_check(files=[changed("a.rs")], sizes={})[0])
+
+    def test_blob_without_size_fails_closed(self):
+        tree = {"truncated": False, "tree": [{"path": "a.rs", "type": "blob"}]}
+        _, files, sizes = pr_check.fetch(Main.fake_get(None, [changed("a.rs")], tree=tree), "o/r", "7")
+        self.assertIn("size unknown", run_check(files=files, sizes=sizes)[0])
+
+
+class PatchRule(unittest.TestCase):
+    def test_missing_patch_fails(self):
+        for path in ("crates/x/dump.bin", "crates/x/tables.rs"):
+            with self.subTest(path=path):
+                problems = run_check(files=[changed(path, patch=None)])
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn("no diff", problems[0])
+
+    def test_doc_image_and_unchanged_rename_pass(self):
+        rename = dict(changed("crates/x/b.rs", patch=None, status="renamed"), changes=0)
+        self.assertEqual(run_check(files=[changed("docs/img/a.png", patch=None), rename]), [])
 
 
 class BodyRule(unittest.TestCase):

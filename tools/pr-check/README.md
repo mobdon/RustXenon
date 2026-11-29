@@ -9,6 +9,8 @@ request:
   Rust), or a `games/` path other than `games/<sha256>/hooks.toml`,
   `games/<sha256>/tests/<name>/test.toml` and `games/README.md`;
 - adds or changes a file over 1 MB (sizes from the head commit's tree);
+- adds or changes a file the API gives no diff for (binary or too large),
+  other than a `docs/` PNG image;
 - has a body without text under each of the headings `Compiled`,
   `Unit tested`, `Run in game` and `Seen by a person`;
 - has a word in its title, body, branch name, changed paths or added lines
