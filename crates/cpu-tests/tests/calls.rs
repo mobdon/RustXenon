@@ -134,20 +134,51 @@ fn sc_reports_its_address() {
     syscall(&rt(), &mut Context::new());
 }
 
-// Registers in locals (emit::promote): leaf functions keep guest registers
-// in Rust locals and store them back before a tail call or a return.
+// Registers in locals (emit::promote): functions keep guest registers in
+// locals, store the ones they wrote before a call or a return, and load
+// them all again after a call that returns.
 
 #[test]
-fn leaf_functions_are_promoted_and_callers_are_not() {
-    for name in ["jump_local", "promo_tail", "promo_cond", "trap_eq"] {
+fn callers_and_leaves_are_promoted() {
+    for name in [
+        "jump_local",
+        "promo_tail",
+        "promo_cond",
+        "trap_eq",
+        "call_bl",
+        "call_bctrl",
+        "call_blrl",
+    ] {
         assert!(
             PROMOTED.contains(&name),
             "{name} not promoted: {PROMOTED:?}"
         );
     }
-    // A call that returns into the function keeps the context layout.
-    for name in ["call_bl", "call_bctrl", "call_blrl"] {
-        assert!(!PROMOTED.contains(&name), "{name} promoted");
+}
+
+/// A promoted caller passes every argument, sees the callee's result and
+/// link register, and keeps working with what the callee left.
+#[test]
+fn promoted_calls_store_before_and_reload_after() {
+    fn set7(_: &Runtime, c: &mut Context) {
+        c.r[3] = 7;
+    }
+    let mut runtime = rt();
+    runtime.register(CALLEE, callee);
+    runtime.register(0x8230_0000, set7);
+    let rt = runtime;
+    let mut c = args();
+    call_bl_promoted(&rt, &mut c);
+    assert_eq!(c.r[3], 0xFFFF_FFFF_0000_0001);
+    assert_eq!(c.lr, 0x8200_0004);
+    for f in [
+        call_bctrl_promoted as xenon_rt::runtime::GuestFn,
+        call_blrl_promoted,
+    ] {
+        let mut c = Context::new();
+        c.r[4] = 0x8230_0000;
+        f(&rt, &mut c);
+        assert_eq!((c.r[3], c.lr), (7, 0x8200_0008));
     }
 }
 

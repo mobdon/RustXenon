@@ -8,7 +8,7 @@
 //!
 //! Emitted code assumes these names are in scope: `rt: &Runtime`,
 //! `c: &mut Context`, a mutable `pc: u32` loop variable, and the modules
-//! `ops`, `fpu`, `vmx` from `xenon_rt`. See [`crate::emit::function`].
+//! `cr`, `ops`, `fpu`, `vmx` from `xenon_rt`. See [`crate::emit::function`].
 //!
 //! The shape (one statement string per instruction, local branches set `pc`,
 //! everything else goes through `rt.call`) is carried over from the authors'
@@ -91,9 +91,9 @@ fn bc_cond(bo: u32, bi: u32) -> (String, String) {
     }
     if bo & 0x10 == 0 {
         parts.push(if bo & 8 != 0 {
-            format!("c.bit({bi})")
+            format!("cr::bit(c.cr, {bi})")
         } else {
-            format!("!c.bit({bi})")
+            format!("!cr::bit(c.cr, {bi})")
         });
     }
     let cond = if parts.is_empty() {
@@ -305,7 +305,7 @@ fn vcmp(name: &'static str, d: u32, a: u32, b: u32, rc: bool) -> String {
     let f = name.trim_end_matches("128");
     if rc {
         let cr = if f == "vcmpbfp" { "cr6_bounds" } else { "cr6" };
-        format!("{{ let r = vmx::{f}(c.v[{a}], c.v[{b}]); c.v[{d}] = r; c.set_cr_field(6, vmx::{cr}(r)); }}")
+        format!("{{ let r = vmx::{f}(c.v[{a}], c.v[{b}]); c.v[{d}] = r; c.cr = cr::set_field(c.cr, 6, vmx::{cr}(r)); }}")
     } else {
         format!("c.v[{d}] = vmx::{f}(c.v[{a}], c.v[{b}]);")
     }
@@ -619,17 +619,17 @@ pub fn translate(w: u32, pc: u32, func: &Func) -> Ins {
     let mut ends = false;
 
     let rec_a = if rc {
-        format!(" c.rec(c.r[{a}]);")
+        format!(" c.cr = cr::rec(c.cr, c.so, c.r[{a}]);")
     } else {
         String::new()
     };
     let rec_d = if rc {
-        format!(" c.rec(c.r[{d}]);")
+        format!(" c.cr = cr::rec(c.cr, c.so, c.r[{d}]);")
     } else {
         String::new()
     };
     let rec_f = if rc {
-        " c.set_cr_field(1, c.fpscr >> 28);".to_string()
+        " c.cr = cr::set_field(c.cr, 1, c.fpscr >> 28);".to_string()
     } else {
         String::new()
     };
@@ -662,28 +662,36 @@ pub fn translate(w: u32, pc: u32, func: &Func) -> Ins {
         10 => {
             let crf = d >> 2;
             Some(if d & 1 != 0 {
-                ("cmpldi", format!("c.cmp_u({crf}, c.r[{a}], {ui:#x});"))
+                (
+                    "cmpldi",
+                    format!("c.cr = cr::cmp_u(c.cr, c.so, {crf}, c.r[{a}], {ui:#x});"),
+                )
             } else {
                 (
                     "cmplwi",
-                    format!("c.cmp_u({crf}, c.r[{a}] as u32 as u64, {ui:#x});"),
+                    format!(
+                        "c.cr = cr::cmp_u(c.cr, c.so, {crf}, c.r[{a}] as u32 as u64, {ui:#x});"
+                    ),
                 )
             })
         }
         11 => {
             let crf = d >> 2;
             Some(if d & 1 != 0 {
-                ("cmpdi", format!("c.cmp_s({crf}, c.r[{a}] as i64, {si});"))
+                (
+                    "cmpdi",
+                    format!("c.cr = cr::cmp_s(c.cr, c.so, {crf}, c.r[{a}] as i64, {si});"),
+                )
             } else {
                 (
                     "cmpwi",
-                    format!("c.cmp_s({crf}, c.r[{a}] as i32 as i64, {si});"),
+                    format!("c.cr = cr::cmp_s(c.cr, c.so, {crf}, c.r[{a}] as i32 as i64, {si});"),
                 )
             })
         }
         12 | 13 => {
             let r = if op == 13 {
-                format!(" c.rec(c.r[{d}]);")
+                format!(" c.cr = cr::rec(c.cr, c.so, c.r[{d}]);")
             } else {
                 String::new()
             };
@@ -775,11 +783,14 @@ pub fn translate(w: u32, pc: u32, func: &Func) -> Ins {
         27 => Some(("xoris", format!("c.r[{a}] = c.r[{d}] ^ {:#x};", ui << 16))),
         28 => Some((
             "andi.",
-            format!("c.r[{a}] = c.r[{d}] & {ui:#x}; c.rec(c.r[{a}]);"),
+            format!("c.r[{a}] = c.r[{d}] & {ui:#x}; c.cr = cr::rec(c.cr, c.so, c.r[{a}]);"),
         )),
         29 => Some((
             "andis.",
-            format!("c.r[{a}] = c.r[{d}] & {:#x}; c.rec(c.r[{a}]);", ui << 16),
+            format!(
+                "c.r[{a}] = c.r[{d}] & {:#x}; c.cr = cr::rec(c.cr, c.so, c.r[{a}]);",
+                ui << 16
+            ),
         )),
         30 => op30(w, d, a, b, &rec_a),
         31 => op31(w, pc, d, a, b, xo10, &rec_a, &rec_d),
@@ -887,14 +898,14 @@ fn op19(
     let crop = |name: &'static str, e: &str| {
         Some((
             name,
-            format!("{{ let a = c.bit({a}); let b = c.bit({b}); c.set_bit({d}, {e}); }}"),
+            format!("{{ let a = cr::bit(c.cr, {a}); let b = cr::bit(c.cr, {b}); c.cr = cr::set_bit(c.cr, {d}, {e}); }}"),
         ))
     };
     match w >> 1 & 0x3FF {
         0 => Some((
             "mcrf",
             format!(
-                "{{ let v = c.cr_field({}); c.set_cr_field({}, v); }}",
+                "{{ let v = cr::field(c.cr, {}); c.cr = cr::set_field(c.cr, {}, v); }}",
                 a >> 2,
                 d >> 2
             ),
@@ -1181,17 +1192,17 @@ fn op31(
         0 => {
             let crf = d >> 2;
             Some(if d & 1 != 0 {
-                ("cmpd", format!("c.cmp_s({crf}, {ra} as i64, {rb} as i64);"))
+                ("cmpd", format!("c.cr = cr::cmp_s(c.cr, c.so, {crf}, {ra} as i64, {rb} as i64);"))
             } else {
-                ("cmpw", format!("c.cmp_s({crf}, {ra} as i32 as i64, {rb} as i32 as i64);"))
+                ("cmpw", format!("c.cr = cr::cmp_s(c.cr, c.so, {crf}, {ra} as i32 as i64, {rb} as i32 as i64);"))
             })
         }
         32 => {
             let crf = d >> 2;
             Some(if d & 1 != 0 {
-                ("cmpld", format!("c.cmp_u({crf}, {ra}, {rb});"))
+                ("cmpld", format!("c.cr = cr::cmp_u(c.cr, c.so, {crf}, {ra}, {rb});"))
             } else {
-                ("cmplw", format!("c.cmp_u({crf}, {ra} as u32 as u64, {rb} as u32 as u64);"))
+                ("cmplw", format!("c.cr = cr::cmp_u(c.cr, c.so, {crf}, {ra} as u32 as u64, {rb} as u32 as u64);"))
             })
         }
         4 => Some((
@@ -1213,7 +1224,7 @@ fn op31(
         }
         144 => {
             let fm = w >> 12 & 0xFF;
-            Some((if w >> 20 & 1 != 0 { "mtocrf" } else { "mtcrf" }, format!("c.mtcrf({fm:#x}, {rs} as u32);")))
+            Some((if w >> 20 & 1 != 0 { "mtocrf" } else { "mtcrf" }, format!("c.cr = cr::mtcrf(c.cr, {fm:#x}, {rs} as u32);")))
         }
         83 => Some(("mfmsr", format!("c.r[{d}] = c.msr;"))),
         146 => Some(("mtmsr", format!("c.msr = (c.msr & !0xFFFF_FFFF) | ({rs} & 0xFFFF_FFFF);"))),
@@ -1275,13 +1286,13 @@ fn op31(
         150 => Some((
             "stwcx.",
             format!(
-                "{{ let ea = ({ea}) as u32; let ok = match c.reserve.take() {{ Some(r) if r.addr == ea && r.size == 4 => rt.mem.cas_u32(ea, r.value as u32, {rs} as u32), _ => false }}; c.set_cr_field(0, (ok as u32) << 1 | c.so as u32); }}"
+                "{{ let ea = ({ea}) as u32; let ok = match c.reserve.take() {{ Some(r) if r.addr == ea && r.size == 4 => rt.mem.cas_u32(ea, r.value as u32, {rs} as u32), _ => false }}; c.cr = cr::set_field(c.cr, 0, (ok as u32) << 1 | c.so as u32); }}"
             ),
         )),
         214 => Some((
             "stdcx.",
             format!(
-                "{{ let ea = ({ea}) as u32; let ok = match c.reserve.take() {{ Some(r) if r.addr == ea && r.size == 8 => rt.mem.cas_u64(ea, r.value, {rs}), _ => false }}; c.set_cr_field(0, (ok as u32) << 1 | c.so as u32); }}"
+                "{{ let ea = ({ea}) as u32; let ok = match c.reserve.take() {{ Some(r) if r.addr == ea && r.size == 8 => rt.mem.cas_u64(ea, r.value, {rs}), _ => false }}; c.cr = cr::set_field(c.cr, 0, (ok as u32) << 1 | c.so as u32); }}"
             ),
         )),
         21 => ld("ldx", "rt.mem.read_u64(ea as u32)", false),
@@ -1404,7 +1415,7 @@ fn op63(
             Some((
                 if xo10 == 0 { "fcmpu" } else { "fcmpo" },
                 format!(
-                    "{{ let v = fpu::cmp({fa}, {fb}); c.set_cr_field({crf}, v); c.fpscr = (c.fpscr & !fpu::FPCC_MASK) | v << 12; }}"
+                    "{{ let v = fpu::cmp({fa}, {fb}); c.cr = cr::set_field(c.cr, {crf}, v); c.fpscr = (c.fpscr & !fpu::FPCC_MASK) | v << 12; }}"
                 ),
             ))
         }
@@ -1449,7 +1460,7 @@ fn op63(
         64 => Some((
             "mcrfs",
             format!(
-                "{{ let v = c.fpscr >> {} & 0xF; c.set_cr_field({}, v); }}",
+                "{{ let v = c.fpscr >> {} & 0xF; c.cr = cr::set_field(c.cr, {}, v); }}",
                 28 - 4 * (a >> 2),
                 d >> 2
             ),

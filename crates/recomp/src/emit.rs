@@ -12,7 +12,7 @@ use crate::ppc::{translate, Func};
 
 /// Prelude a generated file needs before any emitted function.
 pub const PRELUDE: &str =
-    "#[allow(unused_imports)]\nuse xenon_rt::{fpu, ops, vmx, Context, Runtime};\n";
+    "#[allow(unused_imports)]\nuse xenon_rt::{cr, fpu, ops, vmx, Context, Runtime};\n";
 
 /// Emits `words` (starting at guest address `start`) as `pub fn {name}`.
 /// Falling off the end returns to the caller.
@@ -181,7 +181,8 @@ fn {name}_p{k}(rt: &Runtime, c: &mut Context, next: &mut u32) {{"
 pub const PROMOTED: &str = "// guest registers in locals\n";
 
 /// A guest register as the translator spells it: `c.r[N]`, `c.f[N]`,
-/// `c.v[N]`, `c.lr` or `c.ctr` (the only spellings it uses).
+/// `c.v[N]`, `c.lr`, `c.ctr`, `c.cr` or `c.ca` (the only spellings it uses
+/// for them; condition register updates are `c.cr = cr::..(c.cr, ..)`).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Reg {
     R(u32),
@@ -189,6 +190,8 @@ enum Reg {
     V(u32),
     Lr,
     Ctr,
+    Cr,
+    Ca,
 }
 
 impl Reg {
@@ -199,6 +202,8 @@ impl Reg {
             Reg::V(n) => format!("c.v[{n}]"),
             Reg::Lr => "c.lr".into(),
             Reg::Ctr => "c.ctr".into(),
+            Reg::Cr => "c.cr".into(),
+            Reg::Ca => "c.ca".into(),
         }
     }
     fn local(self) -> String {
@@ -208,9 +213,17 @@ impl Reg {
             Reg::V(n) => format!("pv{n}"),
             Reg::Lr => "plr".into(),
             Reg::Ctr => "pctr".into(),
+            Reg::Cr => "pcr".into(),
+            Reg::Ca => "pca".into(),
         }
     }
 }
+
+/// `Context` methods translated code may call in a promoted function: they
+/// touch only fields that stay in the context (`set_ov`: OV and SO). Any
+/// other method could read or write a register behind the locals' back, so
+/// a function that calls one is left as it is.
+const CONTEXT_METHODS_KEPT: &[&str] = &["set_ov"];
 
 fn ident(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
@@ -218,13 +231,38 @@ fn ident(b: u8) -> bool {
 
 /// One token of a generated body that [`promote`] cares about.
 enum Tok {
-    Reg(Reg),
-    /// `rt.call(c, ` that is followed by `return` (a tail call).
-    Call,
+    /// A register, and whether this use writes it.
+    Reg(Reg, bool),
+    /// `rt.call(c, ` or `rt.call_to(c, `, and where the call ends when it
+    /// returns into the function (`None` for a tail call).
+    Call(Option<usize>),
     /// `return;` or (in [`function`]'s end arm) `return,`.
     Return,
     /// `rt.trap(c`, `rt.syscall(c` or `rt.unknown(c`: these never return.
     Stop,
+}
+
+/// Whether the register use at `s[start..end]` writes it: an assignment
+/// (`=`, `+=` and the like, after any further indexing such as
+/// `c.v[1][3]`) or a `&mut` borrow.
+fn writes(s: &str, start: usize, end: usize) -> bool {
+    if s[..start].ends_with("&mut ") {
+        return true;
+    }
+    let mut rest = &s[end..];
+    while let Some(r) = rest.strip_prefix('[') {
+        let Some(close) = r.find(']') else {
+            return true;
+        };
+        rest = &r[close + 1..];
+    }
+    let rest = rest.trim_start();
+    let op = rest
+        .bytes()
+        .take_while(|b| b"+-*/%&|^<>=".contains(b))
+        .count();
+    let op = &rest[..op];
+    op.ends_with('=') && !matches!(op, "==" | "<=" | ">=")
 }
 
 /// The token at `s[i..]` and its length, `Err` for a use of `c` the pass
@@ -245,21 +283,42 @@ fn token(s: &str, i: usize) -> Result<Option<(Tok, usize)>, ()> {
             return Ok(Some((Tok::Stop, stop.len())));
         }
     }
-    if rest.starts_with("rt.call(c, ") {
-        return Ok(Some((Tok::Call, "rt.call(c, ".len())));
+    for call in ["rt.call(c, ", "rt.call_to(c, "] {
+        if rest.starts_with(call) {
+            let n = call.len();
+            if tail_call(s, i, i + n) {
+                return Ok(Some((Tok::Call(None), n)));
+            }
+            // The arguments (a target and maybe a function name) hold no
+            // parentheses and no registers; the call ends after its `);`.
+            let close = i + n + s[i + n..].find(')').ok_or(())?;
+            if !s[close + 1..].starts_with(';') || s[i + n..close].contains("c.") {
+                return Err(());
+            }
+            return Ok(Some((Tok::Call(Some(close + 2)), n)));
+        }
     }
     if !rest.starts_with('c') || rest.len() > 1 && ident(b[i + 1]) {
         return Ok(None);
     }
-    // A bare `c`: only field accesses are allowed.
+    // A bare `c`: only field accesses and the kept methods are allowed.
     let Some(f) = rest.strip_prefix("c.") else {
         return Err(());
     };
     let n = f.bytes().take_while(|&x| ident(x)).count();
     let (name, after) = f.split_at(n);
-    let reg = match name {
-        "lr" => Reg::Lr,
-        "ctr" => Reg::Ctr,
+    if after.starts_with('(') {
+        return if CONTEXT_METHODS_KEPT.contains(&name) {
+            Ok(None)
+        } else {
+            Err(())
+        };
+    }
+    let (reg, len) = match name {
+        "lr" => (Reg::Lr, 2 + n),
+        "ctr" => (Reg::Ctr, 2 + n),
+        "cr" => (Reg::Cr, 2 + n),
+        "ca" => (Reg::Ca, 2 + n),
         "r" | "f" | "v" => {
             let digits = after
                 .strip_prefix('[')
@@ -269,17 +328,16 @@ fn token(s: &str, i: usize) -> Result<Option<(Tok, usize)>, ()> {
                 return Err(());
             }
             let k: u32 = after[1..1 + digits].parse().unwrap();
-            let len = 2 + n + digits + 2;
             let r = match name {
                 "r" => Reg::R(k),
                 "f" => Reg::F(k),
                 _ => Reg::V(k),
             };
-            return Ok(Some((Tok::Reg(r), len)));
+            (r, 2 + n + digits + 2)
         }
         _ => return Ok(None),
     };
-    Ok(Some((Tok::Reg(reg), 2 + n)))
+    Ok(Some((Tok::Reg(reg, writes(s, i, i + len)), len)))
 }
 
 /// Whether the tail call at `s[i..]` (just after `rt.call(c, `) returns
@@ -305,19 +363,25 @@ fn tail_call(s: &str, at: usize, i: usize) -> bool {
 }
 
 /// Keeps the guest registers one emitted Rust function uses in locals
-/// (`pr3`, `pf1`, `pv5`, `plr`, `pctr`) instead of the context, so the
-/// host compiler can hold them in its own registers. Only for functions
-/// that make no call that returns into them (leaves: every `rt.call` is a
-/// tail call): the locals are loaded at entry and stored back before each
-/// tail call and each return. Paths that stop the thread (`rt.trap` and
-/// friends, bounds-check panics) store nothing: nothing reads a stopped
-/// context. Anything else returns `f` unchanged.
+/// (`pr3`, `pf1`, `pv5`, `plr`, `pctr`, `pcr`, `pca`) instead of the
+/// context, so the host compiler can hold them in its own registers and
+/// drop updates nothing reads (most condition register fields are
+/// overwritten by the next compare before anything reads them).
+///
+/// The locals are loaded at entry. The ones the function writes are stored
+/// back before each call and each return. After a call that returns into
+/// the function every local is loaded again, since the callee may change
+/// any register (the host compiler drops the loads nothing reads). Paths
+/// that stop the thread (`rt.trap` and friends, bounds-check panics) store
+/// nothing: nothing reads a stopped context. A function that uses the
+/// context in any other way is returned unchanged.
 pub fn promote(f: &str) -> String {
     let Some(open) = f.find(") {\n").map(|i| i + 4) else {
         return f.into();
     };
     let body = &f[open..];
     let mut regs = std::collections::BTreeSet::new();
+    let mut written = std::collections::BTreeSet::new();
     let mut toks = Vec::new();
     let mut i = 0;
     while i < body.len() {
@@ -325,12 +389,11 @@ pub fn promote(f: &str) -> String {
             Err(()) => return f.into(),
             Ok(None) => i += body[i..].chars().next().map_or(1, char::len_utf8),
             Ok(Some((t, n))) => {
-                match t {
-                    Tok::Reg(r) => {
-                        regs.insert(r);
+                if let Tok::Reg(r, w) = t {
+                    regs.insert(r);
+                    if w {
+                        written.insert(r);
                     }
-                    Tok::Call if !tail_call(body, i, i + n) => return f.into(),
-                    _ => {}
                 }
                 toks.push((i, n, t));
                 i += n;
@@ -340,9 +403,13 @@ pub fn promote(f: &str) -> String {
     if regs.is_empty() {
         return f.into();
     }
-    let store: String = regs
+    let store: String = written
         .iter()
         .map(|r| format!("{} = {}; ", r.field(), r.local()))
+        .collect();
+    let reload: String = regs
+        .iter()
+        .map(|r| format!(" {} = {};", r.local(), r.field()))
         .collect();
     let mut out = f[..open].replacen(
         "#[allow(unused_mut,",
@@ -354,20 +421,29 @@ pub fn promote(f: &str) -> String {
         let _ = writeln!(out, "    let mut {} = {};", r.local(), r.field());
     }
     let mut last = 0;
-    let mut after_call = false;
+    let mut after_tail_call = false;
+    // The end of the last returning call, where the locals reload; the
+    // next token comes after it (the call's arguments hold none).
+    let mut reload_at = None;
     for (i, n, t) in toks {
+        if let Some(end) = reload_at.take() {
+            out.push_str(&body[last..end]);
+            out.push_str(&reload);
+            last = end;
+        }
         out.push_str(&body[last..i]);
         last = i + n;
         match t {
-            Tok::Reg(r) => out.push_str(&r.local()),
-            Tok::Call => {
+            Tok::Reg(r, _) => out.push_str(&r.local()),
+            Tok::Call(end) => {
                 out.push_str(&store);
                 out.push_str(&body[i..i + n]);
-                after_call = true;
+                after_tail_call = end.is_none();
+                reload_at = end;
             }
-            Tok::Return if after_call => {
+            Tok::Return if after_tail_call => {
                 out.push_str("return");
-                after_call = false;
+                after_tail_call = false;
             }
             Tok::Return => {
                 // `return;` or `return,`: a block in the same place.
@@ -380,6 +456,11 @@ pub fn promote(f: &str) -> String {
             Tok::Stop => out.push_str(&body[i..i + n]),
         }
     }
+    if let Some(end) = reload_at {
+        out.push_str(&body[last..end]);
+        out.push_str(&reload);
+        last = end;
+    }
     out.push_str(&body[last..]);
     out
 }
@@ -389,9 +470,9 @@ mod tests {
     use super::*;
 
     /// Registers appear only in the entry loads and the stores before each
-    /// tail call and return; a function with a returning call is left as is.
+    /// tail call and return; only written registers are stored.
     #[test]
-    fn promote_keeps_registers_in_locals_of_leaves_only() {
+    fn promote_keeps_registers_in_locals() {
         // li r3,1; cmpwi r3,0; beq +8 (to blr); addi r4,r3,2; stfd f1,0(r4);
         // blr; b 0x82100000 is not reached: a leaf with a return and a
         // fallback tail call.
@@ -405,12 +486,13 @@ mod tests {
         ];
         let f = block_function("f", 0x8200_0000, &words, &[], 4000);
         assert!(f.contains(PROMOTED), "{f}");
-        let store = "c.r[3] = pr3; c.r[4] = pr4; c.f[1] = pf1; ";
+        let store = "c.r[3] = pr3; c.r[4] = pr4; c.cr = pcr; ";
         let mut rest = f.split_once(PROMOTED).unwrap().1.to_string();
         for l in [
             "let mut pf1 = c.f[1];",
             "let mut pr3 = c.r[3];",
             "let mut pr4 = c.r[4];",
+            "let mut pcr = c.cr;",
         ] {
             assert!(rest.contains(l), "{l}: {f}");
             rest = rest.replacen(l, "", 1);
@@ -418,14 +500,51 @@ mod tests {
         assert!(rest.contains(&format!("{store}rt.call(c, ")), "{f}");
         assert!(rest.contains(&format!("{{ {store}return; }}")), "{f}");
         let rest = rest.replace(store, "");
-        for reg in ["c.r[", "c.f[", "c.v["] {
+        for reg in ["c.r[", "c.f[", "c.v[", "c.cr"] {
             assert!(!rest.contains(reg), "{reg} left: {f}");
         }
-        // bl 0x82100000; blr: the call returns here, so nothing changes.
-        let g = block_function("g", 0x8200_0000, &[0x4810_0001, 0x4E80_0020], &[], 4000);
-        assert!(!g.contains(PROMOTED), "{g}");
+    }
+
+    /// Around a call that returns into the function: written registers are
+    /// stored before it and every local is loaded again after it.
+    #[test]
+    fn promote_reloads_locals_after_a_returning_call() {
+        // li r3,1; bl 0x82100000; addi r3,r3,1; blr
+        let g = block_function(
+            "g",
+            0x8200_0000,
+            &[0x3860_0001, 0x480F_FFFD, 0x3863_0001, 0x4E80_0020],
+            &[],
+            4000,
+        );
+        assert!(g.contains(PROMOTED), "{g}");
+        assert!(
+            g.contains("c.r[3] = pr3; c.lr = plr; rt.call(c, t); pr3 = c.r[3]; plr = c.lr; }\n"),
+            "{g}"
+        );
+        assert!(g.contains("pr3 = pr3.wrapping_add(0x1);"), "{g}");
+    }
+
+    /// Uses of the context the pass cannot follow leave the function as it is.
+    #[test]
+    fn promote_leaves_unknown_context_uses_alone() {
         // lmw indexes registers at run time.
         let h = block_function("h", 0x8200_0000, &[0xBBA1_FFF4, 0x4E80_0020], &[], 4000);
         assert!(!h.contains(PROMOTED), "{h}");
+        // mfxer reads the carry through a method.
+        let x = block_function("x", 0x8200_0000, &[0x7C61_02A6, 0x4E80_0020], &[], 4000);
+        assert!(!x.contains(PROMOTED), "{x}");
+    }
+
+    #[test]
+    fn writes_are_assignments_and_mutable_borrows() {
+        let s = "c.r[3] = 1; x == c.r[4]; c.v[5][2] = 0; f(&mut c.v[6]); c.cr <= 2; c.ca |= k;";
+        let at = |p: &str| s.find(p).unwrap();
+        assert!(writes(s, at("c.r[3]"), at("c.r[3]") + 6));
+        assert!(!writes(s, at("c.r[4]"), at("c.r[4]") + 6));
+        assert!(writes(s, at("c.v[5]"), at("c.v[5]") + 6));
+        assert!(writes(s, at("c.v[6]"), at("c.v[6]") + 6));
+        assert!(!writes(s, at("c.cr"), at("c.cr") + 4));
+        assert!(writes(s, at("c.ca"), at("c.ca") + 4));
     }
 }
