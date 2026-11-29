@@ -170,6 +170,7 @@
 pub mod formats;
 pub mod frame;
 pub mod indices;
+mod pages;
 pub mod resolve;
 mod spans;
 pub mod state;
@@ -184,6 +185,7 @@ use std::collections::BTreeMap;
 type HashMap<K, V> =
     std::collections::HashMap<K, V, std::hash::BuildHasherDefault<rustc_hash::FxHasher>>;
 type HashSet<K> = std::collections::HashSet<K, std::hash::BuildHasherDefault<rustc_hash::FxHasher>>;
+use pages::PageBits;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -653,6 +655,27 @@ pub struct Timings {
     /// pass as dispatch time. And the passes measured.
     pub gpu_passes: [Duration; TIMED_KINDS],
     pub passes_timed: u32,
+    /// Guest pages the write watch listed at the replay's start, and of
+    /// them the pages vertex fetches had read since the watch last
+    /// overflowed: what a GPU copy of guest memory would upload again at
+    /// once. Counted only, like the page counts below; nothing drawn
+    /// depends on them.
+    pub watch_pages: u64,
+    pub watch_read_pages: u64,
+    /// Pages vertex fetches read that were written since they were last
+    /// read, or never read: what that copy would upload when a draw needs
+    /// them; and of those, the pages never read before.
+    pub vertex_stale_pages: u64,
+    pub vertex_new_pages: u64,
+    /// Guest pages read in each frame, each counted once a frame: by
+    /// vertex fetches, indices in guest memory, textures and any of them
+    /// ([`READ_VERTEX`], [`READ_INDEX`], [`READ_TEXTURE`], [`READ_ANY`]),
+    /// summed over the frames. Textures are counted as draws look them up,
+    /// and as a draw binds a texture set the first time in a replay;
+    /// kept-resolve textures of a set bound so are not (the set holds no
+    /// cache key for them), nor a set's textures in later frames of the
+    /// same replay.
+    pub frame_pages: [u64; READ_KINDS],
 }
 
 impl std::ops::AddAssign<&Timings> for Timings {
@@ -731,6 +754,13 @@ impl std::ops::AddAssign<&Timings> for Timings {
             *a += b;
         }
         self.passes_timed += t.passes_timed;
+        self.watch_pages += t.watch_pages;
+        self.watch_read_pages += t.watch_read_pages;
+        self.vertex_stale_pages += t.vertex_stale_pages;
+        self.vertex_new_pages += t.vertex_new_pages;
+        for (a, b) in self.frame_pages.iter_mut().zip(t.frame_pages) {
+            *a += b;
+        }
     }
 }
 
@@ -743,6 +773,24 @@ pub const TIMED_CLEARS: usize = 1;
 pub const TIMED_DISPATCHES: usize = 2;
 /// Kinds of timed pass, the length of [`Timings::gpu_passes`].
 pub const TIMED_KINDS: usize = TIMED_DISPATCHES + 1;
+
+/// [`Timings::frame_pages`] index of pages vertex fetches read.
+pub const READ_VERTEX: usize = 0;
+/// [`Timings::frame_pages`] index of pages indices were read from.
+pub const READ_INDEX: usize = 1;
+/// [`Timings::frame_pages`] index of pages textures were read from.
+pub const READ_TEXTURE: usize = 2;
+/// [`Timings::frame_pages`] index of pages read by any of those.
+pub const READ_ANY: usize = 3;
+/// Kinds of read counted, the length of [`Timings::frame_pages`].
+pub const READ_KINDS: usize = READ_ANY + 1;
+
+/// Bytes of the guest pages [`Timings`] counts.
+pub const GUEST_PAGE: u64 = pages::PAGE;
+
+/// Bytes of guest physical memory, which vertex, index and texture
+/// addresses are masked into: what the page bitmaps cover.
+const PHYSICAL_BYTES: u64 = PHYSICAL_MASK as u64 + 1;
 
 /// Kinds of [`PassEnd`], the length of [`Timings::pass_ends`]: taken from
 /// its last variant, so a new one cannot index past the end.
@@ -2152,6 +2200,16 @@ pub struct Drawer {
     /// At least the length of every window in `window_memo`, so a write
     /// looks only at the windows starting at most this far before it.
     window_memo_span: u64,
+    /// Guest pages the vertex fetches of drawn draws read since the write
+    /// watch last overflowed (or was off): what a GPU copy of guest memory
+    /// would hold. Only counted (see [`Timings::watch_read_pages`]).
+    vertex_resident: PageBits,
+    /// Of `vertex_resident`, the pages not written since they were last
+    /// read: what that copy would hold up to date.
+    vertex_valid: PageBits,
+    /// Guest pages read in the current frame, by [`Timings::frame_pages`]
+    /// kind. Cleared at each swap: frames span replays.
+    frame_pages: [PageBits; READ_KINDS],
     /// Host indices of guest index buffers read this replay or, with
     /// guest writes listed, an earlier one: guest `lo`, `hi` and the
     /// indices. Dropped with the textures (see `forget_guest`).
@@ -2824,7 +2882,7 @@ fn trim_cut(mut ages: Vec<u64>, keep: usize) -> Option<u64> {
 }
 
 /// The guest page size [`TextureMemo::pages`] split at: the write watch's.
-const TEXTURE_PAGE: u64 = 4096;
+const TEXTURE_PAGE: u64 = pages::PAGE;
 
 /// Pushes the indices of the pages of `m` that meet `ranges` to `dirty`.
 fn dirty_pages(m: &TextureMemo, ranges: &[(u64, u64)], dirty: &mut Vec<u32>) {
@@ -3748,6 +3806,9 @@ impl Drawer {
             arena: None,
             window_memo: BTreeMap::new(),
             window_memo_span: 0,
+            vertex_resident: PageBits::new(PHYSICAL_BYTES),
+            vertex_valid: PageBits::new(PHYSICAL_BYTES),
+            frame_pages: std::array::from_fn(|_| PageBits::new(PHYSICAL_BYTES)),
             index_memo: HashMap::default(),
             index_memo_bytes: 0,
             index_memo_span: (u64::MAX, 0),
@@ -4396,10 +4457,16 @@ impl Drawer {
                 self.forget_guest_in(&written);
                 for &(lo, hi) in &written {
                     self.uncheck(lo, hi);
+                    self.timings.watch_pages += self.vertex_valid.pages(lo, hi);
+                    self.timings.watch_read_pages += self.vertex_resident.count(lo, hi);
+                    self.vertex_valid.clear(lo, hi);
                 }
             }
             None => {
                 self.watching = false;
+                // Any page may have changed: none is known held.
+                self.vertex_resident.clear_all();
+                self.vertex_valid.clear_all();
                 self.texture_memo.clear();
                 self.texture_suspect.clear();
                 self.texture_memo_epoch += 1;
@@ -4559,6 +4626,8 @@ impl Drawer {
                     if !signature_ok {
                         report.warn("swap packet without the SWAP signature");
                     }
+                    // The pages the next frame reads count from none.
+                    self.frame_pages.iter_mut().for_each(PageBits::clear_all);
                     let t = Instant::now();
                     let frame = self.front_buffer(*frontbuffer, *width, *height, mem);
                     self.timings.swap += t.elapsed();
@@ -6865,6 +6934,34 @@ impl Drawer {
         Ok((parts, lo as u32, rebase, None))
     }
 
+    /// Counts the guest pages a draw reads (see [`Timings::frame_pages`]):
+    /// the vertex fetch ranges of the last [`Self::guest_window`], whether
+    /// its window was staged earlier or not, and its indices in guest
+    /// memory, `index`.
+    fn count_reads(&mut self, index: Option<(u64, u64)>) {
+        let t = &mut self.timings;
+        for &(lo, hi, _) in &self.window_scratch.ranges {
+            t.vertex_new_pages += self.vertex_resident.set(lo, hi);
+            t.vertex_stale_pages += self.vertex_valid.set(lo, hi);
+            count_frame_read(
+                &mut self.frame_pages,
+                &mut t.frame_pages,
+                READ_VERTEX,
+                lo,
+                hi,
+            );
+        }
+        if let Some((lo, hi)) = index {
+            count_frame_read(
+                &mut self.frame_pages,
+                &mut t.frame_pages,
+                READ_INDEX,
+                lo,
+                hi,
+            );
+        }
+    }
+
     /// Keeps `key`'s set `group`, valid while `kept`, as the last one bound
     /// (see [`LastTextureSet`]); the kept key's list is reused.
     fn remember_texture_set(
@@ -7013,6 +7110,7 @@ impl Drawer {
             report.warn("texture slot without a texture fetch constant drawn with zeros");
             return Ok((self.zero_texture.clone(), self.zero_sampler.clone()));
         }
+        count_texture_read(&mut self.frame_pages, &mut self.timings.frame_pages, &fetch);
         let sampler = self.sampler(&fetch, filters, report);
         let constant = self.regs.fetch_constant(n);
         let suspect = self.texture_suspect.remove(&constant);
@@ -8072,19 +8170,14 @@ impl Drawer {
         let memo = key
             .and_then(|k| self.index_memo.get(&k))
             .map(|e| e.2.clone());
+        let index_guest = dma_index_range(d);
         let idx = match memo {
             Some(idx) => idx,
             None => {
-                let mut guest = (0, 0);
-                if let xenon_gpu::IndexSource::Dma {
-                    address, format, ..
-                } = &d.source
-                {
-                    let a = u64::from(*address & PHYSICAL_MASK);
-                    let len = u64::from(d.index_count) * format.bytes() as u64;
-                    self.sync(mem, a, a + len)?;
-                    guest = (a, a + len);
+                if let Some((lo, hi)) = index_guest {
+                    self.sync(mem, lo, hi)?;
                 }
+                let guest = index_guest.unwrap_or_default();
                 let mut idx = indices::guest_indices(&*mem, &d.source, d.index_count)
                     .map_err(Skip::Unsupported)?;
                 if reset_on
@@ -8239,6 +8332,7 @@ impl Drawer {
         let indices = offset_range(idx.min_max, self.regs.get(regs::VGT_INDX_OFFSET));
         let (mut read, window_base, rebase, staged) =
             self.guest_window(vf_mask, indices, mem, report)?;
+        self.count_reads(index_guest);
         let gen = self.consts_gen;
         let consts = match &self.consts_built {
             Some((g, c)) if *g == gen => *c,
@@ -8476,6 +8570,12 @@ impl Drawer {
                     if let Some((_, _, u)) = self.texture_cache.get_mut(k) {
                         *u = replay;
                     }
+                    let fetch = xenon_texture::TextureFetch::decode(k.0);
+                    count_texture_read(
+                        &mut self.frame_pages,
+                        &mut self.timings.frame_pages,
+                        &fetch,
+                    );
                 }
             }
             let (g, kept) = (g.clone(), kept.clone());
@@ -9838,6 +9938,49 @@ struct WindowScratch {
     parts: Vec<(u64, u64)>,
 }
 
+/// The physical guest bytes `[lo, hi)` of `d`'s indices when they are in
+/// guest memory (DMA); `None` for indices in the packet or generated.
+fn dma_index_range(d: &Draw) -> Option<(u64, u64)> {
+    let xenon_gpu::IndexSource::Dma {
+        address, format, ..
+    } = d.source
+    else {
+        return None;
+    };
+    let a = u64::from(address & PHYSICAL_MASK);
+    Some((a, a + u64::from(d.index_count) * format.bytes() as u64))
+}
+
+/// Marks the pages `[lo, hi)` meets read in this frame by `kind` and by
+/// any kind, in `frame`, adding those new to the frame to `counts` (see
+/// [`Timings::frame_pages`]).
+fn count_frame_read(
+    frame: &mut [PageBits; READ_KINDS],
+    counts: &mut [u64; READ_KINDS],
+    kind: usize,
+    lo: u64,
+    hi: u64,
+) {
+    counts[kind] += frame[kind].set(lo, hi);
+    counts[READ_ANY] += frame[READ_ANY].set(lo, hi);
+}
+
+/// [`count_frame_read`] of the guest range a texture of `fetch` reads: its
+/// levels' span ([`chain_range`]), else its base level's. Called for each
+/// texture lookup, and for each texture of a texture set bound without
+/// lookups the first time in a replay; a set bound again in that replay
+/// (as the last draw's or not) was counted then. Kept-resolve textures of
+/// a set bound so are not counted: the set holds no cache key for them.
+fn count_texture_read(
+    frame: &mut [PageBits; READ_KINDS],
+    counts: &mut [u64; READ_KINDS],
+    fetch: &xenon_texture::TextureFetch,
+) {
+    if let Some((lo, hi)) = chain_range(fetch).or_else(|| level_range(fetch)) {
+        count_frame_read(frame, counts, READ_TEXTURE, lo, hi);
+    }
+}
+
 /// `ranges` sorted by start, with those that touch or overlap made one.
 fn merge_ranges(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
     ranges.sort_unstable();
@@ -9975,15 +10118,21 @@ fn reads_base(fetch: &xenon_texture::TextureFetch) -> bool {
 /// [`xenon_texture::mip_fetches`] that [`level_range`] places; `None` when
 /// there are none.
 fn chain_range(fetch: &xenon_texture::TextureFetch) -> Option<(u64, u64)> {
-    (level_ranges(fetch).into_iter()).reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
+    levels(fetch).reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
 }
 
 /// The physical guest ranges `[lo, hi)` of the levels [`chain_range`] spans,
 /// one per level.
 fn level_ranges(fetch: &xenon_texture::TextureFetch) -> Vec<(u64, u64)> {
+    levels(fetch).collect()
+}
+
+/// [`level_ranges`] one at a time, so [`chain_range`], which counts every
+/// texture a draw looks up, spans them without a list.
+fn levels(fetch: &xenon_texture::TextureFetch) -> impl Iterator<Item = (u64, u64)> + '_ {
     let base = level_range(fetch).filter(|_| reads_base(fetch));
     let mips = xenon_texture::mip_fetches(fetch).map_while(|m| level_range(&m));
-    base.into_iter().chain(mips).collect()
+    base.into_iter().chain(mips)
 }
 
 /// The physical guest range `[lo, hi)` the base level of `fetch` reads.
