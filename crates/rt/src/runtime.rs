@@ -48,7 +48,9 @@ pub struct Runtime {
     /// Mutable only so the hook can fill [`Context::host`].
     pub trace: Option<fn(&mut Context, u32)>,
     /// When set, `trace` runs only for targets in this inclusive range
-    /// (the import thunks) and other calls skip the checked path.
+    /// (the import thunks) and other calls skip the checked path. Calls
+    /// that take the checked path anyway (before [`Runtime::share`], or
+    /// with `after` or a call budget set) still trace every target.
     pub trace_imports: Option<(u32, u32)>,
     /// Called after every guest call returns (not when it unwinds), with
     /// the callee's context and the target; for timing calls.
@@ -397,6 +399,10 @@ mod tests {
         let mut rt = Runtime::new(GuestMemory::new(16));
         rt.register(0x8200_0000, add_one);
         rt.set_override(0x9000_0010, add_ten);
+        // Just outside and at both ends of the inclusive range.
+        for a in [0x8FFF_FFFC, 0x9000_0000, 0x9000_0100, 0x9000_0104] {
+            rt.set_override(a, add_one);
+        }
         rt.trace = Some(count);
         rt.trace_imports = Some((0x9000_0000, 0x9000_0100));
         let rt = rt.share();
@@ -405,6 +411,15 @@ mod tests {
         assert_eq!((c.r[3], c.r[30]), (1, 0));
         rt.call(&mut c, 0x9000_0010);
         assert_eq!((c.r[3], c.r[30], c.r[31]), (11, 1, 0x9000_0010));
+        for (a, traced) in [
+            (0x8FFF_FFFC, 1),
+            (0x9000_0000, 2),
+            (0x9000_0100, 3),
+            (0x9000_0104, 3),
+        ] {
+            rt.call(&mut c, a);
+            assert_eq!(c.r[30], traced, "{a:#010x}");
+        }
     }
 
     #[test]
