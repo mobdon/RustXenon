@@ -9065,7 +9065,6 @@ impl Drawer {
     /// into a buffer of its own (a spare one of the size if kept) of
     /// `dest_bytes` per texel. Kept in mirror `i`, the oldest copies
     /// dropped past [`SCALED_LIMIT`].
-    #[allow(clippy::too_many_arguments)]
     fn resolve_scaled(
         &mut self,
         mut params: [u32; RESOLVE_PARAMS],
