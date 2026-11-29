@@ -811,8 +811,8 @@ struct Submitter {
     state: Mutex<SubmitState>,
     /// The submit thread.
     threads: Vec<std::thread::JoinHandle<()>>,
-    /// The last submissions and when the GPU finished each.
-    ring: Arc<Mutex<watch::Ring>>,
+    /// The last submissions and when the GPU was seen to finish each.
+    ring: Arc<Mutex<watch::Ring<wgpu::SubmissionIndex>>>,
 }
 
 /// Finish time, submit time, the first validation error and the
@@ -840,6 +840,34 @@ type SubmitJob = (
 /// Run on the submit thread once its batch is submitted.
 type AfterSubmit = Box<dyn FnOnce() + Send>;
 
+/// Marks the submissions in `ring` the GPU has finished, oldest first,
+/// without waiting, and returns the reports that are due: a new longest
+/// one, or one still unfinished after [`watch::UNFINISHED`]. Asking for
+/// each submission's own index (not a work-done callback, which wgpu puts
+/// on the queue's latest submission of any thread) keeps the times exact
+/// to [`watch::EVERY`].
+fn stamp_finished(
+    device: &wgpu::Device,
+    ring: &Mutex<watch::Ring<wgpu::SubmissionIndex>>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    while let Some((seq, index)) = ring.lock().ok().and_then(|r| r.oldest_unfinished()) {
+        let wait = wgpu::PollType::Wait {
+            submission_index: Some(index),
+            timeout: Some(Duration::ZERO),
+        };
+        if device.poll(wait).is_err() {
+            break;
+        }
+        let Ok(mut r) = ring.lock() else { break };
+        out.extend(r.finished(seq, Instant::now()));
+    }
+    if let Ok(mut r) = ring.lock() {
+        out.extend(r.late(Instant::now()));
+    }
+    out
+}
+
 /// Takes each frame the drawer made on the GPU (see [`Drawer::present`]),
 /// on the submit thread once the work that writes it is submitted: any
 /// later submission on the drawer's queue sees the whole frame.
@@ -866,7 +894,7 @@ impl Submitter {
         // map callback and the retiring of finished work (a fifteenth of
         // the draw thread when it polled at each swap) happen here.
         let (poll_tx, polls) = std::sync::mpsc::channel::<wgpu::SubmissionIndex>();
-        let ring = Arc::new(Mutex::new(watch::Ring::default()));
+        let ring: Arc<Mutex<watch::Ring<_>>> = Arc::default();
         let submits = ring.clone();
         let poller = device.clone();
         let poll_thread = std::thread::Builder::new()
@@ -939,24 +967,13 @@ impl Submitter {
                         dones.push((finish, used));
                     }
                     belt.finish();
-                    // The done stamp goes on this submission's own buffer:
-                    // the queue's callback would take the latest submission
-                    // of any thread (the window presents on this queue).
-                    if let Some(last) = cmds.last() {
-                        let at = Instant::now();
-                        if let Ok(seq) = submits
-                            .lock()
-                            .map(|mut r| r.submitted(at, merged, cmds.len()))
-                        {
-                            let ring = submits.clone();
-                            last.on_submitted_work_done(move || {
-                                if let Ok(mut r) = ring.lock() {
-                                    r.finished(seq, Instant::now());
-                                }
-                            });
+                    let (at, buffers) = (Instant::now(), cmds.len());
+                    let index = queue.submit(cmds);
+                    if buffers > 0 {
+                        if let Ok(mut r) = submits.lock() {
+                            r.submitted(index.clone(), at, merged, buffers);
                         }
                     }
-                    let index = queue.submit(cmds);
                     belt.recall();
                     for after in afters {
                         after();
@@ -4053,9 +4070,9 @@ impl Drawer {
 
     /// Logs through `log` each GPU submission still unfinished after a
     /// second and each new longest one from 250 ms (see [`watch`]), from a
-    /// thread of its own that polls the device so the GPU's done stamps
-    /// come in while nothing submits or maps, and every kept submission
-    /// when the device is lost. The thread ends with the drawer.
+    /// thread of its own that asks the GPU which submissions it finished,
+    /// and every kept submission when the device is lost. The thread ends
+    /// with the drawer.
     pub fn watch_submits(&self, log: fn(&str)) {
         let ring = Arc::downgrade(&self.submitter.ring);
         let lost = ring.clone();
@@ -4072,10 +4089,7 @@ impl Drawer {
             .name("xenon-draw watch".into())
             .spawn(move || {
                 while let Some(ring) = ring.upgrade() {
-                    let _ = device.poll(wgpu::PollType::Poll);
-                    let lines = (ring.lock())
-                        .map(|mut r| r.check(Instant::now()))
-                        .unwrap_or_default();
+                    let lines = stamp_finished(&device, &ring);
                     // Not held while logging or asleep: the drawer may drop.
                     drop(ring);
                     for l in lines {
@@ -4087,10 +4101,10 @@ impl Drawer {
     }
 
     /// Submissions so far, and how many of the last ones the GPU has not
-    /// finished, after a poll. For tests.
+    /// finished. For tests.
     #[doc(hidden)]
     pub fn submissions(&self) -> (u64, usize) {
-        let _ = self.device.poll(wgpu::PollType::Poll);
+        stamp_finished(&self.device, &self.submitter.ring);
         self.submitter.ring.lock().map_or((0, 0), |r| r.counts())
     }
 
