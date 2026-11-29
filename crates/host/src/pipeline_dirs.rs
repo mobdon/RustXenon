@@ -21,6 +21,10 @@ const LAST_RUN: &str = "last-run";
 /// How often a running build marks its folder again ([`mark_run`]).
 pub const MARK_EVERY_MS: u32 = 5_000;
 
+/// A folder marked this recently may belong to a running build, and is
+/// never pruned: twice [`MARK_EVERY_MS`], for a late tick.
+const RUNNING_MS: u32 = 2 * MARK_EVERY_MS;
+
 /// Makes `<root>/builds/<build>` and marks it as run now.
 pub fn build_dir(root: &Path, build: &str) -> io::Result<PathBuf> {
     let dir = root.join("builds").join(build);
@@ -31,17 +35,27 @@ pub fn build_dir(root: &Path, build: &str) -> io::Result<PathBuf> {
 
 /// Marks the build folder `dir` as run now. A running build marks it again
 /// every [`MARK_EVERY_MS`], so a build started later never prunes the
-/// folder of one still running (unless [`KEPT_BUILDS`] others run too).
+/// folder of one still running (see [`prune`]).
 pub fn mark_run(dir: &Path) -> io::Result<()> {
     // Set, not written: truncating an empty file keeps its old time.
     fs::File::create(dir.join(LAST_RUN))?.set_modified(SystemTime::now())
 }
 
-/// Removes the build folders under `root` but `current` and the `keep - 1`
-/// most recently run others. Returns what could not be removed, for the
-/// log: a failed removal never stops a run. The single cache file of the
-/// layout before build folders stays, for builds from before them.
+/// Removes the build folders under `root` but `current`, the `keep - 1`
+/// most recently run others, and any marked in the last [`RUNNING_MS`].
+/// Returns what could not be removed, for the log: a failed removal never
+/// stops a run. The single cache file of the layout before build folders
+/// stays, for builds from before them.
+///
+/// Why the window: a running build's mark is up to [`MARK_EVERY_MS`] old,
+/// and a build that just quit keeps its last one, which can be newer; so
+/// order alone could pick a running build's folder.
 pub fn prune(root: &Path, current: &Path, keep: usize) -> Vec<String> {
+    let now = SystemTime::now();
+    let running = |at: SystemTime| {
+        now.duration_since(at)
+            .map_or(true, |ago| ago.as_millis() < u128::from(RUNNING_MS))
+    };
     let mut others: Vec<(SystemTime, PathBuf)> = fs::read_dir(root.join("builds"))
         .into_iter()
         .flatten()
@@ -51,11 +65,12 @@ pub fn prune(root: &Path, current: &Path, keep: usize) -> Vec<String> {
         .collect();
     others.sort_by_key(|o| std::cmp::Reverse(o.0));
     let old = others.iter().skip(keep.saturating_sub(1));
-    old.filter_map(|(_, dir)| {
-        let e = fs::remove_dir_all(dir).err()?;
-        Some(format!("{}: {e}", dir.display()))
-    })
-    .collect()
+    old.filter(|(at, _)| !running(*at))
+        .filter_map(|(_, dir)| {
+            let e = fs::remove_dir_all(dir).err()?;
+            Some(format!("{}: {e}", dir.display()))
+        })
+        .collect()
 }
 
 /// When the build in `dir` last ran, or None for a folder without the mark.
@@ -124,16 +139,17 @@ mod tests {
     }
 
     #[test]
-    fn a_running_build_marked_again_is_kept() {
+    fn a_folder_marked_lately_is_kept_past_the_count() {
         let root = temp("pipeline-dirs-running");
-        ran(&root, "running", 300);
-        ran(&root, "b", 200);
-        ran(&root, "c", 100);
-        // "running" started first and still runs: it marked its folder since.
-        mark_run(&root.join("builds/running")).unwrap();
-        let current = build_dir(&root, "d").unwrap();
+        // Still running, last marked 4 s ago; two that quit since, marked
+        // later; one that quit long ago.
+        ran(&root, "running", 4);
+        ran(&root, "quit-1s", 1);
+        ran(&root, "quit-2s", 2);
+        ran(&root, "old", 300);
+        let current = build_dir(&root, "new").unwrap();
         assert!(prune(&root, &current, KEPT_BUILDS).is_empty());
-        assert_eq!(left(&root), ["c", "d", "running"]);
+        assert_eq!(left(&root), ["new", "quit-1s", "quit-2s", "running"]);
         fs::remove_dir_all(&root).unwrap();
     }
 
