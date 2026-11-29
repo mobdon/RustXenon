@@ -201,8 +201,8 @@ const MAX_LOOP_PASSES: u64 = 255;
 /// Depth of the translated loop stack and of the call stack.
 const MAX_NESTING: u32 = 4;
 
-/// The step limit of one program: the most steps it can take with no
-/// backward jump, and never less than [`WATCHDOG_STEPS`].
+/// The step limit of one program: an upper bound on the steps it can take
+/// with no backward jump, and never less than [`WATCHDOG_STEPS`].
 ///
 /// Why this bound: without a backward jump each call frame walks its
 /// instructions forward once per pass of the loops around it. Loops nest at

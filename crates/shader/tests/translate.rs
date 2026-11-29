@@ -1328,10 +1328,12 @@ const RUNAWAY_DRAW_STEP_BUDGET: u64 = 1 << 34;
 const FULL_SCREEN_PIXELS_AT_SCALE_2: u64 = 2560 * 1440;
 
 #[test]
-fn watchdog_keeps_a_runaway_full_screen_pass_under_the_gpu_timeout() {
+fn watchdog_floor_keeps_a_runaway_full_screen_pass_under_the_gpu_timeout() {
     // A long drive hit a GPU reset; at 65536 steps one runaway full-screen
     // pass at scale 2 was 2.4e11 steps, over the budget. At 4096 it is
     // 1.5e10, a margin of only about 1.1x: a bigger scale needs a lower limit.
+    // This checks only the floor: a program with loops or calls can get a
+    // higher limit from watchdog_steps, which this budget does not cover.
     let runaway = u64::from(WATCHDOG_STEPS) * FULL_SCREEN_PIXELS_AT_SCALE_2;
     assert!(
         runaway <= RUNAWAY_DRAW_STEP_BUDGET,
@@ -1404,6 +1406,19 @@ fn a_call_counts_every_loop_level() {
     };
     let cf = [exec(0, 1, true), loop_start(4), call, CfInstr::Return];
     assert_eq!(watchdog_steps(&cf), u32::MAX);
+}
+
+#[test]
+fn calls_without_loops_scale_by_the_call_frames() {
+    // One call site and no loop: up to (1 + 1)^4 frames, each walking all
+    // 302 instructions once.
+    let mut cf = nops(300);
+    cf.push(CfInstr::CondCall {
+        address: 0,
+        cond: BranchCond::Always,
+    });
+    cf.push(CfInstr::Return);
+    assert_eq!(watchdog_steps(&cf), 302 * 16);
 }
 
 #[test]
