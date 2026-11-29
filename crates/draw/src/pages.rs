@@ -1,5 +1,6 @@
 //! A bitmap of guest pages: one bit per [`PAGE`] bytes over a fixed size,
-//! set, cleared and counted over byte ranges a word at a time.
+//! set, cleared and counted over byte ranges a word at a time; and a pair
+//! of them for the pages a GPU copy of guest memory would hold.
 
 /// Bytes of a guest page: the write watch's granularity.
 pub const PAGE: u64 = 4096;
@@ -82,6 +83,54 @@ impl PageBits {
         } else {
             (0, 0)
         }
+    }
+}
+
+/// The guest pages a GPU copy of guest memory would hold (resident: read
+/// since the last [`Self::clear_all`]) and, of them, those up to date
+/// (valid: not written since they were last read). Valid pages are always
+/// resident, which lets a read of valid pages skip the resident bitmap.
+pub(crate) struct Residency {
+    resident: PageBits,
+    valid: PageBits,
+}
+
+impl Residency {
+    /// None resident, over the pages of `size` bytes.
+    pub(crate) fn new(size: u64) -> Self {
+        Self {
+            resident: PageBits::new(size),
+            valid: PageBits::new(size),
+        }
+    }
+
+    /// A guest write over `[lo, hi)`: none of its pages stays valid.
+    /// Returns the pages it meets and, of them, the resident ones (what
+    /// the copy would upload again at once).
+    pub(crate) fn written(&mut self, lo: u64, hi: u64) -> (u64, u64) {
+        let listed = self.valid.pages(lo, hi);
+        let resident = self.resident.count(lo, hi);
+        self.valid.clear(lo, hi);
+        (listed, resident)
+    }
+
+    /// A read of `[lo, hi)`: its pages become resident and valid. Returns
+    /// how many were not valid (what the copy would upload when read) and,
+    /// of them, how many were not resident (read for the first time).
+    pub(crate) fn read(&mut self, lo: u64, hi: u64) -> (u64, u64) {
+        let stale = self.valid.set(lo, hi);
+        // With every page valid, every page is resident too.
+        let new = match stale {
+            0 => 0,
+            _ => self.resident.set(lo, hi),
+        };
+        (stale, new)
+    }
+
+    /// Any page may have changed: none is resident.
+    pub(crate) fn clear_all(&mut self) {
+        self.resident.clear_all();
+        self.valid.clear_all();
     }
 }
 
@@ -197,5 +246,29 @@ mod tests {
         b.clear_all();
         assert_eq!(b.count(0, u64::MAX), 0);
         assert_eq!(b.set(0, u64::MAX), 300);
+    }
+
+    #[test]
+    fn a_read_after_a_write_is_stale_but_not_new() {
+        let mut r = Residency::new(300 * PAGE);
+        // First reads: stale and new.
+        assert_eq!(r.read(0, 4 * PAGE), (4, 4));
+        assert_eq!(r.read(0, 4 * PAGE), (0, 0));
+        // A write over pages 2 to 5, of which 2 and 3 were read.
+        assert_eq!(r.written(2 * PAGE, 6 * PAGE), (4, 2));
+        assert_eq!(r.written(2 * PAGE, 6 * PAGE), (4, 2));
+        // Pages 2 and 3 are read again, pages 4 and 5 for the first time.
+        assert_eq!(r.read(0, 6 * PAGE), (4, 2));
+        assert_eq!(r.read(0, 6 * PAGE), (0, 0));
+    }
+
+    #[test]
+    fn clear_all_makes_every_read_new() {
+        let mut r = Residency::new(300 * PAGE);
+        r.read(PAGE, 3 * PAGE);
+        r.clear_all();
+        assert_eq!(r.written(0, 4 * PAGE), (4, 0));
+        assert_eq!(r.read(0, 4 * PAGE), (4, 4));
+        assert_eq!(r.read(0, 0), (0, 0));
     }
 }

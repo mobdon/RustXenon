@@ -185,7 +185,7 @@ use std::collections::BTreeMap;
 type HashMap<K, V> =
     std::collections::HashMap<K, V, std::hash::BuildHasherDefault<rustc_hash::FxHasher>>;
 type HashSet<K> = std::collections::HashSet<K, std::hash::BuildHasherDefault<rustc_hash::FxHasher>>;
-use pages::PageBits;
+use pages::{PageBits, Residency};
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -2223,12 +2223,11 @@ pub struct Drawer {
     /// looks only at the windows starting at most this far before it.
     window_memo_span: u64,
     /// Guest pages the vertex fetches of drawn draws read since the write
-    /// watch last overflowed (or was off): what a GPU copy of guest memory
-    /// would hold. Only counted (see [`Timings::watch_read_pages`]).
-    vertex_resident: PageBits,
-    /// Of `vertex_resident`, the pages not written since they were last
-    /// read: what that copy would hold up to date.
-    vertex_valid: PageBits,
+    /// watch last overflowed (or was off), and of them those not written
+    /// since they were last read: what a GPU copy of guest memory would
+    /// hold, and hold up to date. Only counted (see
+    /// [`Timings::watch_read_pages`]).
+    vertex_pages: Residency,
     /// Guest pages read in the current frame, by [`Timings::frame_pages`]
     /// kind. Cleared at each swap: frames span replays.
     frame_pages: [PageBits; READ_KINDS],
@@ -3828,8 +3827,7 @@ impl Drawer {
             arena: None,
             window_memo: BTreeMap::new(),
             window_memo_span: 0,
-            vertex_resident: PageBits::new(PHYSICAL_BYTES),
-            vertex_valid: PageBits::new(PHYSICAL_BYTES),
+            vertex_pages: Residency::new(PHYSICAL_BYTES),
             frame_pages: std::array::from_fn(|_| PageBits::new(PHYSICAL_BYTES)),
             index_memo: HashMap::default(),
             index_memo_bytes: 0,
@@ -4479,16 +4477,14 @@ impl Drawer {
                 self.forget_guest_in(&written);
                 for &(lo, hi) in &written {
                     self.uncheck(lo, hi);
-                    self.timings.watch_pages += self.vertex_valid.pages(lo, hi);
-                    self.timings.watch_read_pages += self.vertex_resident.count(lo, hi);
-                    self.vertex_valid.clear(lo, hi);
+                    let (listed, read) = self.vertex_pages.written(lo, hi);
+                    self.timings.watch_pages += listed;
+                    self.timings.watch_read_pages += read;
                 }
             }
             None => {
                 self.watching = false;
-                // Any page may have changed: none is known held.
-                self.vertex_resident.clear_all();
-                self.vertex_valid.clear_all();
+                self.vertex_pages.clear_all();
                 self.texture_memo.clear();
                 self.texture_suspect.clear();
                 self.texture_memo_epoch += 1;
@@ -6958,8 +6954,9 @@ impl Drawer {
     fn count_reads(&mut self, index: Option<(u64, u64)>) {
         let t = &mut self.timings;
         for &(lo, hi, _) in &self.window_scratch.ranges {
-            t.vertex_new_pages += self.vertex_resident.set(lo, hi);
-            t.vertex_stale_pages += self.vertex_valid.set(lo, hi);
+            let (stale, new) = self.vertex_pages.read(lo, hi);
+            t.vertex_stale_pages += stale;
+            t.vertex_new_pages += new;
             count_frame_read(
                 &mut self.frame_pages,
                 &mut t.frame_pages,
@@ -10022,8 +10019,12 @@ fn count_frame_read(
     lo: u64,
     hi: u64,
 ) {
-    counts[kind] += frame[kind].set(lo, hi);
-    counts[READ_ANY] += frame[READ_ANY].set(lo, hi);
+    let new = frame[kind].set(lo, hi);
+    counts[kind] += new;
+    // Pages read by a kind are read by any: none new to the kind, none new.
+    if new != 0 {
+        counts[READ_ANY] += frame[READ_ANY].set(lo, hi);
+    }
 }
 
 /// [`count_frame_read`] of the guest ranges `levels` textures read: the
@@ -11925,6 +11926,57 @@ var<private> xe_rec: array<vec4<u32>, 2>;
         // Entirely past the buffer: nothing, and clipped.
         let (lo, hi, clipped) = fetch_range(a, 16, 2, &[r(4, true, 0, 1)], Some((20, 30)));
         assert_eq!((lo == hi, clipped), (true, true));
+    }
+
+    /// A page read by two kinds in one frame is one page read by any; a
+    /// read again in the frame adds nothing.
+    #[test]
+    fn frame_reads_count_each_page_once_a_frame() {
+        let mut frame = std::array::from_fn(|_| PageBits::new(PHYSICAL_BYTES));
+        let mut counts = [0; READ_KINDS];
+        let p = GUEST_PAGE;
+        count_frame_read(&mut frame, &mut counts, READ_VERTEX, 0, 2 * p);
+        count_frame_read(&mut frame, &mut counts, READ_TEXTURE, p, 3 * p);
+        count_frame_read(&mut frame, &mut counts, READ_TEXTURE, 0, 3 * p);
+        count_frame_read(&mut frame, &mut counts, READ_VERTEX, 0, 2 * p);
+        assert_eq!(counts[READ_VERTEX], 2);
+        assert_eq!(counts[READ_INDEX], 0);
+        assert_eq!(counts[READ_TEXTURE], 3);
+        assert_eq!(counts[READ_ANY], 3);
+    }
+
+    /// Indices in guest memory read the index count's bytes from the
+    /// physical address; other sources read none.
+    #[test]
+    fn dma_indices_read_their_bytes_at_the_physical_address() {
+        use xenon_gpu::{Endian, IndexFormat, IndexSource, PrimitiveType};
+        let draw = |index_count, source| Draw {
+            primitive: PrimitiveType::TriangleList,
+            index_count,
+            source,
+            initiator: 0,
+            viz_query: None,
+        };
+        let dma = |address, format| IndexSource::Dma {
+            address,
+            buffer_indices: 1000,
+            format,
+            endian: Endian::None,
+        };
+        let d = draw(300, dma(0xA000_1000, IndexFormat::Int16));
+        assert_eq!(dma_index_range(&d), Some((0x1000, 0x1000 + 600)));
+        let d = draw(300, dma(0x2000, IndexFormat::Int32));
+        assert_eq!(dma_index_range(&d), Some((0x2000, 0x2000 + 1200)));
+        assert_eq!(
+            dma_index_range(&draw(0, dma(0x2000, IndexFormat::Int32))),
+            Some((0x2000, 0x2000))
+        );
+        assert_eq!(dma_index_range(&draw(300, IndexSource::Auto)), None);
+        let words = IndexSource::Immediate {
+            format: IndexFormat::Int16,
+            words: vec![0; 150],
+        };
+        assert_eq!(dma_index_range(&draw(300, words)), None);
     }
 
     /// Every destination the drawer writes resolves on the GPU, with the
