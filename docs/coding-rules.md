@@ -36,7 +36,8 @@ Put these rules in every workflow brief and use them as a lens in every review.
     Measure the guest heap before and after (see AGENTS.md).
 20. **Learn from past mistakes.** Read the pitfalls in the handoff file in the
     local work folder (`XENON_WORK`, see
-    [tools/agent/README.md](../tools/agent/README.md)) before you start.
+    [tools/agent/README.md](../tools/agent/README.md)) and
+    [Checking your work](#checking-your-work) before you start.
 
 ## Reuse
 
@@ -47,6 +48,54 @@ copied shaders or pipelines, and one-off helpers.
 
 **Why:** the project has to stay easy to work on for the long term, not become
 a pile of quick speed fixes.
+
+## Checking your work
+
+Checks that past agent jobs in this repository learned the hard way.
+
+- **A number is about the binary that ran.** Check the build's exit status
+  (never filter it away with `| grep`) before you copy the exe or report a
+  speed. Copy it with `cp -p`, so the file time that `g9run.sh` and
+  `lagrun.sh` print is its build time; a plain `cp` shows the copy time.
+- **A test run proves only what ran.** Run `cargo test --no-fail-fast`, so one
+  failing test binary does not hide the rest, and report a narrower run (`-p`,
+  `--test`, a name filter) as exactly that. After changing a shared helper,
+  run the tests of every caller, not only the one you were fixing.
+- **A test of a guard step must fail without it.** For a cache invalidation,
+  an eviction, a bound or each rule of a check, remove the step on purpose,
+  run the test, watch it fail, then put the step back.
+- **A one-snapshot replay cannot show a bug between frames.** A frame bundle
+  replays its frames on one memory snapshot, so pixels left over from the
+  previous frame never show. Plant a sentinel value, check in a live run, or
+  say that the replay shows only that the fix fires and changes nothing else.
+- **A reviewer's explanation is a hypothesis.** Before an hour of building and
+  benchmarking on it, test the mechanism the cheapest way, such as the
+  assembly of one unit or a grep of the generated code.
+- **The checkout is shared.** Other sessions edit and commit here at the same
+  time. Before you discard changes in files you did not edit, read the diff
+  and the reflog. Format only the files you touched
+  (`rustfmt --edition 2021 <files>`), then check that `git status` lists only
+  yours: rustfmt also formats every file a `mod x;` line pulls in.
+  `cargo fmt --check` changes nothing.
+- **A worktree can be in use by path.** The generated game builds in the work
+  folder name crates inside worktrees in their `game/Cargo.toml`. Before you
+  remove a worktree, search the work folder's `build*/game/Cargo.toml` for its
+  path.
+- **Push what you checked.** Note each branch's SHA before a pre-push check
+  and push those SHAs (`git push origin <sha>:refs/heads/<branch>`), or check
+  again whatever moved.
+- **Simulate a rebase as a rebase.** For a branch cut from an older base:
+  `git merge-tree --write-tree --merge-base=<old base> origin/main <branch>`.
+  A plain merge-tree reports the old line's conflicts as the branch's. When
+  several branches will land one after another, check them against each other
+  too.
+- **A merged pull request is not code on main.** Base every PR of a stack on
+  main and say "merge in order" in each body: GitHub merges a PR whose base is
+  another PR's branch into that branch. After a merge, check
+  `git merge-base --is-ancestor <merge commit> origin/main`.
+- **A handoff's "not done" list goes stale.** Jobs keep running after it is
+  written. Before you redo a step, list the work-folder outputs newer than the
+  handoff (`ls -lt`).
 
 ## Before a pull request to main
 
