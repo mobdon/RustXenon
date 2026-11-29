@@ -75,8 +75,8 @@
 //! At the end of a replay a target is dropped when a newer one on the same
 //! tiles, whose words transfer to it, has written all its rows: used again,
 //! it is made anew and takes that newer target's words. Past a bound on
-//! their host memory the least recently used targets are dropped too (drawn
-//! or written, but not cleared as another format's alias).
+//! their host memory the least recently written targets are dropped too
+//! (see `Written::age`).
 //!
 //! Colour targets ([`TargetFormat`]; formats with one bit layout share a
 //! key):
@@ -1450,9 +1450,11 @@ struct Written {
     rows: u32,
     /// RB_SURFACE_INFO msaa_samples of that write (0 1x, 1 2x, 2 4x).
     msaa: u32,
-    /// The clock at the last write that used the target, by which the
-    /// target cap drops targets: a resolve's clear of the other formats on
-    /// its words ([`Drawer::clear_alias`]) writes them without a use.
+    /// The clock at the last write, by which the target cap drops targets.
+    /// A draw or clear of the target sets it, and a transfer into it sets
+    /// its source's; a draw that only reads the target does not, and nor
+    /// does a resolve's clear of it as another format on the resolve's
+    /// words ([`Drawer::clear_alias`]), which writes them without a use.
     age: u64,
 }
 
@@ -1914,7 +1916,7 @@ fn texture_bytes(t: &wgpu::Texture) -> u64 {
 
 /// Bound on the host memory of render targets (EDRAM is 10 MB; host
 /// targets are 2048 rows and wider texels): past it the least recently
-/// written ones are dropped at the end of a replay.
+/// written ones (by `Written::age`) are dropped at the end of a replay.
 const TARGET_CAP: u64 = 256 << 20;
 
 /// Bounds on the spare render target textures kept for reuse (see
@@ -6089,9 +6091,9 @@ impl Drawer {
     /// would without the drop; their textures are kept as spares for new
     /// targets. Then frees the oldest spares past the cap on targets and
     /// spares together, and past it on targets alone drops the least
-    /// recently used targets (by `age`); one still holding the newest
-    /// pixels of its tiles comes back cleared, as EDRAM garbage would, and
-    /// is reported. Runs with no batch recorded.
+    /// recently written targets (by `Written::age`); one still holding
+    /// the newest pixels of its tiles comes back cleared, as EDRAM garbage
+    /// would, and is reported. Runs with no batch recorded.
     // shortcut: a dropped target used again at another MSAA mode (no
     // transfer then), or after a newer target that wrote fewer rows,
     // starts cleared where it kept its own stale pixels before; track
