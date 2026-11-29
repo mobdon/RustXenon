@@ -2156,6 +2156,17 @@ fn pixel_param_gen_point_flag() {
 /// Draws the triangle of `triangle_interpolates_vertex_colours` and
 /// returns the report and the render target.
 fn draw_triangle(d: &mut xenon_draw::Drawer) -> (xenon_draw::Report, Vec<u8>) {
+    let (s, mut mem) = triangle();
+    let report = run(d, &s, &mut mem);
+    assert_eq!(report.draws, 1, "{report:?}");
+    assert!(report.unsupported.is_empty(), "{report:?}");
+    let img = d.read_render_target(COLOR_KEY, 0, 0, W, H).unwrap();
+    assert!(near(px(&img, W, 8, 8), [191, 32, 32, 255], 2));
+    (report, img)
+}
+
+/// One coloured triangle over a cleared target: the stream and its memory.
+fn triangle() -> (Stream, xenon_gpu::SliceMemory) {
     let mut mem = memory();
     mem.write_words(
         VERTS,
@@ -2179,12 +2190,77 @@ fn draw_triangle(d: &mut xenon_draw::Drawer) -> (xenon_draw::Report, Vec<u8>) {
         .shader(true, &ps_interp())
         .vertex_fetch(0, VERTS, 12)
         .draw_auto(PRIM_TRI_LIST, 3);
-    let report = run(d, &s, &mut mem);
-    assert_eq!(report.draws, 1, "{report:?}");
-    assert!(report.unsupported.is_empty(), "{report:?}");
-    let img = d.read_render_target(COLOR_KEY, 0, 0, W, H).unwrap();
-    assert!(near(px(&img, W, 8, 8), [191, 32, 32, 255], 2));
-    (report, img)
+    (s, mem)
+}
+
+/// The pipeline manifest one drawer writes makes the next drawer's
+/// pipelines on its workers before a draw asks for them: that draw does not
+/// wait, as a first draw does without the manifest.
+#[test]
+fn manifest_pipelines_are_made_before_the_next_drawer_draws() {
+    let dir = std::env::temp_dir().join(format!("xenon-manifest-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let manifest = dir.join("manifest");
+    let (s, mut mem) = triangle();
+    {
+        let Some(mut d) = drawer() else { return };
+        if d.set_pipeline_cache_dir(&dir).unwrap().is_none() {
+            eprintln!("SKIP: no pipeline cache on {}", d.adapter);
+            return;
+        }
+        assert_eq!(d.set_manifest_dir(&manifest).unwrap(), Some(0));
+        d.async_pipelines = true;
+        let mut waited = 0;
+        while run(&mut d, &s, &mut mem).draws == 0 {
+            waited += 1;
+            assert!(waited <= 2, "translations, then the pipeline");
+            d.wait_pipelines();
+        }
+        assert_eq!(waited, 2);
+    }
+    let files = |ext: &str, dir: &std::path::Path| {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|x| x == ext))
+            .collect::<Vec<_>>()
+    };
+    let lines = files("jsonl", &manifest);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(
+        std::fs::read_to_string(&lines[0]).unwrap().lines().count(),
+        1
+    );
+    assert_eq!(
+        files("bin", &manifest.join("shaders")).len(),
+        2,
+        "one per program"
+    );
+    {
+        let mut d = drawer().unwrap();
+        d.set_pipeline_cache_dir(&dir).unwrap();
+        assert_eq!(d.set_manifest_dir(&manifest).unwrap(), Some(1));
+        d.async_pipelines = true;
+        // Replays with nothing to draw move the warm-up on: translations,
+        // then the pipeline.
+        for _ in 0..2 {
+            run(&mut d, &Stream::default(), &mut mem);
+            d.wait_pipelines();
+        }
+        let report = run(&mut d, &s, &mut mem);
+        assert_eq!(report.draws, 1, "{report:?}");
+        assert_eq!(report.timings.draws_waiting, 0, "{report:?}");
+        assert_eq!(
+            report.timings.pipelines_created, 0,
+            "made before: {report:?}"
+        );
+    }
+    // Known keys are not written again.
+    assert_eq!(
+        std::fs::read_to_string(&lines[0]).unwrap().lines().count(),
+        1
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// Every submission is stamped done once the GPU finishes it, so the watch
