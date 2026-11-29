@@ -147,14 +147,24 @@ pub(crate) fn finish(code: u64) {
 /// `Runtime::spawn`) saves the thread-local lookup.
 #[inline]
 pub(crate) fn checkpoint(ctx: &crate::Context) {
-    let mut t = ctx.thread.0.cast::<GuestThread>();
+    let t = ctx.thread.0.cast::<GuestThread>();
     if t.is_null() {
-        t = FAST.with(Cell::get);
+        return checkpoint_unbound();
     }
     // SAFETY: a context's slot is set only by `Runtime::spawn`, whose host
     // thread holds an `Arc` to the thread for as long as the context lives
-    // (and clones reset it). `FAST` is non-null only between `enter` and
-    // `Exit`, while `CURRENT` on this same thread holds an `Arc` to it.
+    // (and clones reset it).
+    unsafe { &*t }.wait_while_suspended();
+}
+
+/// [`checkpoint`] for a context without a thread slot: the thread-local
+/// lookup, out of line so the check inlined into every direct guest call
+/// stays two loads.
+#[inline(never)]
+fn checkpoint_unbound() {
+    let t = FAST.with(Cell::get);
+    // SAFETY: `FAST` is non-null only between `enter` and `Exit`, while
+    // `CURRENT` on this same thread holds an `Arc` to it.
     if let Some(t) = unsafe { t.as_ref() } {
         t.wait_while_suspended();
     }

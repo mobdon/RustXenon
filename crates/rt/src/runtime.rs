@@ -178,6 +178,26 @@ impl Runtime {
         }
     }
 
+    /// Calls `f`, the recompiled function registered at `addr`, without
+    /// the table lookup: for a call whose target the recompiler knows and
+    /// no hook replaces (it leaves every hook role's address to
+    /// [`Runtime::call`]). Counts the call and checks for a suspend like
+    /// [`Runtime::call`]; with the budget, `trace` or `after` in use it
+    /// takes the checked path, which looks `addr` up as usual.
+    ///
+    /// Inlined into every generated call site: a known target becomes a
+    /// direct call, which skips the table load (a cache miss for most calls
+    /// in a game run) and the second jump.
+    #[inline]
+    pub fn call_to(&self, ctx: &mut Context, addr: u32, f: GuestFn) {
+        ctx.calls += 1;
+        if self.slow {
+            return self.call_checked(ctx, addr);
+        }
+        thread::checkpoint(ctx);
+        f(self, ctx);
+    }
+
     /// [`Runtime::call`] without budget or `after`, and with `trace` only
     /// for imports ([`Runtime::trace_imports`]).
     #[inline(never)]
@@ -385,6 +405,34 @@ mod tests {
         (rt.function(0x8200_0000).unwrap())(&rt, &mut c);
         assert_eq!(c.r[3], 12);
         assert!(rt.function(0x8200_0004).is_none());
+    }
+
+    /// A direct call runs the function it is given once the runtime is
+    /// shared, counts like a table call, and takes the checked path (which
+    /// looks the address up) whenever a check is in use.
+    #[test]
+    fn direct_calls_count_and_check_like_table_calls() {
+        let mut rt = Runtime::new(GuestMemory::new(16));
+        rt.register(0x8200_0000, add_one);
+        let mut c = Context::new();
+        // Unshared: checked, so the registered function runs.
+        rt.call_to(&mut c, 0x8200_0000, add_ten);
+        assert_eq!((c.r[3], c.calls), (1, 1));
+        let rt = rt.share();
+        rt.call_to(&mut c, 0x8200_0000, add_ten);
+        assert_eq!((c.r[3], c.calls), (11, 2));
+
+        let mut rt = Runtime::new(GuestMemory::new(16));
+        rt.register(0x8200_0000, add_one);
+        rt.call_budget = 1;
+        let rt = rt.share();
+        let mut c = Context::new();
+        rt.call_to(&mut c, 0x8200_0000, add_ten);
+        assert_eq!(c.r[3], 1);
+        let over = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            rt.call_to(&mut c, 0x8200_0000, add_ten)
+        }));
+        assert!(over.is_err(), "the budget stops direct calls too");
     }
 
     /// With `trace_imports` set, only calls into that range reach the hook.
