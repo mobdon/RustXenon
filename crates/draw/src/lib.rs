@@ -2020,6 +2020,10 @@ pub struct Drawer {
     recent_texture_sets: Vec<LastTextureSet>,
     /// Counts the changes that drop all [`Drawer::texture_memo`] entries.
     texture_memo_epoch: u64,
+    /// Whether a [`Drawer::texture_sets`] entry may have lost its kept flag
+    /// or memo epoch since the sets were last pruned; until then every
+    /// entry is valid and the end of a replay skips the pruning.
+    texture_sets_stale: bool,
     /// Group 0 bind groups over `arena`, by the sizes of the four slices
     /// they bind (at dynamic offsets). Cleared when the arena is replaced.
     arena_groups: HashMap<[u64; 6], wgpu::BindGroup>,
@@ -3631,6 +3635,7 @@ impl Drawer {
             texture_set_key: Vec::new(),
             recent_texture_sets: Vec::with_capacity(RECENT_TEXTURE_SETS),
             texture_memo_epoch: 0,
+            texture_sets_stale: false,
             arena_groups: HashMap::default(),
             group0_mode,
             record_group: None,
@@ -3984,8 +3989,8 @@ impl Drawer {
     /// targets (bytes estimated from their size and format), the draw upload
     /// arena and its host staging copy, pipeline counts (with the distinct
     /// vertex and pixel shader pairs of the draw pipelines and how many were
-    /// dropped), shader module counts and the translated shaders with the
-    /// bytes of their WGSL.
+    /// dropped), shader module counts, the translated shaders with the
+    /// bytes of their WGSL, and the texture sets kept.
     pub fn memory_line(&self) -> String {
         let rt: u64 = self.targets.values().map(texture_bytes).sum();
         let kept: u64 = self.mirrors.iter().map(|m| m.buf.size()).sum::<u64>()
@@ -4003,7 +4008,7 @@ impl Drawer {
             .map(|t| t.wgsl.len())
             .collect();
         format!(
-            "draw: textures {} MB in {}, targets {} MB in {}, {} dropped, {} made, {} reused, {} spare ({} MB), kept resolves {} MB in {}, arena {} MB, staged {} MB, pipelines {} ({} vs/ps pairs, {} widened, {} dropped), shaders {}, translated {} ({} KB WGSL)",
+            "draw: textures {} MB in {}, targets {} MB in {}, {} dropped, {} made, {} reused, {} spare ({} MB), kept resolves {} MB in {}, arena {} MB, staged {} MB, pipelines {} ({} vs/ps pairs, {} widened, {} dropped), shaders {}, translated {} ({} KB WGSL), texture sets {}",
             self.texture_cache_bytes >> 20,
             self.texture_cache.len(),
             rt >> 20,
@@ -4026,6 +4031,7 @@ impl Drawer {
             self.modules.len(),
             wgsl.len(),
             wgsl.iter().sum::<usize>().div_ceil(1024),
+            self.texture_sets.len(),
         ) + &self.sharp_line()
             + &self.wgpu_line()
     }
@@ -4297,6 +4303,7 @@ impl Drawer {
                 self.texture_memo.clear();
                 self.texture_suspect.clear();
                 self.texture_memo_epoch += 1;
+                self.texture_sets_stale = true;
                 self.index_memo.clear();
                 self.index_memo_bytes = 0;
                 self.index_memo_span = (u64::MAX, 0);
@@ -4334,9 +4341,11 @@ impl Drawer {
         (self.texture_groups).retain(|_, &mut (_, used)| used + 1 >= replay);
         // A set a guest write invalidated still holds its old views (a resolve
         // rewritten each frame is a new texture each frame): free them now.
-        let epoch = self.texture_memo_epoch;
-        (self.texture_sets)
-            .retain(|_, (_, e, kept, ..)| *e == epoch && kept.load(Ordering::Relaxed));
+        if std::mem::take(&mut self.texture_sets_stale) {
+            let epoch = self.texture_memo_epoch;
+            (self.texture_sets)
+                .retain(|_, (_, e, kept, ..)| *e == epoch && kept.load(Ordering::Relaxed));
+        }
         // Their groups may be among those; they cannot bind in the next
         // replay.
         self.recent_texture_sets.clear();
@@ -6785,6 +6794,7 @@ impl Drawer {
     fn drop_texture_sets_of(&mut self, c: &[u32; 6]) {
         for flag in self.texture_set_flags.remove(c).into_iter().flatten() {
             flag.store(false, Ordering::Relaxed);
+            self.texture_sets_stale = true;
         }
     }
 

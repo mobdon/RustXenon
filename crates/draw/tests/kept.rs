@@ -1374,30 +1374,6 @@ fn late_write_back_keeps_a_cpu_write() {
     );
 }
 
-/// Guest memory that lists the writes the test says were made.
-struct Watched {
-    mem: SliceMemory,
-    written: Option<Vec<(u64, u64)>>,
-}
-
-impl xenon_gpu::GuestRead for Watched {
-    fn read_u32(&self, addr: u32) -> Option<u32> {
-        self.mem.read_u32(addr)
-    }
-    fn read_bytes(&self, addr: u32, len: usize) -> Option<Vec<u8>> {
-        self.mem.read_bytes(addr, len)
-    }
-}
-
-impl xenon_draw::GuestMemory for Watched {
-    fn write_bytes(&mut self, addr: u32, bytes: &[u8]) -> bool {
-        self.mem.write_bytes(addr, bytes)
-    }
-    fn take_written(&mut self) -> Option<Vec<(u64, u64)>> {
-        self.written.replace(Vec::new())
-    }
-}
-
 /// With guest writes listed, a kept resolve checked against guest memory
 /// is not hashed again until a listed write covers it: the write-back's
 /// own write, then nothing, then a CPU write, which takes the guest path.
