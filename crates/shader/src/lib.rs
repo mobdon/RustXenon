@@ -114,8 +114,9 @@
 //! control-flow instruction, with a 4-deep loop stack (count and aL) and a
 //! 4-deep call stack. The loop stops after [`watchdog_steps`] steps, to cut
 //! a runaway program short before Windows resets the GPU: a program that
-//! can jump back to itself or earlier gets [`WATCHDOG_STEPS`], and any other
-//! an upper bound on the steps it can take, which it never reaches.
+//! can run away (a jump back to itself or earlier, or loops that do not
+//! nest cleanly) gets [`WATCHDOG_STEPS`], and any other an upper bound on
+//! the steps it can take, which it never reaches.
 //!
 //! Multiplies (`mul`, `mad`, `dp*`, `dst`, `muls*`) follow the Shader Model 3
 //! rule Xenia implements: if either factor is 0 the product is 0, even for
