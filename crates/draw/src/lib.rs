@@ -620,8 +620,9 @@ pub struct Timings {
     /// suffix (window base, rebase words and the other per-draw words): a
     /// fixed suffix would have bound it again.
     pub consts_suffix_only: u32,
-    /// Index and float constant bytes staged (not bound again).
+    /// Index bytes staged (not bound again).
     pub index_bytes: u64,
+    /// Float constant bytes staged (not bound again).
     pub float_bytes: u64,
     /// Draws that bound group 0 (the arena's slices) again: each costs a
     /// bind on the draw thread and its validation at submit.
@@ -671,17 +672,18 @@ pub struct Timings {
     /// pass as dispatch time. And the passes measured.
     pub gpu_passes: [Duration; TIMED_KINDS],
     pub passes_timed: u32,
-    /// Guest pages the write watch listed at the replay's start, and of
-    /// them the pages vertex fetches had read since the watch last
-    /// overflowed: what a GPU copy of guest memory would upload again at
-    /// once. Counted only, like the page counts below; nothing drawn
-    /// depends on them.
+    /// Guest pages the write watch listed at the replay's start. Counted
+    /// only, like the page counts below; nothing drawn depends on them.
     pub watch_pages: u64,
+    /// Of `watch_pages`, those vertex fetches had read since the watch
+    /// last overflowed: what a GPU copy of guest memory would upload again
+    /// at once.
     pub watch_read_pages: u64,
     /// Pages vertex fetches read that were written since they were last
     /// read, or never read: what that copy would upload when a draw needs
-    /// them; and of those, the pages never read before.
+    /// them.
     pub vertex_stale_pages: u64,
+    /// Of `vertex_stale_pages`, those never read before.
     pub vertex_new_pages: u64,
     /// Guest pages read in each frame, each counted once a frame: by
     /// vertex fetches, indices in guest memory, textures and any of them
@@ -2616,6 +2618,10 @@ fn lap(t: &mut Tick) -> Duration {
 /// draw for a split that only shows where a phase goes.
 const PART_SAMPLE: u32 = 32;
 
+/// What [`Drawer::slow_work`] marks: pipeline time, transfers, targets,
+/// translations and modules made.
+type SlowMarks = (Duration, u32, u64, usize, usize);
+
 /// Adds the spans between consecutive `marks` to `parts`, scaled by
 /// [`PART_SAMPLE`] as only one draw in that many is timed.
 fn add_sampled<T: Copy + std::ops::Sub<Output = Duration>>(parts: &mut [Duration], marks: &[T]) {
@@ -4131,7 +4137,7 @@ impl Drawer {
     /// sampled draw that moves them is left out of the sampled splits, as
     /// scaling a one-off compile by [`PART_SAMPLE`] would swamp them; that
     /// time is exact in `pipeline` and the phase totals.
-    fn slow_work(&self) -> (Duration, u32, u64, usize, usize) {
+    fn slow_work(&self) -> SlowMarks {
         (
             self.timings.pipeline,
             self.timings.transfers,
@@ -4139,6 +4145,12 @@ impl Drawer {
             self.translated.len(),
             self.modules.len(),
         )
+    }
+
+    /// Whether a draw moved the [`Self::slow_work`] marks taken at its
+    /// start, `start` (taken only on sampled draws).
+    fn slowed_since(&self, start: Option<SlowMarks>) -> bool {
+        start.is_some_and(|s| s != self.slow_work())
     }
 
     /// Counts a pipeline created since `t0` for the next
@@ -8349,7 +8361,7 @@ impl Drawer {
         let wide = self.superset_pass(&key, pass_key, &vs_t, &ps_t)?;
         let t0 = t;
         self.timings.shaders += lap(&mut t);
-        let slow = slow0.is_some_and(|s| s != self.slow_work());
+        let slow = self.slowed_since(slow0);
         if !slow {
             self.part_draws = self.part_draws.wrapping_add(1);
         }
@@ -8397,8 +8409,8 @@ impl Drawer {
             .map(|&(_, _, s)| s);
         // Decided here: the fit check can drop kept_consts, and `reserve`
         // and staging change staged_consts.
-        let suffix_only =
-            (self.staged_consts.as_ref()).is_some_and(|(g, s, _)| *g == gen && *s != suffix);
+        let suffix_only = kept_consts.is_none()
+            && (self.staged_consts.as_ref()).is_some_and(|(g, _, _)| *g == gen);
         // Each stage's float constants: those it reads, staged again only
         // when one of the stage's registers was written since.
         let float_masks = [&vs_t.info, &ps_t.info].map(|info| info.float_consts_bound());
@@ -8581,7 +8593,7 @@ impl Drawer {
         self.timings.guest_data += lap(&mut t).saturating_sub(flushed);
         // Left out, as in `setup_parts`: a slow path scaled by PART_SAMPLE
         // would swamp the split, and a flush is submit time.
-        let slow = slow0.is_some_and(|s| s != self.slow_work());
+        let slow = self.slowed_since(slow0);
         let marks = (t_lookup, t_sync, t_plan, t_reserve, t_window);
         if let (false, true, (Some(a), Some(b), Some(c), Some(d), Some(e))) =
             (slow, flushed.is_zero(), marks)
@@ -8844,7 +8856,7 @@ impl Drawer {
         }
         let t0 = t;
         self.timings.submit += lap(&mut t);
-        let slow = slow0.is_some_and(|s| s != self.slow_work());
+        let slow = self.slowed_since(slow0);
         if let (false, Some(a), Some(b)) = (slow, t_groups, t_pass) {
             add_sampled(&mut self.timings.submit_parts, &[t0, a, b, t]);
         }
