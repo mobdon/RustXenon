@@ -1447,6 +1447,17 @@ fn alpha_to_mask_dithers_each_quad() {
     let report = run(&mut d, &s, &mut mem);
     assert_eq!(report.draws, 1, "{report:?}");
     let img = d.read_render_target(COLOR_KEY, 0, 0, W, H).unwrap();
+    if d.scale() > 1 {
+        // The dither runs per host pixel, so above scale 1 each guest pixel
+        // holds a whole 2x2 quad and reads back as the same partial mix:
+        // the smoother coverage a higher drawing scale is for.
+        let first = px(&img, W, 0, 0);
+        assert!(first != colour && first != CLEAR, "{first:?}");
+        for (x, y) in [(0, 1), (1, 0), (1, 1), (2, 2), (3, 2)] {
+            assert_eq!(px(&img, W, x, y), first, "pixel ({x}, {y})");
+        }
+        return;
+    }
     for (x, y, drawn) in [
         (0, 0, true),
         (0, 1, false),
