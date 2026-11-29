@@ -133,3 +133,96 @@ fn unknown_instruction_reports_word_and_address() {
 fn sc_reports_its_address() {
     syscall(&rt(), &mut Context::new());
 }
+
+// Registers in locals (emit::promote): leaf functions keep guest registers
+// in Rust locals and store them back before a tail call or a return.
+
+#[test]
+fn leaf_functions_are_promoted_and_callers_are_not() {
+    for name in ["jump_local", "promo_tail", "promo_cond", "trap_eq"] {
+        assert!(
+            PROMOTED.contains(&name),
+            "{name} not promoted: {PROMOTED:?}"
+        );
+    }
+    // A call that returns into the function keeps the context layout.
+    for name in ["call_bl", "call_bctrl", "call_blrl"] {
+        assert!(!PROMOTED.contains(&name), "{name} promoted");
+    }
+}
+
+/// The callee sees every register the promoted caller wrote, and the
+/// caller does not overwrite what the callee changed when it returns.
+#[test]
+fn promoted_tail_call_stores_before_and_keeps_the_callee_result() {
+    fn check_and_change(_: &Runtime, c: &mut Context) {
+        assert_eq!((c.r[3], c.r[31]), (5, 7));
+        assert_eq!(c.f[1].to_bits(), c.f[2].to_bits());
+        assert_eq!(c.v[1], c.v[2]);
+        c.r[3] = 9;
+        c.r[14] = 14;
+        c.f[1] = 1.5;
+        c.v[1] = [9; 4];
+    }
+    for f in [
+        promo_tail as xenon_rt::runtime::GuestFn,
+        promo_tail_promoted,
+    ] {
+        let mut rt = rt();
+        rt.register(CALLEE, check_and_change);
+        let mut c = Context::new();
+        c.f[2] = f64::from_bits(0x7FF4_0000_0000_0001);
+        c.v[2] = [1, 2, 3, 0x7FC0_0001];
+        f(&rt, &mut c);
+        assert_eq!((c.r[3], c.r[14], c.r[31]), (9, 14, 7));
+        assert_eq!((c.f[1], c.v[1]), (1.5, [9; 4]));
+        assert_eq!(c.v[2], [1, 2, 3, 0x7FC0_0001]);
+    }
+}
+
+#[test]
+fn promoted_conditional_tail_call_and_return() {
+    fn three(_: &Runtime, c: &mut Context) {
+        assert_eq!(c.r[4], 1);
+        c.r[4] = 3;
+    }
+    let mut rt = rt();
+    rt.register(0x8200_1000, three);
+    for (r3, want) in [(0, 3), (1, 2)] {
+        let mut c = Context::new();
+        c.r[3] = r3;
+        promo_cond_promoted(&rt, &mut c);
+        assert_eq!(c.r[4], want);
+        assert_eq!(c.cr >> 28, if r3 == 0 { 0b0010 } else { 0b0100 });
+    }
+}
+
+#[test]
+fn promoted_jump_table_and_tail_call() {
+    let mut rt = rt();
+    fn plain(_: &Runtime, c: &mut Context) {
+        c.r[3] = 99;
+    }
+    rt.set_override(CALLEE, plain);
+    let mut c = Context::new();
+    c.r[4] = 0x8200_000C;
+    jump_local_promoted(&rt, &mut c);
+    assert_eq!((c.r[3], c.ctr), (2, 0x8200_000C));
+    c.r[4] = CALLEE as u64;
+    jump_local_promoted(&rt, &mut c);
+    assert_eq!((c.r[3], c.ctr), (99, CALLEE as u64));
+    let mut rt = self::rt();
+    rt.register(CALLEE, callee);
+    let mut c = args();
+    call_tail_promoted(&rt, &mut c);
+    assert_eq!(c.r[3], 0xFFFF_FFFF_0000_0000);
+}
+
+#[test]
+#[should_panic(expected = "guest trap")]
+fn promoted_conditional_trap_taken() {
+    let mut c = Context::new();
+    c.r[3] = 5;
+    c.r[4] = 5;
+    trap_eq_promoted(&rt(), &mut c);
+}
