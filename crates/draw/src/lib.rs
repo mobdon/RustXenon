@@ -316,7 +316,8 @@ struct Mirror {
     hashes: Vec<Option<u64>>,
     /// Blocks checked against guest memory (or made from it) this replay.
     checked: Vec<bool>,
-    /// Textures decoded from the buffer, by fetch constant.
+    /// Textures decoded from the buffer, by [`decode_key`] of the fetch
+    /// constant.
     views: HashMap<[u32; 6], Kept>,
     /// Resolve bind groups writing into the buffer, by source texture and
     /// `resolve_pipelines` entry, the parameters in the arena at a dynamic
@@ -6956,7 +6957,7 @@ impl Drawer {
         let scale = if bands.is_empty() { 1 } else { self.scale };
         let old = self.mirrors[i]
             .views
-            .get(&constant)
+            .get(&decode_key(constant))
             .filter(|k| k.tex.mip_level_count() as usize == levels.len() && k.scale == scale);
         let (y0, y1) = match old {
             Some(k) => match k.stale {
@@ -7124,8 +7125,10 @@ impl Drawer {
             return Err(Skip::Fatal(Error::Gpu(e.to_string())));
         }
         let view = tex.create_view(&Default::default());
+        // By the fields the texels depend on: draws that sample one resolve
+        // with other clamps or filters (a frame did with three) share it.
         self.mirrors[i].views.insert(
-            constant,
+            decode_key(constant),
             Kept {
                 tex,
                 view: view.clone(),
