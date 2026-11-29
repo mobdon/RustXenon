@@ -170,6 +170,7 @@
 pub mod formats;
 pub mod frame;
 pub mod indices;
+mod manifest;
 pub mod resolve;
 mod spans;
 pub mod state;
@@ -187,7 +188,7 @@ type HashMap<K, V> =
 type HashSet<K> = std::collections::HashSet<K, std::hash::BuildHasherDefault<rustc_hash::FxHasher>>;
 use std::fmt;
 use std::hash::{Hash, Hasher};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tick::Tick;
@@ -1411,7 +1412,7 @@ struct Program {
 }
 
 /// How a translated shader is patched beyond the epilogue.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 enum Variant {
     Plain,
     /// Vertex shader wrapped to make rectangle list corners.
@@ -1422,7 +1423,8 @@ enum Variant {
     Output([Option<(u32, u32, i8, u32)>; 4]),
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
+/// Serialized for the pipeline manifest ([`manifest`]).
+#[derive(Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 struct PipelineKey {
     vs: u64,
     vs_extra: u16,
@@ -1547,9 +1549,31 @@ const PIPELINE_CAP: usize = 1024;
 /// loaded, so pipelines of old builds would pile up (about 10 MB a build).
 const PIPELINE_CACHE_MAX: u64 = 64 << 20;
 
-/// Removes the temporary files that saves of the pipeline cache at `path`
-/// left behind when the process ended mid-write (see
-/// [`Drawer::save_pipeline_cache`], which names them `<path>.<pid>-<n>.tmp`).
+/// Replaces the file at `path` with `bytes` through a temporary file of its
+/// own, `<path>.<pid>-<n>.tmp`, written to disk before the rename: a crash,
+/// a power cut or another process saving to the same file leaves a whole
+/// file (the last one renamed wins).
+fn replace_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    static SAVES: AtomicU32 = AtomicU32::new(0);
+    let n = SAVES.fetch_add(1, Ordering::Relaxed);
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(format!(".{}-{n}.tmp", std::process::id()));
+    let tmp = std::path::PathBuf::from(tmp);
+    let r = std::fs::File::create(&tmp)
+        .and_then(|mut f| f.write_all(bytes).and_then(|()| f.sync_all()))
+        .and_then(|()| std::fs::rename(&tmp, path));
+    if r.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    r
+}
+
+/// A temporary save file this old is a leftover, not a save in flight.
+const LEFTOVER_AGE: Duration = Duration::from_secs(60);
+
+/// Removes the temporary files that saves of the file at `path` left
+/// behind when the process ended mid-write (see [`replace_file`]).
 fn remove_save_leftovers(path: &std::path::Path) {
     let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
         return;
@@ -1557,10 +1581,12 @@ fn remove_save_leftovers(path: &std::path::Path) {
     let prefix = format!("{}.", name.to_string_lossy());
     for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let n = e.file_name().to_string_lossy().into_owned();
-        if n.starts_with(&prefix) && n.ends_with(".tmp") {
-            // shortcut: also removes a save another process of this build is
-            // writing right now; that save then fails and the next one redoes
-            // it. Key the files by a lock if two runs of one build matter.
+        // A younger one may be the save of another process writing right
+        // now (the manifest folder is shared by every build): a save takes
+        // well under a second.
+        let old = (e.metadata().and_then(|m| m.modified()))
+            .is_ok_and(|t| t.elapsed().is_ok_and(|age| age >= LEFTOVER_AGE));
+        if n.starts_with(&prefix) && n.ends_with(".tmp") && old {
             let _ = std::fs::remove_file(e.path());
         }
     }
@@ -1574,6 +1600,37 @@ struct DiskCache {
     unsaved: u32,
     /// The last save's write of the file.
     writing: Option<std::thread::JoinHandle<std::io::Result<()>>>,
+}
+
+/// The pipeline manifest of this adapter ([`manifest`]): what this run adds
+/// to it, and the pipelines of earlier runs it still has to make.
+struct Manifest {
+    file: std::path::PathBuf,
+    shaders: std::path::PathBuf,
+    /// Keys in the file or waiting to go into it.
+    known: HashSet<PipelineKey>,
+    /// Programs in `shaders` or waiting to go into it, by name.
+    programs: HashSet<String>,
+    /// Every known key with its line and whether the last run used it, in
+    /// file order and then in the order this run noted them: a save writes
+    /// them back, the used ones first.
+    entries: Vec<(PipelineKey, String, bool)>,
+    /// Whether keys were noted since the last save, or its write failed.
+    unsaved: bool,
+    /// How many keys the last run drew with ([`manifest::uses`]).
+    last_drawn: usize,
+    /// How the file on disk counts each entry: a save writes it again only
+    /// when that changes, or when `unsaved`.
+    saved: Vec<manifest::Use>,
+    /// Programs for the next save, and those the last save's write took
+    /// (given back if it failed).
+    new_programs: Vec<(String, Arc<[u32]>)>,
+    writing: Option<Vec<(String, Arc<[u32]>)>>,
+    /// Pipelines of earlier runs not made or queued yet, in file order.
+    warm: std::collections::VecDeque<(PipelineKey, Program, Program)>,
+    /// Pipelines the warm-up queued, so they arrive as least recently used:
+    /// a draw's use moves them up, and eviction takes unused ones first.
+    warming: HashSet<PipelineKey>,
 }
 
 /// A draw's texture slot mask and its slots' views and samplers, in slot
@@ -1668,6 +1725,26 @@ fn translate_words(
         .map_err(|e| e.to_string())
 }
 
+/// The pipeline key's fields that come from the two stages' translations:
+/// the interpolators the pixel stage reads and the vertex stage does not
+/// write, and the texture slots either fetches.
+fn key_bits(vs: &ShaderInfo, ps: &ShaderInfo) -> (u16, u32) {
+    (
+        ps.interpolators_read & !vs.interpolators_written,
+        vs.textures_used | ps.textures_used,
+    )
+}
+
+/// Whether a draw with these translations could ask for `key`: the key's
+/// fields that come from them match (the rest come from registers).
+fn key_fits(key: &PipelineKey, vs: &ShaderInfo, ps: &ShaderInfo) -> bool {
+    let depth_dropped = ps.writes_depth && key.depth.is_none();
+    let written = |rt: usize| ps.colour_targets_written & (1 << rt) != 0;
+    key_bits(vs, ps) == (key.vs_extra, key.textures)
+        && (key.ps_extra & 1 != 0) == depth_dropped
+        && (0..4).all(|rt| key.color[rt].is_none() || written(rt))
+}
+
 /// Key of a shader translation: program hash, vertex stage and pixel
 /// parameter generation.
 type TranslationKey = (u64, bool, Option<ParamGen>);
@@ -1699,6 +1776,9 @@ type Job = Box<dyn FnOnce() + Send>;
 /// device works from any thread), so no replay waits for a driver
 /// compile: see [`Drawer::async_pipelines`].
 struct Compiler {
+    /// Worker threads: the manifest's warm-up queues work only while some
+    /// are idle (see [`Drawer::warm_up`]).
+    workers: usize,
     jobs: std::sync::mpsc::Sender<Job>,
     made: std::sync::mpsc::Sender<Made>,
     done: std::sync::mpsc::Receiver<Made>,
@@ -1729,6 +1809,7 @@ impl Compiler {
         }
         let (made, done) = std::sync::mpsc::channel();
         Compiler {
+            workers: n,
             jobs,
             made,
             done,
@@ -1738,7 +1819,12 @@ impl Compiler {
     }
 
     fn full(&self) -> bool {
-        self.translating.len() + self.building.len() >= COMPILE_QUEUE
+        self.queued() >= COMPILE_QUEUE
+    }
+
+    /// Translations and pipelines queued and not taken in yet.
+    fn queued(&self) -> usize {
+        self.translating.len() + self.building.len()
     }
 
     fn queue(&self, job: impl FnOnce() + Send + 'static) {
@@ -2403,6 +2489,7 @@ pub struct Drawer {
     /// has `PIPELINE_CACHE` (Vulkan only).
     cache_key: Option<String>,
     disk_cache: Option<DiskCache>,
+    manifest: Option<Manifest>,
     uncaptured: Arc<Mutex<Vec<String>>>,
     /// Set with the first error put in `uncaptured`, so the check after
     /// every command is one load while there is none.
@@ -3874,6 +3961,7 @@ impl Drawer {
                 .then(|| wgpu::util::pipeline_cache_key(&info))
                 .flatten(),
             disk_cache: None,
+            manifest: None,
             uncaptured,
             uncaptured_any,
             max_dim: limits.max_texture_dimension_2d,
@@ -3988,17 +4076,11 @@ impl Drawer {
         &mut self,
         dir: &std::path::Path,
     ) -> std::io::Result<Option<std::path::PathBuf>> {
-        let Some(key) = &self.cache_key else {
+        let Some(name) = self.cache_name() else {
             return Ok(None);
         };
         std::fs::create_dir_all(dir)?;
-        // The forms' shaders differ, and both differ from those of builds
-        // before the forms: one file each, so none fills another's up to
-        // PIPELINE_CACHE_MAX with pipelines it never loads.
-        let path = match self.group0_mode {
-            Group0::Dynamic => dir.join(format!("{key}-dynamic")),
-            Group0::Record => dir.join(format!("{key}-record")),
-        };
+        let path = dir.join(name);
         remove_save_leftovers(&path);
         let too_big = std::fs::metadata(&path).is_ok_and(|m| m.len() > PIPELINE_CACHE_MAX);
         let data = match std::fs::read(&path) {
@@ -4043,7 +4125,6 @@ impl Drawer {
     /// error), through a temporary file of its own so a crash, or another process saving to the same directory,
     /// leaves a whole file (the last one renamed wins).
     pub fn save_pipeline_cache(&mut self) -> std::io::Result<()> {
-        static SAVES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let Some(c) = &mut self.disk_cache else {
             return Ok(());
         };
@@ -4053,28 +4134,44 @@ impl Drawer {
             w.join()
                 .unwrap_or_else(|_| Err(std::io::Error::other("cache writer panicked")))
         });
-        if c.unsaved == 0 {
+        if let Some(m) = &mut self.manifest {
+            // A failed write is written again, with its programs: their
+            // names are noted, so no later note would write them.
+            if let (Some(sent), true) = (m.writing.take(), previous.is_err()) {
+                m.new_programs.extend(sent);
+                m.unsaved = true;
+            }
+        }
+        let manifest = self.manifest_save().and_then(|(used, drawn, lines)| {
+            let m = self.manifest.as_mut()?;
+            let programs = std::mem::take(&mut m.new_programs);
+            m.writing = Some(programs.clone());
+            let counts = (used, drawn);
+            Some((m.file.clone(), m.shaders.clone(), counts, lines, programs))
+        });
+        let Some(c) = &mut self.disk_cache else {
+            return previous;
+        };
+        if c.unsaved == 0 && manifest.is_none() {
             return previous;
         }
+        let new_pipelines = c.unsaved > 0;
         c.unsaved = 0;
-        let n = SAVES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let tmp = c
-            .path
-            .with_extension(format!("{}-{n}.tmp", std::process::id()));
         let path = c.path.clone();
         let cache = c.cache.clone();
         // The data is tens of MB (get_data took 12-16 ms for 28 MB): read
         // and written off the draw thread so a save does not stall a frame.
         // A Vulkan pipeline cache is internally synchronised.
         c.writing = Some(std::thread::spawn(move || {
-            let Some(data) = cache.get_data() else {
-                return Ok(());
-            };
-            let r = std::fs::write(&tmp, data).and_then(|()| std::fs::rename(&tmp, &path));
-            if r.is_err() {
-                let _ = std::fs::remove_file(&tmp);
-            }
-            r
+            // The cache first: a manifest that cannot be written (its folder
+            // gone) does not keep the cache from being saved.
+            let data = new_pipelines.then(|| cache.get_data()).flatten();
+            let r = data.map_or(Ok(()), |data| replace_file(&path, &data));
+            // shortcut: programs of keys the cap dropped stay in `shaders`.
+            let m = manifest.map_or(Ok(()), |(file, shaders, counts, lines, programs)| {
+                manifest::write(&file, &shaders, counts, &lines, &programs)
+            });
+            r.and(m)
         }));
         previous
     }
@@ -4119,6 +4216,210 @@ impl Drawer {
     pub fn submissions(&self) -> (u64, usize) {
         stamp_finished(&self.device, &self.submitter.ring, Instant::now());
         self.submitter.ring.lock().map_or((0, 0), |r| r.counts())
+    }
+
+    /// The file name of this adapter's and group 0 form's pipeline cache,
+    /// when the device has one. The forms' shaders differ, and both differ
+    /// from those of builds before the forms: one file each, so none fills
+    /// another's up to PIPELINE_CACHE_MAX with pipelines it never loads.
+    fn cache_name(&self) -> Option<String> {
+        let key = self.cache_key.as_ref()?;
+        Some(match self.group0_mode {
+            Group0::Dynamic => format!("{key}-dynamic"),
+            Group0::Record => format!("{key}-record"),
+        })
+    }
+
+    /// Keeps a manifest of the pipelines the title asks for in `dir`, and
+    /// makes those of earlier runs on the pipeline workers from the next
+    /// replay on, so draws need not wait for them (with
+    /// [`Drawer::async_pipelines`] only: a replay that makes its own
+    /// pipelines waits for each anyway). Returns how many it will make, or
+    /// None on a device without a pipeline cache (the manifest goes by its
+    /// file name: keys hold this device's formats). Call after
+    /// [`Drawer::set_pipeline_cache_dir`], so they go into that cache.
+    pub fn set_manifest_dir(&mut self, dir: &std::path::Path) -> std::io::Result<Option<usize>> {
+        let Some(name) = self.cache_name() else {
+            return Ok(None);
+        };
+        let shaders = dir.join("shaders");
+        std::fs::create_dir_all(&shaders)?;
+        let file = dir.join(format!("{name}.jsonl"));
+        remove_save_leftovers(&file);
+        // Lossy: a damaged byte spoils its line only (lines that do not parse
+        // are skipped), not the whole manifest for every later run.
+        let text = match std::fs::read(&file) {
+            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(e),
+        };
+        let mut programs: HashMap<String, Option<Program>> = HashMap::default();
+        let mut program = |name: String| {
+            let p = programs.entry(name).or_insert_with_key(|name| {
+                manifest::read_program(&shaders, name).map(|words| Program {
+                    hash: hash_words(&words),
+                    words,
+                })
+            });
+            p.clone()
+        };
+        let mut known = HashSet::default();
+        let mut entries = Vec::new();
+        let mut warm = std::collections::VecDeque::new();
+        // Only what the last run used is warmed up, and at most half the
+        // cap, so the pipelines a run needs that the file lacks fit before
+        // eviction reaches warmed ones: warmed pipelines stay resident, at
+        // about 1.6 MB each. A replay that makes its own pipelines warms
+        // nothing up (it waits for each anyway) but still notes keys.
+        let most = if self.async_pipelines {
+            self.pipeline_cap / 2
+        } else {
+            0
+        };
+        let (last_drawn, lines) = manifest::lines(&text);
+        for (used, l) in lines {
+            let Some((mut key, vs, ps)) = manifest::parse::<PipelineKey>(l) else {
+                continue;
+            };
+            let (Some(vs), Some(ps)) = (program(vs), program(ps)) else {
+                continue;
+            };
+            // This build's program hashes, not the writer's.
+            (key.vs, key.ps) = (vs.hash, ps.hash);
+            if !known.insert(key.clone()) {
+                continue;
+            }
+            entries.push((key.clone(), l.to_string(), used));
+            if used && warm.len() < most {
+                warm.push_back((key, vs, ps));
+            }
+        }
+        let n = warm.len();
+        let loaded: Vec<(bool, bool)> = entries.iter().map(|e| (false, e.2)).collect();
+        self.manifest = Some(Manifest {
+            file,
+            // A damaged program's name stays out, so its next note writes it.
+            programs: programs
+                .into_iter()
+                .filter_map(|(n, p)| p.map(|_| n))
+                .collect(),
+            shaders,
+            known,
+            entries,
+            unsaved: false,
+            last_drawn,
+            // As this file stands: a run that draws nothing writes nothing.
+            saved: manifest::uses(&loaded, last_drawn),
+            new_programs: Vec::new(),
+            writing: None,
+            warm,
+            warming: HashSet::default(),
+        });
+        Ok(Some(n))
+    }
+
+    /// Adds `key` to the manifest, with its programs, when it is new.
+    fn note_pipeline(&mut self, key: &PipelineKey, vs: &Program, ps: &Program) {
+        let Some(m) = &mut self.manifest else { return };
+        if !m.known.insert(key.clone()) {
+            return;
+        }
+        let [vs, ps] = [vs, ps].map(|p| {
+            let name = manifest::program_name(&p.words);
+            if m.programs.insert(name.clone()) {
+                m.new_programs.push((name.clone(), p.words.clone()));
+            }
+            name
+        });
+        m.entries
+            .push((key.clone(), manifest::line(key, &vs, &ps), false));
+        m.unsaved = true;
+    }
+
+    /// The manifest's next file, when it changed since the last save: its
+    /// header counts and lines ([`manifest::uses`], [`manifest::order`]).
+    fn manifest_save(&mut self) -> Option<(usize, usize, Vec<String>)> {
+        let m = self.manifest.as_mut()?;
+        // A pipeline that a draw used has a use stamp; a warmed one keeps 0
+        // until a draw uses it.
+        let this_run = |k: &PipelineKey| self.pipelines.get(k).is_some_and(|p| p.1 != 0);
+        let keys: Vec<(bool, bool)> = (m.entries.iter())
+            .map(|(k, _, last)| (this_run(k), *last))
+            .collect();
+        let uses = manifest::uses(&keys, m.last_drawn);
+        if !m.unsaved && uses == m.saved {
+            return None;
+        }
+        m.unsaved = false;
+        let lines = m.entries.iter().zip(&uses).map(|(e, u)| (e.1.as_str(), *u));
+        let file = manifest::order(lines, self.pipeline_cap);
+        m.saved = uses;
+        Some(file)
+    }
+
+    /// Queues the manifest's next pipelines on the workers while some are
+    /// idle: their translations first, then the pipeline once both are in.
+    ///
+    /// Why only on idle workers: the workers take jobs first in, first out,
+    /// so a warm job queued ahead of a draw's compile would delay that draw.
+    /// On an idle worker it starts at once, and a draw's compile waits at
+    /// most for one job a worker already runs (one warm pipeline can add a
+    /// translation more than there are idle workers).
+    fn warm_up(&mut self) {
+        if !self.async_pipelines || self.manifest.is_none() {
+            return;
+        }
+        // Finished work counts as queued until it is taken in; this also
+        // takes in the last warmed pipelines once nothing is left to warm.
+        self.take_made();
+        let Some(mut warm) = self.manifest.as_mut().map(|m| std::mem::take(&mut m.warm)) else {
+            return;
+        };
+        for _ in 0..warm.len() {
+            let c = self.compiler();
+            if c.queued() >= c.workers {
+                break;
+            }
+            let Some((key, vs, ps)) = warm.pop_front() else {
+                break;
+            };
+            if !self.warm_one(&key, &vs, &ps) {
+                warm.push_back((key, vs, ps));
+            }
+        }
+        if let Some(m) = &mut self.manifest {
+            m.warm = warm;
+        }
+    }
+
+    /// Moves one manifest pipeline on; true once it is made, queued, failed
+    /// or stale (another translator's key: drawing never asks for it).
+    fn warm_one(&mut self, key: &PipelineKey, vs: &Program, ps: &Program) -> bool {
+        if self.pipelines.contains_key(key) || self.pipeline_errors.contains_key(key) {
+            return true;
+        }
+        let (Ok(vs_t), Ok(ps_t)) = (
+            self.translate(vs, ShaderStage::Vertex, None),
+            self.translate(ps, ShaderStage::Pixel, key.ps_param_gen),
+        ) else {
+            return true;
+        };
+        let (Some(vs_t), Some(ps_t)) = (vs_t, ps_t) else {
+            return false;
+        };
+        if !key_fits(key, &vs_t.info, &ps_t.info) {
+            return true;
+        }
+        // Queued by a draw already: it arrives as that draw's, not warmed.
+        if self.compiler().building.contains(key) {
+            return true;
+        }
+        self.queue_pipeline(key.clone(), vs_t, ps_t);
+        let queued = self.compiler().building.contains(key);
+        if let (true, Some(m)) = (queued, &mut self.manifest) {
+            m.warming.insert(key.clone());
+        }
+        queued
     }
 
     /// The pipeline cache, for pipeline descriptors.
@@ -4446,6 +4747,7 @@ impl Drawer {
         let mut report = Report::default();
         self.timings = Timings::default();
         let start = Instant::now();
+        self.warm_up();
         let was_watching = self.watching;
         match mem.take_written() {
             Some(written) => {
@@ -4544,6 +4846,9 @@ impl Drawer {
         for m in &mut self.mirrors {
             m.groups.retain(|(tex, _), _| live(tex));
         }
+        // Again once this replay's draws queued their compiles: warm jobs
+        // take the workers they left idle without waiting a replay.
+        self.warm_up();
         self.timings.edges += t.elapsed();
         // Counts made where only the report is mutable (durations there
         // are zero).
@@ -6635,7 +6940,10 @@ impl Drawer {
                         if let Some(c) = &mut self.disk_cache {
                             c.unsaved += 1;
                         }
-                        self.pipelines.insert(key, (p, self.pipeline_uses, g1));
+                        let warmed =
+                            (self.manifest.as_mut()).is_some_and(|m| m.warming.remove(&key));
+                        let used = if warmed { 0 } else { self.pipeline_uses };
+                        self.pipelines.insert(key, (p, used, g1));
                         self.drop_pipelines();
                     }
                     Err(e) => self.pipeline_failed(key, e),
@@ -8178,13 +8486,8 @@ impl Drawer {
         }
 
         let t_targets = stamp();
-        let info = |a: &ShaderInfo, b: &ShaderInfo| {
-            (
-                a.vertex_fetch_consts | b.vertex_fetch_consts,
-                a.textures_used | b.textures_used,
-            )
-        };
-        let (vf_mask, tex_mask) = info(&vs_t.info, &ps_t.info);
+        let vf_mask = vs_t.info.vertex_fetch_consts | ps_t.info.vertex_fetch_consts;
+        let (extra, tex_mask) = key_bits(&vs_t.info, &ps_t.info);
         // Each slot has one sampler: the vertex stage's filters, else the
         // pixel stage's.
         let (vs_i, ps_i) = (&vs_t.info, &ps_t.info);
@@ -8196,7 +8499,6 @@ impl Drawer {
         if differ || (vs_i.texture_filter_conflicts | ps_i.texture_filter_conflicts) != 0 {
             report.warn("texture fetches of one slot with different filters drawn with one");
         }
-        let extra = ps_t.info.interpolators_read & !vs_t.info.interpolators_written;
         let ps_extra = u16::from(ps_t.info.writes_depth && depth_format.is_none())
             | alpha_extra(
                 self.regs.get(regs::RB_COLORCONTROL),
@@ -8238,11 +8540,15 @@ impl Drawer {
             Cached::Failed(e) => return unsupported(e),
             Cached::Missing if self.async_pipelines => {
                 // Drawn from a later replay on, once a worker made it.
+                self.note_pipeline(&key, &vs, &ps);
                 self.queue_pipeline(key, vs_t, ps_t);
                 self.timings.draws_waiting += 1;
                 return Ok(false);
             }
-            Cached::Missing => self.make_pipeline(key.clone(), &vs_t, &ps_t)?,
+            Cached::Missing => {
+                self.note_pipeline(&key, &vs, &ps);
+                self.make_pipeline(key.clone(), &vs_t, &ps_t)?
+            }
         };
         let wide = self.superset_pass(&key, pass_key, &vs_t, &ps_t)?;
         let t0 = t;

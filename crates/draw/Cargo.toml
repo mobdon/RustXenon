@@ -12,12 +12,17 @@ license.workspace = true
 # No window or surface support is used: only the Vulkan and GL backends and
 # the WGSL front end are enabled.
 wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "vulkan", "gles", "wgsl", "counters"] }
+# The pipeline manifest writes pipeline keys, which hold wgpu's state types:
+# serde on wgpu-types only (wgpu's own serde feature adds it to wgpu-core).
+wgpu-types = { version = "30", default-features = false, features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 pollster = "0.4"
 rustc-hash = "1.1"
 png = "0.18"
 xenon-gpu = { path = "../gpu" }
 xenon-texture = { path = "../texture" }
-xenon-shader = { path = "../shader" }
+xenon-shader = { path = "../shader", features = ["serde"] }
 
 [dev-dependencies]
 xenon-gpu = { path = "../gpu", features = ["bundle"] }

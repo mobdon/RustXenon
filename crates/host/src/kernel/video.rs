@@ -464,7 +464,8 @@ pub fn start(rt: std::sync::Arc<Runtime>) {
                                     crate::log(&format!("[draw] old pipeline cache kept: {e}"));
                                 }
                             }
-                            match dir.and_then(|dir| d.set_pipeline_cache_dir(&dir)) {
+                            let cache = dir.and_then(|dir| d.set_pipeline_cache_dir(&dir));
+                            match &cache {
                                 Ok(Some(f)) => {
                                     crate::log(&format!("[draw] pipeline cache: {}", f.display()))
                                 }
@@ -472,6 +473,20 @@ pub fn start(rt: std::sync::Arc<Runtime>) {
                                 Err(e) => crate::log(&format!(
                                     "[draw] no pipeline cache in {}: {e}",
                                     root.display()
+                                )),
+                            }
+                            // Outside the build folders: it holds what the
+                            // title asked for, which no rebuild changes. Only
+                            // with a cache: the cache's saves write it.
+                            let manifest = root.join("manifest");
+                            match cache.is_ok_and(|c| c.is_some()).then(|| d.set_manifest_dir(&manifest)) {
+                                Some(Ok(Some(n))) => crate::log(&format!(
+                                    "[draw] pipeline manifest: {n} pipelines to make ahead"
+                                )),
+                                Some(Ok(None)) | None => {}
+                                Some(Err(e)) => crate::log(&format!(
+                                    "[draw] no pipeline manifest in {}: {e}",
+                                    manifest.display()
                                 )),
                             }
                         }

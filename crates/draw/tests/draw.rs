@@ -2156,6 +2156,17 @@ fn pixel_param_gen_point_flag() {
 /// Draws the triangle of `triangle_interpolates_vertex_colours` and
 /// returns the report and the render target.
 fn draw_triangle(d: &mut xenon_draw::Drawer) -> (xenon_draw::Report, Vec<u8>) {
+    let (s, mut mem) = triangle();
+    let report = run(d, &s, &mut mem);
+    assert_eq!(report.draws, 1, "{report:?}");
+    assert!(report.unsupported.is_empty(), "{report:?}");
+    let img = d.read_render_target(COLOR_KEY, 0, 0, W, H).unwrap();
+    assert!(near(px(&img, W, 8, 8), [191, 32, 32, 255], 2));
+    (report, img)
+}
+
+/// One coloured triangle over a cleared target: the stream and its memory.
+fn triangle() -> (Stream, xenon_gpu::SliceMemory) {
     let mut mem = memory();
     mem.write_words(
         VERTS,
@@ -2179,12 +2190,96 @@ fn draw_triangle(d: &mut xenon_draw::Drawer) -> (xenon_draw::Report, Vec<u8>) {
         .shader(true, &ps_interp())
         .vertex_fetch(0, VERTS, 12)
         .draw_auto(PRIM_TRI_LIST, 3);
-    let report = run(d, &s, &mut mem);
-    assert_eq!(report.draws, 1, "{report:?}");
-    assert!(report.unsupported.is_empty(), "{report:?}");
-    let img = d.read_render_target(COLOR_KEY, 0, 0, W, H).unwrap();
-    assert!(near(px(&img, W, 8, 8), [191, 32, 32, 255], 2));
-    (report, img)
+    (s, mem)
+}
+
+/// The pipeline manifest one drawer writes makes the next drawer's
+/// pipelines on its workers before a draw asks for them: that draw does not
+/// wait, as a first draw does without the manifest.
+#[test]
+fn manifest_pipelines_are_made_before_the_next_drawer_draws() {
+    let dir = std::env::temp_dir().join(format!("xenon-manifest-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let manifest = dir.join("manifest");
+    let (s, mut mem) = triangle();
+    {
+        let Some(mut d) = drawer() else { return };
+        if d.set_pipeline_cache_dir(&dir).unwrap().is_none() {
+            eprintln!("SKIP: no pipeline cache on {}", d.adapter);
+            return;
+        }
+        assert_eq!(d.set_manifest_dir(&manifest).unwrap(), Some(0));
+        d.async_pipelines = true;
+        let mut waited = 0;
+        while run(&mut d, &s, &mut mem).draws == 0 {
+            waited += 1;
+            assert!(waited <= 2, "translations, then the pipeline");
+            d.wait_pipelines();
+        }
+        assert_eq!(waited, 2);
+    }
+    let files = |ext: &str, dir: &std::path::Path| {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|x| x == ext))
+            .collect::<Vec<_>>()
+    };
+    let lines = files("jsonl", &manifest);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    let first = std::fs::read_to_string(&lines[0]).unwrap();
+    assert_eq!(first.lines().count(), 2, "a header and one key: {first}");
+    assert_eq!(
+        files("bin", &manifest.join("shaders")).len(),
+        2,
+        "one per program"
+    );
+    // A line a crash or a bad disk damaged is skipped, not the file.
+    let mut damaged = std::fs::read(&lines[0]).unwrap();
+    damaged.extend_from_slice(b"{\"v\":1,\"vs\":\"\xff\xfe\n");
+    std::fs::write(&lines[0], &damaged).unwrap();
+    {
+        let mut d = drawer().unwrap();
+        d.set_pipeline_cache_dir(&dir).unwrap();
+        // As the host does: warming up needs the workers.
+        d.async_pipelines = true;
+        assert_eq!(d.set_manifest_dir(&manifest).unwrap(), Some(1));
+        // Replays with nothing to draw move the warm-up on (translations,
+        // then the pipeline), taking in what the workers finished.
+        let mut made = 0;
+        for _ in 0..1000 {
+            made += run(&mut d, &Stream::default(), &mut mem)
+                .timings
+                .pipelines_created;
+            if made > 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(made, 1, "warmed up with no wait");
+        let report = run(&mut d, &s, &mut mem);
+        assert_eq!(report.draws, 1, "{report:?}");
+        assert_eq!(report.timings.draws_waiting, 0, "{report:?}");
+        assert_eq!(
+            report.timings.pipelines_created, 0,
+            "made before: {report:?}"
+        );
+    }
+    // Written again, as the run used the key: once, and without the
+    // damaged line.
+    assert_eq!(std::fs::read_to_string(&lines[0]).unwrap(), first);
+    // A key the last run did not use is kept but not warmed up.
+    let unused = first.replacen("\"used\":1", "\"used\":0", 1);
+    assert_ne!(unused, first);
+    std::fs::write(&lines[0], &unused).unwrap();
+    {
+        let mut d = drawer().unwrap();
+        d.set_pipeline_cache_dir(&dir).unwrap();
+        d.async_pipelines = true;
+        assert_eq!(d.set_manifest_dir(&manifest).unwrap(), Some(0));
+    }
+    assert_eq!(std::fs::read_to_string(&lines[0]).unwrap(), unused);
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// Every submission is stamped done once the GPU finishes it, so the watch
@@ -2231,13 +2326,22 @@ fn pipeline_cache_persists_across_drawers() {
     // No temporary file left behind.
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
     // Reloaded: same drawing, and saved again (the driver's data may
-    // grow but keeps wgpu's header). A save a crash left half written goes.
+    // grow but keeps wgpu's header). A save a crash left half written goes;
+    // a young one may be another process's save in flight, and stays.
     let leftover = file.with_extension("123-0.tmp");
+    let in_flight = file.with_extension("124-0.tmp");
     std::fs::write(&leftover, b"half").unwrap();
+    std::fs::write(&in_flight, b"half").unwrap();
+    let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(120);
+    (std::fs::File::options().write(true).open(&leftover))
+        .and_then(|f| f.set_modified(long_ago))
+        .unwrap();
     {
         let mut d = drawer().unwrap();
         assert_eq!(d.set_pipeline_cache_dir(&dir).unwrap(), Some(file.clone()));
         assert!(!leftover.exists());
+        assert!(in_flight.exists());
+        std::fs::remove_file(&in_flight).unwrap();
         assert_eq!(draw_triangle(&mut d).1, reference);
     }
     assert_eq!(std::fs::read(&file).unwrap()[..32], saved[..32]);
