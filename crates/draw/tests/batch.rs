@@ -452,6 +452,30 @@ fn red_texture_mem_write() -> Vec<u32> {
     xenon_gpu::pm4::build::type3(xenon_gpu::pm4::PM4_MEM_WRITE, &packet)
 }
 
+/// The last draw's texture set binds again only in its own replay: the
+/// first draw of the next replay looks its set up (marking its textures
+/// used in that replay), and only the draw after it binds the set without
+/// a lookup.
+#[test]
+fn last_texture_set_does_not_bind_across_replays() {
+    let Some(mut d) = drawer() else { return };
+    let mut mem = memory();
+    let fetch = green_texture_quad(&mut mem);
+    let mut s = Stream::default();
+    s.setup()
+        .shader(false, &vs_uv())
+        .shader(true, &ps_texture(1))
+        .regs(SHADER_CONSTANT_FETCH + 6, &fetch)
+        .vertex_fetch(0, VERTS + 0x100, 20)
+        .draw_auto(PRIM_QUAD_LIST, 4)
+        .draw_auto(PRIM_QUAD_LIST, 4);
+    for _ in 0..2 {
+        let report = run(&mut d, &s, &mut mem);
+        assert_eq!(report.draws, 2, "{report:?}");
+        assert_eq!(report.timings.texture_sets_repeated, 1, "{report:?}");
+    }
+}
+
 /// A draw with the last draw's texture set binds it without a lookup, but
 /// not once a guest write has invalidated it: that draw samples the new
 /// texels.
