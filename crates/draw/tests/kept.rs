@@ -700,6 +700,8 @@ struct FloatCase {
     paint: fn(&mut Stream) -> &mut Stream,
     /// Whether drawers may upload 32-bit float textures as `Rgba32Float`.
     float32: bool,
+    /// The resolve's exponent bias.
+    exp_bias: i32,
 }
 
 const HALF4: FloatCase = FloatCase {
@@ -710,6 +712,7 @@ const HALF4: FloatCase = FloatCase {
     out: TargetFormat::Rgba16Float,
     paint,
     float32: true,
+    exp_bias: 2,
 };
 
 /// A 7e3 target resolved to and fetched as k_16_16_FLOAT.
@@ -740,6 +743,7 @@ const FLOAT32: FloatCase = FloatCase {
     out: TargetFormat::Float32,
     paint,
     float32: true,
+    exp_bias: 2,
 };
 
 /// [`FLOAT32`] on a host without filterable `Rgba32Float`: k_32_FLOAT is
@@ -772,7 +776,7 @@ impl FloatCase {
     }
 
     /// Paints the gradient into a target of `rt` and resolves it whole to
-    /// DEST with `endian` and exponent bias 2.
+    /// DEST with `endian` and `exp_bias`.
     fn paint_and_resolve(&self, s: &mut Stream, mem: &mut SliceMemory, endian: u32) {
         self.paint_and_resolve_to(s, mem, endian, W, DEST);
     }
@@ -799,7 +803,7 @@ impl FloatCase {
                     COPY_CONVERT,
                     dest,
                     W | (H << 16),
-                    (dest_info(self.dest_format, 2, false) & !7) | endian,
+                    (dest_info(self.dest_format, self.exp_bias, false) & !7) | endian,
                 ],
             )
             .draw_auto(PRIM_RECT_LIST, 3)
@@ -1179,6 +1183,117 @@ fn depth_resolve_is_kept_for_the_next_replay() {
         .unwrap();
     drop(d);
     assert!(kept == case.guest_path(&mem, f));
+}
+
+/// [`HALF4`] from a half target resolved unbiased: the copy holds the
+/// target's halves as they are.
+const HALF4_AS_IS: FloatCase = FloatCase {
+    rt: RT_16_16_16_16_FLOAT,
+    exp_bias: 0,
+    ..HALF4
+};
+
+/// [`FLOAT32`] resolved unbiased.
+const FLOAT32_AS_IS: FloatCase = FloatCase {
+    exp_bias: 0,
+    ..FLOAT32
+};
+
+/// Most a depth sampled from the host depths may differ from the guest's
+/// depth (one of them): about one guest pixel of the gradient.
+const DEPTH_TOLERANCE: f32 = 1.0 / 64.0;
+
+/// `case` resolved and sampled texel for texel into the RGBA8 OUT, shown
+/// as a sharp front buffer: its host pixels.
+fn float_sampled_frame(case: &FloatCase) -> Option<xenon_draw::Frame> {
+    let mut d = drawer()?;
+    d.sharp_front = true;
+    let mut mem = memory();
+    vertices(&mut mem);
+    let mut s = Stream::default();
+    case.paint_and_resolve(s.setup(), &mut mem, 2);
+    sample(&mut s, fetch(case.fetch_format, 2, IDENTITY));
+    s.regs(RB_COLOR_INFO, &[OUT.base_tiles]);
+    resolve_to(&mut s, &mut mem, W, H, DEST2);
+    s.regs(RB_COLOR_INFO, &[COLOR_BASE]);
+    let [_, sampled] = frames_of(&mut d, &mut s, &mut mem);
+    Some(sampled)
+}
+
+/// Half and 32-bit float resolves sampled texel for texel at the drawer's
+/// scale (decoded from their scaled copies above 1) draw the host pixels
+/// the resolve read: the output target reads back as the source target
+/// does, both decimated the same way, and at scale 2 the host pixels of
+/// the gradient are not guest texels stretched.
+#[test]
+fn float_resolves_are_sampled_at_the_scale() {
+    for case in [&HALF4_AS_IS, &FLOAT32_AS_IS] {
+        let Some(frame) = float_sampled_frame(case) else {
+            return;
+        };
+        if frame.width == 2 * W {
+            assert!(
+                has_detail(&frame, 0, frame.height),
+                "format {}",
+                case.fetch_format
+            );
+        }
+        let Some(mut d) = drawer() else { return };
+        let mut mem = memory();
+        vertices(&mut mem);
+        let mut s = Stream::default();
+        case.paint_and_resolve(s.setup(), &mut mem, 2);
+        case.sample(&mut s, fetch(case.fetch_format, 2, IDENTITY));
+        let r = run(&mut d, &s, &mut mem);
+        assert!(r.unsupported.is_empty(), "{r:?}");
+        assert_eq!(r.timings.textures_kept, 1, "{r:?}");
+        let source = RenderTargetKey {
+            format: case.out,
+            ..COLOR_KEY
+        };
+        let drawn = d.read_render_target_raw(source, 0, 0, W, H).unwrap();
+        let sampled = d
+            .read_render_target_raw(case.out_key(), 0, 0, W, H)
+            .unwrap();
+        assert!(
+            sampled == drawn,
+            "format {} at scale {}",
+            case.fetch_format,
+            d.scale()
+        );
+    }
+}
+
+/// Depth resolves sampled at the drawer's scale: within
+/// [`DEPTH_TOLERANCE`] of the guest path, and above scale 1 not the same
+/// (the host depths, not the one the guest bytes hold, are sampled).
+#[test]
+fn depth_resolves_are_sampled_at_the_scale() {
+    for (fetch_format, float) in [(FETCH_24_8, false), (FETCH_24_8_FLOAT, true)] {
+        let case = depth_case(fetch_format, true);
+        let f = fetch(fetch_format, 2, IDENTITY);
+        let Some(mut d) = drawer() else { return };
+        let mut mem = memory();
+        vertices(&mut mem);
+        let mut s = Stream::default();
+        depth_resolve(s.setup(), &mut mem, float, 2, 1.0);
+        case.sample(&mut s, f);
+        let r = run(&mut d, &s, &mut mem);
+        assert!(r.unsupported.is_empty(), "{r:?}");
+        assert_eq!(r.timings.textures_kept, 1, "{r:?}");
+        let scale = d.scale();
+        let kept = d
+            .read_render_target_raw(case.out_key(), 0, 0, W, H)
+            .unwrap();
+        drop(d);
+        let guest = case.guest_path(&mem, f);
+        let depth = |b: &[u8]| f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        let most = (kept.chunks(4).zip(guest.chunks(4)))
+            .map(|(k, g)| (depth(k) - depth(g)).abs())
+            .fold(0.0, f32::max);
+        assert!(most <= DEPTH_TOLERANCE, "format {fetch_format}: {most}");
+        assert_eq!(kept == guest, scale == 1, "format {fetch_format}");
+    }
 }
 
 const FETCH_16_16_16_16_EXPAND: u32 = 29;
