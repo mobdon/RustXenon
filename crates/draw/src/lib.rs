@@ -607,12 +607,13 @@ pub struct Timings {
     /// GPU time measured by timestamps around the batch's passes, with
     /// [`Drawer::enable_gpu_timestamps`] on (zero otherwise), indexed by
     /// the kind of call that began each pass: [`TIMED_DRAWS`],
-    /// [`TIMED_CLEARS`] or [`TIMED_DISPATCHES`]. A pass shared by both is
-    /// timed whole under its first kind: draws after a resolve clear in
-    /// its pass count as clear time, a clear in an open draw pass as draw
-    /// time, and texture and front buffer decodes in a resolve's compute
-    /// pass as dispatch time. And the passes measured.
+    /// [`TIMED_CLEARS`] or [`TIMED_DISPATCHES`]. A shared pass is timed
+    /// whole under the kind of the call that began it: draws after a
+    /// resolve clear in its pass count as clear time, a clear in an open
+    /// draw pass as draw time, and texture and front buffer decodes in a
+    /// resolve's compute pass as dispatch time.
     pub gpu_passes: [Duration; TIMED_KINDS],
+    /// Passes timed into `gpu_passes`.
     pub passes_timed: u32,
 }
 
