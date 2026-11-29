@@ -558,6 +558,52 @@ fn a_guest_write_drops_only_the_sets_of_its_texture() {
     assert_eq!(px(&img, W, 40, 40), RED);
 }
 
+/// With guest writes listed, a texture set stays kept across replays that
+/// write none of its textures, and is freed at the end of the replay whose
+/// listed write drops its texture.
+#[test]
+fn a_texture_set_is_freed_after_a_write_over_its_texture() {
+    let Some(mut d) = drawer() else { return };
+    let mut mem = memory();
+    let green = green_texture_quad(&mut mem);
+    let mut s = Stream::default();
+    s.setup()
+        .shader(false, &vs_uv())
+        .shader(true, &ps_texture(1))
+        .vertex_fetch(0, VERTS + 0x100, 20)
+        .regs(SHADER_CONSTANT_FETCH + 6, &green)
+        .draw_auto(PRIM_QUAD_LIST, 4);
+    let cmds = commands(&s, &mut mem);
+    let mut w = Watched {
+        mem,
+        written: Some(vec![]),
+    };
+    let sets = |d: &mut xenon_draw::Drawer, w: &mut Watched, cmds: &[xenon_gpu::Command]| {
+        d.replay(cmds, w as &mut dyn xenon_draw::GuestMemory)
+            .unwrap();
+        let m = d.memory_line();
+        let n = m
+            .split(", texture sets ")
+            .nth(1)
+            .expect("texture sets listed");
+        n.split(|c: char| !c.is_ascii_digit())
+            .next()
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(sets(&mut d, &mut w, &cmds), "1");
+    // Nothing written: kept.
+    assert_eq!(sets(&mut d, &mut w, &[]), "1");
+    // A write elsewhere keeps it too.
+    let far = u64::from(TEXTURE) + 0x8_0000;
+    w.written = Some(vec![(far, far + 8)]);
+    assert_eq!(sets(&mut d, &mut w, &[]), "1");
+    // A write over the texture frees it.
+    let at = u64::from(TEXTURE);
+    w.written = Some(vec![(at, at + 8)]);
+    assert_eq!(sets(&mut d, &mut w, &[]), "0");
+}
+
 /// More draw data than the 16 MiB upload arena holds submits the batch
 /// part-way and reuses the arena; the draws still land in order.
 #[test]

@@ -2439,31 +2439,6 @@ fn pipeline_cache_persists_across_drawers() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Guest memory that lists the ranges written to it, as watched memory
-/// does: whatever the test says was written since the last replay.
-struct Watched {
-    mem: xenon_gpu::SliceMemory,
-    written: Option<Vec<(u64, u64)>>,
-}
-
-impl xenon_gpu::GuestRead for Watched {
-    fn read_u32(&self, addr: u32) -> Option<u32> {
-        self.mem.read_u32(addr)
-    }
-    fn read_bytes(&self, addr: u32, len: usize) -> Option<Vec<u8>> {
-        self.mem.read_bytes(addr, len)
-    }
-}
-
-impl xenon_draw::GuestMemory for Watched {
-    fn write_bytes(&mut self, addr: u32, bytes: &[u8]) -> bool {
-        self.mem.write_bytes(addr, bytes)
-    }
-    fn take_written(&mut self) -> Option<Vec<(u64, u64)>> {
-        self.written.replace(Vec::new())
-    }
-}
-
 /// With guest memory listing its writes, a texture looked up in one replay
 /// is used in the next without reading its bytes again, and vertices stay
 /// staged, until their bytes are written.
