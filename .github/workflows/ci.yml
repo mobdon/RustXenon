@@ -10,6 +10,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      # Unit tests of the pull request data check (Python standard library).
+      - run: python3 -I tools/pr-check/test_pr_check.py
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       # Software Vulkan (lavapipe) for the headless xenon-draw tests.
