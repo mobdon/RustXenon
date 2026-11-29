@@ -4414,14 +4414,24 @@ impl Drawer {
             let done = match c {
                 Command::WriteRegisters { base, values } => {
                     // Games write constants again with the words they hold:
-                    // only a changed word makes draws stage them again.
+                    // only a changed word makes draws stage them again. A
+                    // generation nothing holds any more (the block built or
+                    // floats staged are of an older one) needs no compare:
+                    // draws rebuild from the registers anyway.
                     let regs = &self.regs;
-                    if (CONSTS_REGS.iter()).any(|r| writes_change(regs, *base, values, r.clone())) {
+                    let built = self.consts_built.as_ref().map(|(g, _)| *g);
+                    if built == Some(self.consts_gen)
+                        && (CONSTS_REGS.iter())
+                            .any(|r| writes_change(regs, *base, values, r.clone()))
+                    {
                         self.consts_gen += 1;
                     }
                     for (stage, written) in self.float_gens.iter_mut().enumerate() {
                         let lo = regs::SHADER_CONSTANT_FLOAT + FLOAT_STAGE_REGS * stage as u32;
-                        if writes_change(regs, *base, values, lo..lo + FLOAT_STAGE_REGS) {
+                        let staged = self.staged_floats[stage].map(|((g, _), _)| g);
+                        if staged == Some(*written)
+                            && writes_change(regs, *base, values, lo..lo + FLOAT_STAGE_REGS)
+                        {
                             *written += 1;
                         }
                     }
