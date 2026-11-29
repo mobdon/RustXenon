@@ -71,6 +71,9 @@ impl WakeChannel {
                 self.0.fetch_sub(1, Ordering::SeqCst);
             }
         }
+        // Longest sleep between calls to `ready`, so a state change made
+        // without a signal is still seen.
+        const MAX_NAP: Duration = Duration::from_millis(1);
         let deadline = timeout.map(|t| Instant::now() + t);
         self.waiters.fetch_add(1, Ordering::SeqCst);
         let _leave = Leave(&self.waiters);
@@ -79,8 +82,7 @@ impl WakeChannel {
             if let Some(v) = ready() {
                 return Some(v);
             }
-            // Capped, so a state change made without a signal is still seen.
-            let mut nap = Duration::from_millis(1);
+            let mut nap = MAX_NAP;
             if let Some(d) = deadline {
                 let now = Instant::now();
                 if now >= d {
@@ -386,6 +388,22 @@ mod tests {
         assert_eq!(wait_any(LONG, || cs.try_enter().then_some(0)), Some(0));
         cs.leave();
         t.join().unwrap();
+    }
+
+    #[test]
+    fn a_channel_counts_only_its_own_signals_while_someone_waits() {
+        let (mine, other) = (WakeChannel::new(), WakeChannel::new());
+        mine.signal();
+        assert_eq!(mine.signals(), 0, "nobody waits: nothing to wake");
+        mine.waiters.fetch_add(1, Ordering::SeqCst);
+        other.waiters.fetch_add(1, Ordering::SeqCst);
+        mine.signal();
+        assert_eq!((mine.signals(), other.signals()), (1, 0));
+        mine.waiters.fetch_sub(1, Ordering::SeqCst);
+        other.waiters.fetch_sub(1, Ordering::SeqCst);
+        // A wait that runs out returns nothing and counts itself out.
+        assert!(mine.wait(Some(Duration::ZERO), || None::<()>).is_none());
+        assert_eq!(mine.waiters.load(Ordering::SeqCst), 0);
     }
 
     #[test]

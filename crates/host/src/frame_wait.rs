@@ -263,7 +263,7 @@ mod tests {
         let (looked, first_look) = mpsc::channel();
         let done = AtomicBool::new(false);
         let before = RETIRES.signals();
-        std::thread::scope(|s| {
+        let bumped = std::thread::scope(|s| {
             s.spawn(|| {
                 RETIRES.wait(None, || {
                     let _ = looked.send(());
@@ -271,10 +271,14 @@ mod tests {
                 })
             });
             first_look.recv().unwrap(); // the sleeper is counted in
-            done.store(true, Ordering::SeqCst);
+                                        // Signal before letting the sleeper go: it stays counted in until
+                                        // it sees `done`, so the signal always finds it.
             frames_retired();
-            assert!(RETIRES.signals() > before);
+            let bumped = RETIRES.signals() > before;
+            done.store(true, Ordering::SeqCst);
+            bumped
         });
+        assert!(bumped, "the signal found the sleeper");
     }
 
     #[test]
