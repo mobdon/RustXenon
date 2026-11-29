@@ -346,10 +346,6 @@ impl App {
         let Some(g) = self.games.get(self.sel[0]).cloned() else {
             return;
         };
-        if let Some(b) = self.owner().blocked_reason() {
-            self.note = Some(b.to_string());
-            return;
-        }
         self.note = None;
         // Its folder may have gone since the list was read.
         let spawned = xenon_play::load_game(&g.dir).and_then(|_| {
@@ -384,8 +380,12 @@ impl App {
 
     fn act(&mut self, a: Act) {
         // Full screen is the launcher window's own: it works while a game runs.
-        if self.running.is_some() && a != Act::Full {
-            return;
+        // Everything else waits for the gate, and says why.
+        if a != Act::Full {
+            if let Some(b) = self.owner().blocked_reason() {
+                self.note = Some(b.to_string());
+                return;
+            }
         }
         let p = self.page as usize;
         match a {
