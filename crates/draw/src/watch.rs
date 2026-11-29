@@ -1,6 +1,6 @@
-//! The last GPU submissions and when the GPU finished each, so a log tells
-//! a GPU hang or a slow submission apart from a CPU stall
-//! ([`crate::Drawer::watch_submits`]).
+//! The last GPU submissions and when the GPU was seen to have finished
+//! each, so a log tells a GPU hang or a slow submission apart from a CPU
+//! stall ([`crate::Drawer::watch_submits`]).
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -15,11 +15,14 @@ pub(crate) const UNFINISHED: Duration = Duration::from_secs(1);
 /// longest yet.
 pub(crate) const SLOW: Duration = Duration::from_millis(250);
 
-/// How often the watch thread polls the device and reports.
-pub(crate) const EVERY: Duration = Duration::from_millis(250);
+/// How often the watch thread asks the GPU which submissions it finished:
+/// the error of a reported time, well under [`SLOW`].
+pub(crate) const EVERY: Duration = Duration::from_millis(50);
 
-struct Entry {
+struct Entry<I> {
     seq: u64,
+    /// The queue's handle of the submission, to ask whether it finished.
+    index: I,
     at: Instant,
     /// Batches merged into the submission, and its command buffers.
     jobs: usize,
@@ -29,58 +32,74 @@ struct Entry {
     late: bool,
 }
 
-/// The last [`KEPT`] submissions.
-#[derive(Default)]
-pub(crate) struct Ring {
-    entries: VecDeque<Entry>,
+/// The last [`KEPT`] submissions, in submission order.
+pub(crate) struct Ring<I> {
+    entries: VecDeque<Entry<I>>,
     next: u64,
     longest: Duration,
-    /// Finished submissions that were the longest yet, to report.
-    slow: Vec<String>,
 }
 
-impl Ring {
-    /// Notes a submission of `jobs` batches in `buffers` command buffers,
-    /// made at `at`; returns its number for [`Ring::finished`].
-    pub(crate) fn submitted(&mut self, at: Instant, jobs: usize, buffers: usize) -> u64 {
-        let seq = self.next;
-        self.next += 1;
+impl<I> Default for Ring<I> {
+    fn default() -> Self {
+        Ring {
+            entries: VecDeque::new(),
+            next: 0,
+            longest: Duration::ZERO,
+        }
+    }
+}
+
+impl<I: Clone> Ring<I> {
+    /// Notes submission `index` of `jobs` batches in `buffers` command
+    /// buffers, made at `at`. A full ring drops its oldest finished entry,
+    /// or else its second oldest: the oldest unfinished one is what a hang
+    /// is stuck on (the GPU finishes submissions in order).
+    pub(crate) fn submitted(&mut self, index: I, at: Instant, jobs: usize, buffers: usize) {
         if self.entries.len() == KEPT {
-            self.entries.pop_front();
+            let drop = self.entries.iter().position(|e| e.done.is_some());
+            self.entries.remove(drop.unwrap_or(1));
         }
         self.entries.push_back(Entry {
-            seq,
+            seq: self.next,
+            index,
             at,
             jobs,
             buffers,
             done: None,
             late: false,
         });
-        seq
+        self.next += 1;
     }
 
-    /// Marks submission `seq` finished by the GPU at `at`. Runs in wgpu's
-    /// work-done callback, inside another thread's poll or submit: no I/O.
-    pub(crate) fn finished(&mut self, seq: u64, at: Instant) {
-        let Some(e) = self.entries.iter_mut().find(|e| e.seq == seq) else {
-            return;
-        };
-        e.done = Some(at);
-        let took = at.saturating_duration_since(e.at);
-        if took > self.longest {
-            self.longest = took;
-            if took >= SLOW {
-                self.slow
-                    .push(format!("{}, the longest yet", describe(e, at)));
+    /// The oldest submission not seen finished: its number and index.
+    pub(crate) fn oldest_unfinished(&self) -> Option<(u64, I)> {
+        let e = self.entries.iter().find(|e| e.done.is_none())?;
+        Some((e.seq, e.index.clone()))
+    }
+
+    /// Marks submission `seq`, and every one before it, finished at `at`.
+    /// Returns the report when it was the longest yet, from [`SLOW`] up.
+    pub(crate) fn finished(&mut self, seq: u64, at: Instant) -> Option<String> {
+        let mut slow = None;
+        for e in self
+            .entries
+            .iter_mut()
+            .filter(|e| e.seq <= seq && e.done.is_none())
+        {
+            e.done = Some(at);
+            let took = at.saturating_duration_since(e.at);
+            if took > self.longest {
+                self.longest = took;
+                slow = (took >= SLOW).then(|| format!("{}, the longest yet", describe(e, at)));
             }
         }
+        slow
     }
 
-    /// What is new to report at `now`: each submission still unfinished
-    /// after [`UNFINISHED`] (once), and each finished one that was the
-    /// longest yet from [`SLOW`] up.
-    pub(crate) fn check(&mut self, now: Instant) -> Vec<String> {
-        let mut out = std::mem::take(&mut self.slow);
+    /// Each submission still unfinished after [`UNFINISHED`] at `now` that
+    /// was not reported yet.
+    pub(crate) fn late(&mut self, now: Instant) -> Vec<String> {
+        let mut out = Vec::new();
         for e in &mut self.entries {
             if e.done.is_none() && !e.late && now.saturating_duration_since(e.at) >= UNFINISHED {
                 e.late = true;
@@ -95,7 +114,7 @@ impl Ring {
         self.entries.iter().map(|e| describe(e, now)).collect()
     }
 
-    /// Submissions noted, and those of the kept ones not finished.
+    /// Submissions noted, and those of the kept ones not seen finished.
     pub(crate) fn counts(&self) -> (u64, usize) {
         let open = self.entries.iter().filter(|e| e.done.is_none()).count();
         (self.next, open)
@@ -103,7 +122,7 @@ impl Ring {
 }
 
 /// One line for a submission, as of `now`.
-fn describe(e: &Entry, now: Instant) -> String {
+fn describe<I>(e: &Entry<I>, now: Instant) -> String {
     let state = match e.done {
         Some(d) => format!("took {} ms", d.saturating_duration_since(e.at).as_millis()),
         None => format!(
@@ -127,52 +146,78 @@ mod tests {
     fn an_unfinished_submission_is_reported_once_after_a_second() {
         let t0 = Instant::now();
         let mut r = Ring::default();
-        let seq = r.submitted(t0, 2, 3);
-        assert!(r.check(t0 + 999 * MS).is_empty());
-        let late = r.check(t0 + UNFINISHED);
+        r.submitted((), t0, 2, 3);
+        assert!(r.late(t0 + 999 * MS).is_empty());
         assert_eq!(
-            late,
+            r.late(t0 + UNFINISHED),
             ["GPU submission 0 (2 batches, 3 command buffers) unfinished after 1000 ms"]
         );
-        assert!(r.check(t0 + 2 * UNFINISHED).is_empty(), "once");
-        r.finished(seq, t0 + 3 * UNFINISHED);
+        assert!(r.late(t0 + 2 * UNFINISHED).is_empty(), "once");
+        assert_eq!(r.oldest_unfinished(), Some((0, ())));
+        r.finished(0, t0 + 3 * UNFINISHED);
         assert_eq!(r.counts(), (1, 0));
+        assert_eq!(r.oldest_unfinished(), None);
     }
 
     #[test]
     fn only_a_new_longest_from_slow_up_is_reported() {
         let t0 = Instant::now();
         let mut r = Ring::default();
-        for took in [100, 300, 260, 400] {
-            let seq = r.submitted(t0, 1, 1);
-            r.finished(seq, t0 + took * MS);
+        let mut reports = Vec::new();
+        for (seq, took) in [100, 300, 260, 400].into_iter().enumerate() {
+            r.submitted((), t0, 1, 1);
+            reports.extend(r.finished(seq as u64, t0 + took * MS));
         }
         // 100 ms is the longest yet but fast; 260 is not the longest.
         assert_eq!(
-            r.check(t0),
+            reports,
             [
                 "GPU submission 1 (1 batches, 1 command buffers) took 300 ms, the longest yet",
                 "GPU submission 3 (1 batches, 1 command buffers) took 400 ms, the longest yet",
             ]
         );
-        assert!(r.check(t0).is_empty());
     }
 
     #[test]
-    fn keeps_the_last_submissions_and_ignores_an_evicted_one() {
+    fn finishing_one_finishes_those_before_it() {
         let t0 = Instant::now();
         let mut r = Ring::default();
-        for _ in 0..KEPT + 5 {
-            r.submitted(t0, 1, 1);
+        for i in 0..3 {
+            r.submitted(i, t0, 1, 1);
         }
-        r.finished(0, t0 + 2 * UNFINISHED);
-        let dump = r.dump(t0 + 10 * MS);
+        r.finished(1, t0 + 10 * MS);
+        assert_eq!(r.oldest_unfinished(), Some((2, 2)));
+        assert_eq!(r.counts(), (3, 1));
+    }
+
+    #[test]
+    fn a_full_ring_keeps_the_submission_a_hang_is_stuck_on() {
+        let t0 = Instant::now();
+        let mut r = Ring::default();
+        // The GPU never finishes the first one; the CPU keeps submitting.
+        for i in 0..KEPT + 10 {
+            r.submitted((), t0 + i as u32 * MS, 1, 1);
+        }
+        let dump = r.dump(t0 + UNFINISHED);
         assert_eq!(dump.len(), KEPT);
-        assert!(dump[0].starts_with("GPU submission 5 "), "{}", dump[0]);
-        assert!(
-            r.check(t0 + 10 * MS).is_empty(),
-            "an evicted one is not the longest"
-        );
-        assert_eq!(r.counts(), ((KEPT + 5) as u64, KEPT));
+        assert!(dump[0].starts_with("GPU submission 0 "), "{}", dump[0]);
+        assert!(dump[1].starts_with("GPU submission 11 "), "{}", dump[1]);
+        assert_eq!(r.late(t0 + UNFINISHED)[0], dump[0]);
+    }
+
+    #[test]
+    fn a_full_ring_drops_finished_submissions_first() {
+        let t0 = Instant::now();
+        let mut r = Ring::default();
+        for i in 0..KEPT {
+            r.submitted((), t0, 1, 1);
+            if i < 4 {
+                r.finished(i as u64, t0);
+            }
+        }
+        r.submitted((), t0, 1, 1);
+        let dump = r.dump(t0);
+        assert!(dump[0].starts_with("GPU submission 1 "), "{}", dump[0]);
+        assert_eq!(r.counts(), (KEPT as u64 + 1, KEPT - 3));
     }
 }
