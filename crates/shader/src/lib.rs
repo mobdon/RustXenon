@@ -88,9 +88,9 @@
 //!
 //! Instruction code reads these through accessor functions (`xe_fetch`,
 //! `xe_bool`, `xe_loop`, `xe_window_base`, `xe_vertex_base`, `xe_alpha_ref`,
-//! `xe_rebase`, `xe_fc`, `xe_guest`, `xe_window_len`), so one body serves
-//! both forms of group 0 ([`Group0`]). The layout above is
-//! [`Group0::Dynamic`]. In [`Group0::Record`] group 0 is instead
+//! `xe_alpha_to_mask`, `xe_rebase`, `xe_fc`, `xe_guest`, `xe_window_len`),
+//! so one body serves both forms of group 0 ([`Group0`]). The layout above
+//! is [`Group0::Dynamic`]. In [`Group0::Record`] group 0 is instead
 //! `@binding(0) var<storage, read> xe_words: array<u32>` and
 //! `@binding(1) var<storage, read> xe_quads: array<vec4<u32>>`, both over the
 //! drawer's whole arena. The vertex entry also takes

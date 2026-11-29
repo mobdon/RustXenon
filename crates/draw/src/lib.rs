@@ -572,8 +572,9 @@ pub struct Timings {
     /// Draws whose constants block equals the last one staged in the same
     /// batch, bound from there instead of staged again.
     pub consts_reused: u32,
-    /// Draws that bound group 0 (the arena's slices) again: each costs a
-    /// bind on the draw thread and its validation at submit.
+    /// Draws that set group 0: the first of each pass, and any whose group
+    /// or offsets differ from those the pass has bound. Each costs a bind on
+    /// the draw thread and its validation at submit.
     pub group0_binds: u32,
     /// Draws that bound indices staged earlier (by another draw of the same
     /// index buffer, in any replay since the arena last wrapped).
