@@ -319,7 +319,7 @@ impl DrawStats {
             "[draw] {:.1} s: {} frames, {} replays; ms per {per}: drawer {:.0} = shaders {:.0} (state {:.0}, indices {:.0}, targets {:.0}, pipeline {:.0}), \
              guest data {:.0}, textures {:.0}, submit {:.0} (groups {:.1}, pass {:.1}, record {:.1}, queue {:.0}, upload {:.0}; finish {:.0} and submit {:.0} on the submit thread alongside), gpu wait {:.0}, readback {:.0}, \
              resolve cpu {:.0}, clears {:.0}, swap {:.0} (transfers {:.0}), commands {:.1}, edges {:.1}, other {:.1}; of those, creating \
-             pipelines {:.0} (and {:.0} on worker threads); per {per}: {} draws ({} more skipped waiting for pipelines, {} consts reused, {} group-0 binds, {} indices reused, {} texture sets reused = {:.0}%, {} of them a recent draw's), {} shader loads, \
+             pipelines {:.0} (and {:.0} on worker threads); per {per}: {} draws ({} more skipped waiting for pipelines, {} consts reused, {} group-0 binds, {} indices reused, {} texture sets reused = {:.0}%, {} of them the last draw's), {} shader loads, \
              {} resolves, {} submits ({} resolve, {} transfer, {} decode, {} flush/other), {} transfers ({} passes, {} set up), {} render passes (ended by: {}), {} compute passes, {} clear passes, {} write-backs, readback {:.1} MB, \
              hashed {:.1} MB (kept resolves {:.1} MB), {} textures uploaded ({:.1} MB, {} evicted before, {:.1} decoded on the gpu), \
              {} evicted, {} from kept resolves, {} pipelines created; guest data {:.1} MB ({} windows reused, {:.1} MB); \
@@ -1086,7 +1086,7 @@ mod tests {
             // 2000 ms busy less 300 readback, 160 submit, 40 commands and
             // 20 edges, per frame.
             "commands 20.0, edges 10.0, other 740.0;",
-            "1380 draws (0 more skipped waiting for pipelines, 300 consts reused, 1000 group-0 binds, 0 indices reused, 345 texture sets reused = 25%, 200 of them a recent draw's), 5 shader loads,",
+            "1380 draws (0 more skipped waiting for pipelines, 300 consts reused, 1000 group-0 binds, 0 indices reused, 345 texture sets reused = 25%, 200 of them the last draw's), 5 shader loads,",
             "6 transfers (30 passes, 0 set up), 250 render passes (ended by: key 150, flush 4, clear 0, transfer 20, resolve 50, decode 25, copy 1, present 0, target clear 0), 90 compute passes, 45 clear passes, 7 write-backs,",
             "readback 40.0 MB",
             "140 submits (44 resolve, 19 transfer, 17 decode, 60 flush/other)",

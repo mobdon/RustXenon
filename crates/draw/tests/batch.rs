@@ -530,53 +530,6 @@ fn a_guest_write_drops_only_the_sets_of_its_texture() {
     assert_eq!(px(&img, W, 40, 40), RED);
 }
 
-/// Draws that alternate between two texture sets bind each again from the
-/// recent sets without a lookup, until a guest write over one set's
-/// texture: that set is looked up anew and samples the new texels, while
-/// the other still binds from the recent sets.
-#[test]
-fn alternating_texture_sets_bind_again_until_a_write() {
-    let Some(mut d) = drawer() else { return };
-    let mut mem = memory();
-    let green = green_texture_quad(&mut mem);
-    // A second texture, red, 64 KiB further on.
-    let other = TEXTURE + 0x1_0000;
-    let linear: Vec<u8> = (0..W * H).flat_map(|_| RED).collect();
-    let mut tiled = tile::tile_2d(&linear, W, H, W, 4).unwrap();
-    endian::swap_in_place(&mut tiled, xenon_texture::Endian::K8in32);
-    mem.data[other as usize..][..tiled.len()].copy_from_slice(&tiled);
-    let mut red = green;
-    red[1] = (red[1] & 0xFFF) | other;
-    let mut s = Stream::default();
-    s.setup()
-        .shader(false, &vs_uv())
-        .shader(true, &ps_texture(1))
-        .vertex_fetch(0, VERTS + 0x100, 20);
-    for fetch in [&green, &red, &green, &red] {
-        s.regs(SHADER_CONSTANT_FETCH + 6, fetch)
-            .draw_auto(PRIM_QUAD_LIST, 4);
-    }
-    // One zero texel word over the red texture's first block.
-    s.0.extend(xenon_gpu::pm4::build::type3(
-        xenon_gpu::pm4::PM4_MEM_WRITE,
-        &[other, 0],
-    ));
-    for fetch in [&green, &red] {
-        s.regs(SHADER_CONSTANT_FETCH + 6, fetch)
-            .draw_auto(PRIM_QUAD_LIST, 4);
-    }
-    let report = run(&mut d, &s, &mut mem);
-    assert_eq!(report.draws, 6, "{report:?}");
-    assert!(report.unsupported.is_empty(), "{report:?}");
-    // The third, fourth and fifth draws; the last looks its set up.
-    assert_eq!(report.timings.texture_sets_reused, 3, "{report:?}");
-    assert_eq!(report.timings.texture_sets_repeated, 3, "{report:?}");
-    let img = d.read_render_target(COLOR_KEY, 0, 0, W, H).unwrap();
-    assert_eq!(px(&img, W, 40, 40), RED);
-    // The quad's first pixel samples the written texel.
-    assert_ne!(px(&img, W, 32, 32), RED);
-}
-
 /// With guest writes listed, a texture set stays kept across replays that
 /// write none of its textures, and is freed at the end of the replay whose
 /// listed write drops its texture.
