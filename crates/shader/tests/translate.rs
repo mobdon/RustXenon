@@ -1558,20 +1558,97 @@ fn loops_that_push_a_fresh_count_again_and_again_get_the_floor() {
         ),
         (
             "a jump into a body",
-            vec![jump(2), loop_start(4), CfInstr::Nop, loop_end(2)],
+            padded(vec![jump(2), loop_start(4), CfInstr::Nop, loop_end(2)]),
         ),
+        // Called from a loop: the return leaves its count for the caller's
+        // end to count down.
         (
             "a return inside a body",
-            vec![loop_start(3), CfInstr::Return, loop_end(1)],
+            vec![
+                loop_start(3),
+                call,
+                loop_end(1),
+                exec(0, 1, true),
+                loop_start(7),
+                CfInstr::Return,
+                loop_end(5),
+            ],
         ),
-        ("a start without an end", vec![loop_start(2), CfInstr::Nop]),
+        (
+            "a start without an end",
+            padded(vec![loop_start(2), CfInstr::Nop]),
+        ),
+        (
+            "a call into a body",
+            padded(vec![
+                CfInstr::CondCall {
+                    address: 3,
+                    cond: BranchCond::Always,
+                },
+                exec(0, 1, true),
+                loop_start(5),
+                CfInstr::Nop,
+                loop_end(3),
+                CfInstr::Return,
+            ]),
+        ),
+        // The first loop's skip lands in the second loop's body.
+        (
+            "a skip into another body",
+            padded(vec![
+                loop_start(4),
+                CfInstr::Nop,
+                loop_end(1),
+                loop_start(6),
+                CfInstr::Nop,
+                loop_end(4),
+            ]),
+        ),
     ] {
         assert_eq!(watchdog_steps(&cf), WATCHDOG_STEPS, "{what}");
     }
+    assert_eq!(watchdog_steps(&padded(Vec::new())), u32::MAX, "the tail");
+}
+
+/// `cf` with a loop around a call after it, so that unless it can run away
+/// its bound is u32::MAX, far above the floor.
+fn padded(mut cf: Vec<CfInstr>) -> Vec<CfInstr> {
+    let n = cf.len() as u32;
+    let sub = n + 4;
+    cf.extend([
+        loop_start(n + 3),
+        CfInstr::CondCall {
+            address: sub,
+            cond: BranchCond::Always,
+        },
+        loop_end(n + 1),
+        exec(0, 1, true),
+        CfInstr::Return,
+    ]);
+    cf
 }
 
 #[test]
 fn clean_jumps_around_loops_keep_the_bound() {
+    // A call outside every loop body, then a break out of an outermost
+    // loop, and a loop that skips to its own end.
+    let call = CfInstr::CondCall {
+        address: 9,
+        cond: BranchCond::Always,
+    };
+    let cf = [
+        call,
+        loop_start(5),
+        jump(5),
+        CfInstr::Nop,
+        loop_end(2),
+        loop_start(6),
+        loop_end(6),
+        exec(0, 1, true),
+        CfInstr::Nop,
+        CfInstr::Return,
+    ];
+    assert_eq!(watchdog_steps(&cf), u32::MAX);
     // An if around the loop, a skip past it inside the loop's body, and a
     // break out of an outermost loop in a program without calls.
     let cf = [

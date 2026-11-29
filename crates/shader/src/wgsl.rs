@@ -295,8 +295,8 @@ pub fn watchdog_steps(cf: &[CfInstr]) -> u32 {
 /// jumps outside its own body), or a jump, call or return across a body's
 /// edge that skips a push or leaves a count where an enclosing loop, or a
 /// caller's loop, counts it down instead of its own. Breaking out of an
-/// outermost loop in a program without calls is safe: nothing counts the
-/// left count down again.
+/// outermost loop is safe unless a call sits in a loop body: then nothing
+/// counts the left count down again.
 fn can_run_away(cf: &[CfInstr]) -> bool {
     // Loop bodies: the instructions after a LoopStart up to its LoopEnd.
     let mut bodies: Vec<(usize, usize)> = Vec::new();
@@ -331,14 +331,17 @@ fn can_run_away(cf: &[CfInstr]) -> bool {
             .filter(|&b| holds(b, k))
             .min_by_key(|b| b.1 - b.0)
     };
-    let calls = cf.iter().any(|c| matches!(c, CfInstr::CondCall { .. }));
+    // A call in a loop body can run a subroutine's loop again and again.
+    let looped_calls = (cf.iter().enumerate())
+        .any(|(k, c)| matches!(c, CfInstr::CondCall { .. }) && body(k).is_some());
     let nested = |b: (usize, usize)| bodies.iter().any(|&o| o != b && o.0 < b.0 && b.1 <= o.1);
     // A move from `k` to `to` that enters a body from outside it, or leaves
     // a body whose count something then counts down.
     let crosses = |k: usize, to: usize| {
         let (from, into) = (body(k), body(to));
         from != into
-            && (into.is_some_and(|b| !holds(b, k)) || from.is_some_and(|b| calls || nested(b)))
+            && (into.is_some_and(|b| !holds(b, k))
+                || from.is_some_and(|b| looped_calls || nested(b)))
     };
     cf.iter().enumerate().any(|(k, c)| match *c {
         CfInstr::CondJmp { address, .. } => crosses(k, address as usize),
