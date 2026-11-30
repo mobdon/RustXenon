@@ -26,7 +26,7 @@ pub struct Field {
 }
 
 /// Each default is what the game uses when the key is missing.
-pub const FIELDS: [Field; 8] = [
+pub const FIELDS: [Field; 9] = [
     Field {
         table: "window",
         key: "width",
@@ -75,6 +75,13 @@ pub const FIELDS: [Field; 8] = [
         label: "Render scale",
         help: "Draw at this many times the console's resolution. Higher is sharper and slower.",
         kind: Kind::Int(&[1, 2, 3, 4], 1, false),
+    },
+    Field {
+        table: "draw",
+        key: "distance_blur",
+        label: "Distance blur",
+        help: "The game's blur of far scenery. Off keeps it sharp, in games whose blur is known.",
+        kind: Kind::Bool(true),
     },
     Field {
         table: "launcher",
