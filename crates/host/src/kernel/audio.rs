@@ -31,7 +31,10 @@ pub fn x_audio_register_render_driver_client(rt: &Runtime, c: &mut Context) {
                     std::thread::sleep(next.saturating_duration_since(std::time::Instant::now()));
                     let mut c = base.clone();
                     c.r[3] = user as u64;
-                    rt.call(&mut c, f);
+                    {
+                        let _apu = APU.lock().unwrap();
+                        rt.call(&mut c, f);
+                    }
                     if ticks {
                         super::sound::tick();
                     }
@@ -44,6 +47,16 @@ pub fn x_audio_register_render_driver_client(rt: &Runtime, c: &mut Context) {
 
 static CLIENTS: AtomicU32 = AtomicU32::new(0);
 static TICKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Held while a render client's callback runs and while one decoder context
+/// is drained. While the callback runs (itself, or a guest thread it waits
+/// for) the title locks each context it updates through the decoder's lock
+/// register, which here is plain memory, copies the context out, edits the
+/// copy and writes all of it back. A decoder round in between would be
+/// undone by that write-back (the old read offset comes back and the same
+/// sound is decoded twice), so decoding waits for the callback, as the
+/// hardware does for a locked context.
+static APU: Mutex<()> = Mutex::new(());
 
 pub fn x_audio_unregister_render_driver_client(_: &Runtime, c: &mut Context) {
     ret(c, STATUS_SUCCESS);
@@ -162,6 +175,7 @@ fn start_decoder(rt: std::sync::Arc<Runtime>, base: u32) {
                 None => vec![],
             };
             for c in used {
+                let _apu = APU.lock().unwrap();
                 drain(&rt, c);
             }
             std::thread::sleep(std::time::Duration::from_millis(5));

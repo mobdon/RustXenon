@@ -68,6 +68,11 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   registers the hardware keeps current, and that the vertical-blank
   interrupt runs as processor 2. Studied at Xenia's `master` branch on
   2026-11-24 (`src/xenia/kernel`, `src/xenia/gpu`).
+- Use in the host's XMA decoder (facts only, no code): the decoder lock,
+  kick and current-context registers, and how a loop is taken, counted
+  down and ends. Studied in `src/xenia/apu` (`xma_context.h`,
+  `xma_register_table.inc`, and `xma_context_new.cc` of the
+  xenia-canary fork) on 2026-11-30.
 
 ## Xenia: ported code in `xenon-gpu`
 
@@ -101,6 +106,16 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
 - Howard Hinnant's `days_from_civil` / `civil_from_days` algorithms
   (public domain), rewritten in `crates/host/src/kernel/rtl.rs` for the
   kernel's time-field conversions.
+
+## XMA decoder context (Microsoft)
+
+- Source: Microsoft's published `SHAPE_XMA_CONTEXT` reference and the XMA2
+  helper declarations in `xma2defs.h` (XMA loop count, loop start and end,
+  loop subframe end and skip, start skip, buffer valid and current-buffer
+  bits).
+- Use: the context layout and the loop, skip and buffer-swap behaviour that
+  `crates/audio/src/xma.rs` (`Context`, `Cursor`) follows. Facts only, no
+  code.
 
 ## LZX format description (Microsoft)
 
@@ -271,7 +286,8 @@ Apache-2.0) and `pollster` (MIT or Apache-2.0). `xenon-audio` uses
   build without the GPL-only parts. Text in
   `third_party/licenses/FFmpeg-LGPL-2.1.txt`.
 - Use: `crates/audio` (`xenon-audio::ffmpeg`) decodes the console's
-  compressed audio (XMA2) with FFmpeg's `xma2` decoder.
+  compressed audio (XMA2) frame by frame with FFmpeg's `wmapro` decoder
+  (one frame per packet, `block_align` 2048).
 - How we keep to the LGPL conditions:
   1. **Separate library.** FFmpeg is not linked into any of our binaries,
      statically or at build time. `xenon-audio` opens the user's
@@ -286,14 +302,16 @@ Apache-2.0) and `pollster` (MIT or Apache-2.0). `xenon-audio` uses
      --disable-programs --disable-doc --disable-avdevice --disable-avformat
      --disable-swscale --disable-swresample --disable-avfilter
      --disable-network --disable-autodetect --disable-x86asm
-     --enable-decoder=xma1,xma2,pcm_s16be`. Any LGPL build from FFmpeg 4
-     to 8 with the `xma2` decoder also works (on Windows, an "lgpl-shared"
+     --enable-decoder=wmapro,pcm_s16be`. Any LGPL build from FFmpeg 4
+     to 8 with the `wmapro` decoder also works (on Windows, an "lgpl-shared"
      build).
   4. **Source.** The matching source is the `n7.1` tag of
      https://github.com/FFmpeg/FFmpeg (also https://ffmpeg.org/download.html).
   5. No FFmpeg code or binaries are in this repository.
-- The XMA packet header layout and the hand-built silent test frame follow
-  FFmpeg's `libavcodec/wmaprodec.c` (read for format facts, no code copied).
+- The XMA packet header layout, the WMA Pro packet header, the frame
+  header bits up to the trim counts (`xenon-audio::xma::clear_trims`) and
+  the hand-built silent frames follow FFmpeg's `libavcodec/wmaprodec.c`
+  (read for format facts, no code copied).
   The 5.1 frame layout of render clients (6 channels x 256 big-endian
   floats) is from Xenia's audio system (facts only).
 
