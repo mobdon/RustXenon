@@ -142,7 +142,10 @@ The one mod so far is the cheat menu, for single-player play: make the folder
 `<home>\mods\cheat-menu\` and the game shows a menu drawn with its own text
 when you click both sticks together (C and X on the keyboard), or dial 1337 on
 the game's phone. D-pad moves, Left and Right change a value, A does the row,
-B closes. It needs the script natives named in the game's `hooks.toml`; a
+B closes. LB and RB switch between its four tabs (Player, Weapons, Vehicle,
+World), which add never wanted, a wanted level, fast run, vehicle god mode,
+the time of day, the weather, slow motion and no gravity to the earlier
+cheats. It needs the script natives named in the game's `hooks.toml`; a
 game without them runs as before. A `cheats.toml` in the folder names the
 game's text key the menu draws with (without it the menu stays off) and
 lists the vehicles, weapon levels, colour names and helmet looks to offer,

@@ -10,6 +10,8 @@ const LEFT: u16 = 0x0004;
 const RIGHT: u16 = 0x0008;
 const LEFT_STICK_CLICK: u16 = 0x0040;
 const RIGHT_STICK_CLICK: u16 = 0x0080;
+const LEFT_SHOULDER: u16 = 0x0100;
+const RIGHT_SHOULDER: u16 = 0x0200;
 const A: u16 = 0x1000;
 const B: u16 = 0x2000;
 const DIRECTIONS: u16 = UP | DOWN | LEFT | RIGHT;
@@ -18,7 +20,7 @@ const DIRECTIONS: u16 = UP | DOWN | LEFT | RIGHT;
 /// keyboard): a pair the game never needs at once.
 pub const OPEN_COMBO: u16 = LEFT_STICK_CLICK | RIGHT_STICK_CLICK;
 /// The buttons the open menu takes for itself; the game does not see them.
-pub const MENU_BUTTONS: u16 = DIRECTIONS | A | B | OPEN_COMBO;
+pub const MENU_BUTTONS: u16 = DIRECTIONS | A | B | OPEN_COMBO | LEFT_SHOULDER | RIGHT_SHOULDER;
 
 /// A held direction repeats after this long, then this often, so long
 /// lists (vehicle colours) do not need a press per step.
@@ -28,13 +30,84 @@ const REPEAT_EVERY_MS: u32 = 80;
 /// Money one press adds, by choice.
 pub const MONEY_STEPS: [u32; 3] = [10_000, 100_000, 1_000_000];
 
+/// The highest wanted level the game has.
+pub const MAX_WANTED: u32 = 6;
+/// Hours in the game's day; the time row offers each on the hour.
+const HOURS: usize = 24;
+/// The game's weather types, in the order of its numbers from 0.
+pub const WEATHERS: [&str; 8] = [
+    "Extra sunny",
+    "Sunny",
+    "Windy",
+    "Cloudy",
+    "Rain",
+    "Drizzle",
+    "Fog",
+    "Thunder",
+];
+
+/// A page of rows; the shoulder buttons switch between them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tab {
+    Player,
+    Weapons,
+    Vehicle,
+    World,
+}
+
+impl Tab {
+    fn name(self) -> &'static str {
+        match self {
+            Tab::Player => "Player",
+            Tab::Weapons => "Weapons",
+            Tab::Vehicle => "Vehicle",
+            Tab::World => "World",
+        }
+    }
+}
+
+/// A cheat that stays on until it is switched off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Toggle {
+    God,
+    /// A full clip and full ammunition in the held weapon every frame.
+    InfiniteAmmo,
+    NeverWanted,
+    FastRun,
+    /// The vehicle the player is in takes no damage.
+    VehicleGod,
+    SlowMotion,
+    NoGravity,
+}
+
+impl Toggle {
+    /// The toggle's row name; its status message starts with it too.
+    pub fn name(self) -> &'static str {
+        match self {
+            Toggle::God => "God mode",
+            Toggle::InfiniteAmmo => "Infinite ammo",
+            Toggle::NeverWanted => "Never wanted",
+            Toggle::FastRun => "Fast run",
+            Toggle::VehicleGod => "Vehicle god mode",
+            Toggle::SlowMotion => "Slow motion",
+            Toggle::NoGravity => "No gravity",
+        }
+    }
+
+    /// The toggle's bit in the menu's set of toggles that are on.
+    fn bit(self) -> u8 {
+        1 << self as u8
+    }
+}
+
 /// One row of the menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Row {
     Money,
-    GodMode,
+    Toggle(Toggle),
     Heal,
-    InfiniteAmmo,
+    /// Sets the wanted level picked.
+    Wanted,
     Weapons,
     ClearWanted,
     Spawn,
@@ -43,17 +116,22 @@ pub enum Row {
     Repair,
     /// The look of the helmet the player puts on for a motorbike.
     Helmet,
+    /// Sets the hour picked.
+    Time,
+    /// Forces the weather picked, or hands it back to the game.
+    Weather,
 }
 
 /// What the player asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     AddMoney(u32),
-    GodMode(bool),
+    /// Switch a toggle on or off.
+    Toggle(Toggle, bool),
     /// Full health and armour.
     Heal,
-    /// A full clip and full ammunition in the held weapon every frame.
-    InfiniteAmmo(bool),
+    /// Set this wanted level, 1 to [`MAX_WANTED`].
+    Wanted(u32),
     /// Give the weapon set with this index.
     Weapons(usize),
     ClearWanted,
@@ -67,18 +145,32 @@ pub enum Action {
     Repair,
     /// Pin the motorbike helmet to this look; None leaves it to the game.
     Helmet(Option<u32>),
+    /// Set the game's clock to this hour.
+    Time(u32),
+    /// Force the weather with this index in [`WEATHERS`]; None leaves it to
+    /// the game.
+    Weather(Option<u32>),
 }
 
-/// The menu: whether it is open, the selected row and each row's choice.
-pub struct Menu {
+/// One tab's rows, each row's choice and the selected row.
+struct Page {
+    tab: Tab,
     rows: Vec<Row>,
     /// Choices of each row with a list (money, weapons, spawn), else 0.
     choices: Vec<usize>,
     picked: Vec<usize>,
     at: usize,
+}
+
+/// The menu: whether it is open, the current tab, each tab's selected row
+/// and each row's choice.
+pub struct Menu {
+    pages: Vec<Page>,
+    /// The current tab's index in `pages`.
+    tab: usize,
     open: bool,
-    god: bool,
-    ammo: bool,
+    /// The toggles that are on, by [`Toggle::bit`].
+    on: u8,
     helmet: Option<u32>,
     /// Buttons held at the last update, to see presses.
     held: u16,
@@ -91,40 +183,75 @@ impl Menu {
     /// `helmets` helmet looks; rows with nothing to choose from are left
     /// out, and the colour rows when the game's colours are unknown.
     pub fn new(weapon_sets: usize, vehicles: usize, colours: bool, helmets: usize) -> Menu {
-        let mut rows = vec![Row::Money, Row::GodMode, Row::Heal, Row::InfiniteAmmo];
-        if weapon_sets > 0 {
-            rows.push(Row::Weapons);
+        let mut player = vec![
+            Row::Money,
+            Row::Toggle(Toggle::God),
+            Row::Heal,
+            Row::Toggle(Toggle::NeverWanted),
+            Row::Wanted,
+            Row::ClearWanted,
+            Row::Toggle(Toggle::FastRun),
+        ];
+        if helmets > 0 {
+            player.push(Row::Helmet);
         }
-        rows.push(Row::ClearWanted);
+        let mut weapons = vec![Row::Toggle(Toggle::InfiniteAmmo)];
+        if weapon_sets > 0 {
+            weapons.push(Row::Weapons);
+        }
+        let mut vehicle = Vec::new();
         if vehicles > 0 {
-            rows.push(Row::Spawn);
+            vehicle.push(Row::Spawn);
         }
         if colours {
-            rows.extend([Row::Colour(0), Row::Colour(1)]);
+            vehicle.extend([Row::Colour(0), Row::Colour(1)]);
         }
-        rows.push(Row::Repair);
-        if helmets > 0 {
-            rows.push(Row::Helmet);
-        }
-        let choices = rows
-            .iter()
-            .map(|r| match r {
-                Row::Money => MONEY_STEPS.len(),
-                Row::Weapons => weapon_sets,
-                Row::Spawn => vehicles,
-                // The first choice is the game's own random pick.
-                Row::Helmet => helmets + 1,
-                _ => 0,
+        vehicle.extend([Row::Repair, Row::Toggle(Toggle::VehicleGod)]);
+        let world = vec![
+            Row::Time,
+            Row::Weather,
+            Row::Toggle(Toggle::SlowMotion),
+            Row::Toggle(Toggle::NoGravity),
+        ];
+        let tabs = vec![
+            (Tab::Player, player),
+            (Tab::Weapons, weapons),
+            (Tab::Vehicle, vehicle),
+            (Tab::World, world),
+        ];
+        Menu::with_tabs(tabs, |row| match row {
+            Row::Money => MONEY_STEPS.len(),
+            Row::Wanted => MAX_WANTED as usize,
+            Row::Weapons => weapon_sets,
+            Row::Spawn => vehicles,
+            // The first choice is the game's own random pick.
+            Row::Helmet => helmets + 1,
+            Row::Time => HOURS,
+            // The first choice is the game's own weather.
+            Row::Weather => WEATHERS.len() + 1,
+            _ => 0,
+        })
+    }
+
+    /// A menu of `tabs`, a row having `choices(row)` choices; a tab with no
+    /// rows is left out.
+    fn with_tabs(tabs: Vec<(Tab, Vec<Row>)>, choices: impl Fn(Row) -> usize) -> Menu {
+        let pages = tabs
+            .into_iter()
+            .filter(|(_, rows)| !rows.is_empty())
+            .map(|(tab, rows)| Page {
+                tab,
+                choices: rows.iter().map(|&r| choices(r)).collect(),
+                picked: vec![0; rows.len()],
+                rows,
+                at: 0,
             })
             .collect();
         Menu {
-            picked: vec![0; rows.len()],
-            choices,
-            rows,
-            at: 0,
+            pages,
+            tab: 0,
             open: false,
-            god: false,
-            ammo: false,
+            on: 0,
             helmet: None,
             held: 0,
             repeat_at: 0,
@@ -145,23 +272,29 @@ impl Menu {
         self.helmet
     }
 
-    /// Whether god mode is on.
-    pub fn god(&self) -> bool {
-        self.god
+    /// Whether `toggle` is on.
+    pub fn is_on(&self, toggle: Toggle) -> bool {
+        self.on & toggle.bit() != 0
     }
 
-    /// Whether infinite ammunition is on.
-    pub fn ammo(&self) -> bool {
-        self.ammo
+    /// Each tab's name, in order.
+    pub fn tabs(&self) -> Vec<&'static str> {
+        self.pages.iter().map(|p| p.tab.name()).collect()
     }
 
+    /// The current tab's index.
+    pub fn tab(&self) -> usize {
+        self.tab
+    }
+
+    /// The current tab's rows.
     pub fn rows(&self) -> &[Row] {
-        &self.rows
+        &self.pages[self.tab].rows
     }
 
-    /// The selected row's index.
+    /// The selected row's index in the current tab.
     pub fn selected(&self) -> usize {
-        self.at
+        self.pages[self.tab].at
     }
 
     /// Takes the buttons held now, at game time `now_ms`; returns what the
@@ -183,13 +316,19 @@ impl Menu {
         if !self.open {
             return None;
         }
-        let n = self.rows.len();
+        let tabs = self.pages.len();
+        let page = &mut self.pages[self.tab];
+        let n = page.rows.len();
         if fire & B != 0 {
             self.open = false;
+        } else if fire & LEFT_SHOULDER != 0 {
+            self.tab = (self.tab + tabs - 1) % tabs;
+        } else if fire & RIGHT_SHOULDER != 0 {
+            self.tab = (self.tab + 1) % tabs;
         } else if fire & UP != 0 {
-            self.at = (self.at + n - 1) % n;
+            page.at = (page.at + n - 1) % n;
         } else if fire & DOWN != 0 {
-            self.at = (self.at + 1) % n;
+            page.at = (page.at + 1) % n;
         } else if fire & (LEFT | RIGHT) != 0 {
             return self.step(if fire & RIGHT != 0 { 1 } else { -1 });
         } else if fire & A != 0 {
@@ -200,20 +339,22 @@ impl Menu {
 
     /// Left or right on the selected row: the next choice, or a colour step.
     fn step(&mut self, step: i32) -> Option<Action> {
-        let i = self.at;
-        if let Row::Colour(part) = self.rows[i] {
+        let page = &mut self.pages[self.tab];
+        let i = page.at;
+        if let Row::Colour(part) = page.rows[i] {
             return Some(Action::Colour { part, step });
         }
-        let n = self.choices[i];
+        let n = page.choices[i];
         if n > 0 {
-            self.picked[i] = (self.picked[i] + if step > 0 { 1 } else { n - 1 }) % n;
+            page.picked[i] = (page.picked[i] + if step > 0 { 1 } else { n - 1 }) % n;
         }
         None
     }
 
-    /// Each row's text, its current choice included. `weapons` and
-    /// `vehicles` name the choices; `colours` are the colour numbers of the
-    /// vehicle the player is in, if any, shown by their `colour_names`.
+    /// The text of each row of the current tab, its current choice
+    /// included. `weapons` and `vehicles` name the choices; `colours` are
+    /// the colour numbers of the vehicle the player is in, if any, shown by
+    /// their `colour_names`.
     pub fn texts(
         &self,
         weapons: &[&str],
@@ -221,15 +362,16 @@ impl Menu {
         colour_names: &[&str],
         colours: Option<[u32; 2]>,
     ) -> Vec<String> {
-        let pick = |i: usize| self.picked[i];
-        self.rows
+        let page = &self.pages[self.tab];
+        let pick = |i: usize| page.picked[i];
+        page.rows
             .iter()
             .enumerate()
             .map(|(i, row)| match *row {
                 Row::Money => format!("Add money  < {} >", dollars(MONEY_STEPS[pick(i)])),
-                Row::GodMode => format!("God mode  {}", on_off(self.god)),
+                Row::Toggle(t) => format!("{}  {}", t.name(), on_off(self.is_on(t))),
                 Row::Heal => "Health and armour".into(),
-                Row::InfiniteAmmo => format!("Infinite ammo  {}", on_off(self.ammo)),
+                Row::Wanted => format!("Wanted level  < {} >", pick(i) + 1),
                 Row::Weapons => format!("Weapons  < {} >", weapons[pick(i)]),
                 Row::ClearWanted => "Clear wanted level".into(),
                 Row::Spawn => format!("Spawn  < {} >", vehicles[pick(i)]),
@@ -246,24 +388,27 @@ impl Menu {
                     0 => "Bike helmet  < Random >".into(),
                     n => format!("Bike helmet  < {n} >"),
                 },
+                Row::Time => format!("Time  < {:02}:00 >", pick(i)),
+                Row::Weather => match pick(i) {
+                    0 => "Weather  < Game's own >".into(),
+                    n => format!("Weather  < {} >", WEATHERS[n - 1]),
+                },
             })
             .collect()
     }
 
     /// A on the selected row.
     fn apply(&mut self) -> Option<Action> {
-        let pick = self.picked[self.at];
-        Some(match self.rows[self.at] {
+        let page = &self.pages[self.tab];
+        let pick = page.picked[page.at];
+        Some(match page.rows[page.at] {
             Row::Money => Action::AddMoney(MONEY_STEPS[pick]),
-            Row::GodMode => {
-                self.god = !self.god;
-                Action::GodMode(self.god)
+            Row::Toggle(t) => {
+                self.on ^= t.bit();
+                Action::Toggle(t, self.is_on(t))
             }
             Row::Heal => Action::Heal,
-            Row::InfiniteAmmo => {
-                self.ammo = !self.ammo;
-                Action::InfiniteAmmo(self.ammo)
-            }
+            Row::Wanted => Action::Wanted(pick as u32 + 1),
             Row::Weapons => Action::Weapons(pick),
             Row::ClearWanted => Action::ClearWanted,
             Row::Spawn => Action::Spawn(pick),
@@ -273,6 +418,8 @@ impl Menu {
                 self.helmet = pick.checked_sub(1).map(|n| n as u32);
                 Action::Helmet(self.helmet)
             }
+            Row::Time => Action::Time(pick as u32),
+            Row::Weather => Action::Weather(pick.checked_sub(1).map(|n| n as u32)),
         })
     }
 }
@@ -316,6 +463,28 @@ mod tests {
         m
     }
 
+    /// Moves to `row`: the next tab until one has it, then down to it.
+    fn go(m: &mut Menu, row: Row) {
+        while !m.rows().contains(&row) {
+            tap(m, RIGHT_SHOULDER, 0);
+        }
+        while m.rows()[m.selected()] != row {
+            tap(m, DOWN, 0);
+        }
+    }
+
+    /// Each tab's name and rows, by stepping through them once.
+    fn pages(m: &mut Menu) -> Vec<(&'static str, Vec<Row>)> {
+        m.open();
+        (0..m.tabs().len())
+            .map(|_| {
+                let page = (m.tabs()[m.tab()], m.rows().to_vec());
+                tap(m, RIGHT_SHOULDER, 0);
+                page
+            })
+            .collect()
+    }
+
     #[test]
     fn buttons_match_the_input_crate() {
         let bit = |name| xenon_input::BUTTONS.iter().find(|b| b.0 == name).unwrap().1;
@@ -327,29 +496,88 @@ mod tests {
                 RIGHT,
                 LEFT_STICK_CLICK,
                 RIGHT_STICK_CLICK,
+                LEFT_SHOULDER,
+                RIGHT_SHOULDER,
                 A,
                 B
             ],
-            ["up", "down", "left", "right", "lthumb", "rthumb", "a", "b"].map(bit)
+            ["up", "down", "left", "right", "lthumb", "rthumb", "lb", "rb", "a", "b"].map(bit)
         );
     }
 
     #[test]
     fn rows_without_choices_are_left_out() {
-        let all = Menu::new(3, 2, true, 0);
-        assert_eq!(all.rows().len(), 10);
-        let bare = Menu::new(0, 0, false, 0);
+        use Toggle::*;
+        let all = pages(&mut Menu::new(3, 2, true, 4));
+        assert_eq!(all.iter().map(|p| p.1.len()).sum::<usize>(), 19);
+        let bare = pages(&mut Menu::new(0, 0, false, 0));
+        let player = vec![
+            Row::Money,
+            Row::Toggle(God),
+            Row::Heal,
+            Row::Toggle(NeverWanted),
+            Row::Wanted,
+            Row::ClearWanted,
+            Row::Toggle(FastRun),
+        ];
+        let world = vec![
+            Row::Time,
+            Row::Weather,
+            Row::Toggle(SlowMotion),
+            Row::Toggle(NoGravity),
+        ];
         assert_eq!(
-            bare.rows(),
+            bare,
             [
-                Row::Money,
-                Row::GodMode,
-                Row::Heal,
-                Row::InfiniteAmmo,
-                Row::ClearWanted,
-                Row::Repair
+                ("Player", player),
+                ("Weapons", vec![Row::Toggle(InfiniteAmmo)]),
+                ("Vehicle", vec![Row::Repair, Row::Toggle(VehicleGod)]),
+                ("World", world),
             ]
         );
+    }
+
+    #[test]
+    fn a_tab_without_rows_is_left_out() {
+        let tabs = vec![
+            (Tab::Player, vec![Row::Heal]),
+            (Tab::Weapons, vec![]),
+            (Tab::Vehicle, vec![Row::Repair]),
+        ];
+        let mut m = Menu::with_tabs(tabs, |_| 0);
+        assert_eq!(m.tabs(), ["Player", "Vehicle"]);
+        m.open();
+        tap(&mut m, RIGHT_SHOULDER, 0);
+        assert_eq!(m.rows(), [Row::Repair]);
+    }
+
+    #[test]
+    fn shoulders_switch_tabs_with_wrap_and_each_tab_keeps_its_row() {
+        let mut m = Menu::new(0, 0, false, 0);
+        // Closed: the shoulders are the game's.
+        tap(&mut m, RIGHT_SHOULDER, 0);
+        assert_eq!(m.tab(), 0);
+        m.open();
+        assert_eq!(m.tabs(), ["Player", "Weapons", "Vehicle", "World"]);
+        tap(&mut m, DOWN, 10);
+        tap(&mut m, DOWN, 20);
+        assert_eq!(m.rows()[m.selected()], Row::Heal);
+        tap(&mut m, LEFT_SHOULDER, 30); // left from the first wraps to the last
+        assert_eq!((m.tab(), m.selected()), (3, 0));
+        assert_eq!(m.rows()[0], Row::Time);
+        tap(&mut m, DOWN, 40);
+        tap(&mut m, RIGHT_SHOULDER, 50); // and right from the last to the first
+        assert_eq!((m.tab(), m.rows()[m.selected()]), (0, Row::Heal));
+        tap(&mut m, RIGHT_SHOULDER, 60);
+        assert_eq!((m.tab(), m.selected()), (1, 0));
+        tap(&mut m, LEFT_SHOULDER, 70);
+        tap(&mut m, LEFT_SHOULDER, 80);
+        assert_eq!((m.tab(), m.rows()[m.selected()]), (3, Row::Weather));
+        // Held: one tab a press.
+        m.update(RIGHT_SHOULDER, 90);
+        m.update(RIGHT_SHOULDER, 90 + 2 * REPEAT_DELAY_MS);
+        assert_eq!(m.tab(), 0);
+        assert_eq!(MENU_BUTTONS & (LEFT_SHOULDER | RIGHT_SHOULDER), 0x0300);
     }
 
     #[test]
@@ -393,34 +621,88 @@ mod tests {
         tap(&mut m, LEFT, 70); // and back the other way
         assert_eq!(tap(&mut m, A, 80), Some(Action::AddMoney(1_000_000)));
         tap(&mut m, UP, 90); // up from the top wraps to the bottom
-        assert_eq!(m.rows()[m.selected()], Row::Repair);
-        assert_eq!(tap(&mut m, A, 100), Some(Action::Repair));
+        assert_eq!(m.rows()[m.selected()], Row::Toggle(Toggle::FastRun));
         tap(&mut m, DOWN, 110);
         tap(&mut m, DOWN, 120);
-        assert_eq!(tap(&mut m, A, 130), Some(Action::GodMode(true)));
-        assert!(m.god());
-        assert_eq!(tap(&mut m, A, 140), Some(Action::GodMode(false)));
+        let god = |on| Some(Action::Toggle(Toggle::God, on));
+        assert_eq!(tap(&mut m, A, 130), god(true));
+        assert!(m.is_on(Toggle::God));
+        assert_eq!(tap(&mut m, A, 140), god(false));
         tap(&mut m, DOWN, 150);
         assert_eq!(tap(&mut m, A, 160), Some(Action::Heal));
-        tap(&mut m, DOWN, 162);
-        assert_eq!(tap(&mut m, A, 164), Some(Action::InfiniteAmmo(true)));
-        assert!(m.ammo() && !m.god());
-        tap(&mut m, DOWN, 170);
+        go(&mut m, Row::ClearWanted);
+        assert_eq!(tap(&mut m, A, 170), Some(Action::ClearWanted));
+        go(&mut m, Row::Weapons);
         tap(&mut m, LEFT, 180); // last weapon set
         assert_eq!(tap(&mut m, A, 190), Some(Action::Weapons(2)));
-        tap(&mut m, DOWN, 200);
-        assert_eq!(tap(&mut m, A, 210), Some(Action::ClearWanted));
-        tap(&mut m, DOWN, 220);
+        go(&mut m, Row::Spawn);
         tap(&mut m, RIGHT, 230);
         assert_eq!(tap(&mut m, A, 240), Some(Action::Spawn(1)));
+        go(&mut m, Row::Repair);
+        assert_eq!(tap(&mut m, A, 250), Some(Action::Repair));
+    }
+
+    #[test]
+    fn each_toggle_switches_on_then_off_alone() {
+        use Toggle::*;
+        let mut m = opened(0, 0, false);
+        for t in [
+            God,
+            InfiniteAmmo,
+            NeverWanted,
+            FastRun,
+            VehicleGod,
+            SlowMotion,
+            NoGravity,
+        ] {
+            go(&mut m, Row::Toggle(t));
+            assert_eq!(tap(&mut m, A, 10), Some(Action::Toggle(t, true)));
+            assert!(m.is_on(t));
+            assert!(m.texts(&[], &[], &[], None)[m.selected()].ends_with("  On"));
+            assert_eq!(tap(&mut m, A, 20), Some(Action::Toggle(t, false)));
+            assert_eq!(m.on, 0, "no other toggle changed");
+        }
+    }
+
+    #[test]
+    fn wanted_time_and_weather_rows_pick_within_their_range() {
+        let mut m = opened(0, 0, false);
+        go(&mut m, Row::Wanted);
+        assert_eq!(tap(&mut m, A, 10), Some(Action::Wanted(1)));
+        tap(&mut m, LEFT, 20); // wraps to the highest
+        assert_eq!(tap(&mut m, A, 30), Some(Action::Wanted(MAX_WANTED)));
+        assert_eq!(
+            m.texts(&[], &[], &[], None)[m.selected()],
+            "Wanted level  < 6 >"
+        );
+        go(&mut m, Row::Time);
+        assert_eq!(tap(&mut m, A, 40), Some(Action::Time(0)));
+        assert_eq!(m.texts(&[], &[], &[], None)[0], "Time  < 00:00 >");
+        tap(&mut m, LEFT, 50);
+        assert_eq!(tap(&mut m, A, 60), Some(Action::Time(23)));
+        assert_eq!(m.texts(&[], &[], &[], None)[0], "Time  < 23:00 >");
+        go(&mut m, Row::Weather);
+        // Every weather choice, then round to the game's own again.
+        let mut asked = Vec::new();
+        let mut shown = Vec::new();
+        for _ in 0..=WEATHERS.len() + 1 {
+            asked.push(tap(&mut m, A, 70).unwrap());
+            shown.push(m.texts(&[], &[], &[], None)[1].clone());
+            tap(&mut m, RIGHT, 80);
+        }
+        let mut want = vec![Action::Weather(None)];
+        want.extend((0..WEATHERS.len() as u32).map(|t| Action::Weather(Some(t))));
+        want.push(Action::Weather(None));
+        assert_eq!(asked, want);
+        assert_eq!(shown[0], "Weather  < Game's own >");
+        assert_eq!(shown[1], "Weather  < Extra sunny >");
+        assert_eq!(shown[8], "Weather  < Thunder >");
     }
 
     #[test]
     fn colour_rows_step_with_left_and_right() {
         let mut m = opened(0, 0, true);
-        while m.rows()[m.selected()] != Row::Colour(1) {
-            tap(&mut m, DOWN, 10);
-        }
+        go(&mut m, Row::Colour(1));
         assert_eq!(
             tap(&mut m, RIGHT, 20),
             Some(Action::Colour { part: 1, step: 1 })
@@ -435,9 +717,7 @@ mod tests {
     #[test]
     fn held_direction_repeats_after_a_delay() {
         let mut m = opened(0, 0, true);
-        while m.rows()[m.selected()] != Row::Colour(0) {
-            tap(&mut m, DOWN, 10);
-        }
+        go(&mut m, Row::Colour(0));
         let step = Some(Action::Colour { part: 0, step: 1 });
         assert_eq!(m.update(RIGHT, 1000), step);
         assert_eq!(m.update(RIGHT, 1000 + REPEAT_DELAY_MS - 1), None);
@@ -458,19 +738,33 @@ mod tests {
         let t = m.texts(&names.0, &names.1, &names.2, None);
         assert_eq!(t[0], "Add money  < $10,000 >");
         assert_eq!(t[1], "God mode  Off");
-        assert_eq!(t[3], "Infinite ammo  Off");
-        assert_eq!(t[4], "Weapons  < Level 1 >");
-        assert_eq!(t[6], "Spawn  < Car >");
-        assert_eq!(t[7], "Colour 1  (in a vehicle)");
-        for _ in 0..6 {
-            tap(&mut m, DOWN, 10);
-        }
+        assert_eq!(t[4], "Wanted level  < 1 >");
+        go(&mut m, Row::Weapons);
+        let t = m.texts(&names.0, &names.1, &names.2, None);
+        assert_eq!(t, ["Infinite ammo  Off", "Weapons  < Level 1 >"]);
+        go(&mut m, Row::Spawn);
+        let t = m.texts(&names.0, &names.1, &names.2, None);
+        assert_eq!(t[0], "Spawn  < Car >");
+        assert_eq!(t[1], "Colour 1  (in a vehicle)");
         tap(&mut m, LEFT, 20);
         // A colour past the named ones shows its number.
         let t = m.texts(&names.0, &names.1, &names.2, Some([1, 117]));
-        assert_eq!(t[6], "Spawn  < Bike >");
-        assert_eq!(t[7], "Colour 1  < 1 White >");
-        assert_eq!(t[8], "Colour 2  < 117 >");
+        assert_eq!(t[0], "Spawn  < Bike >");
+        assert_eq!(t[1], "Colour 1  < 1 White >");
+        assert_eq!(t[2], "Colour 2  < 117 >");
+    }
+
+    #[test]
+    fn row_names_have_no_double_space() {
+        // The drawing splits a row at its first two spaces: name, choice.
+        let mut m = Menu::new(1, 1, true, 1);
+        for _ in 0..pages(&mut m).len() {
+            for t in m.texts(&["w"], &["v"], &["c"], Some([0, 0])) {
+                let choice = t.split_once("  ").map_or("", |x| x.1);
+                assert!(!choice.contains("  "), "{t}");
+            }
+            tap(&mut m, RIGHT_SHOULDER, 0);
+        }
     }
 
     #[test]
