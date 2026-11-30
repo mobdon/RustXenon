@@ -287,7 +287,7 @@ pub fn install(rt: &mut Runtime, s: &Setup) {
     xenon_rt::guard::commit(video::GPU_REGS, 0x8_0000);
     // Audio decoder (XMA) registers, which the title reads directly
     // (first seen in a --guard-memory run); plain memory, as unguarded.
-    xenon_rt::guard::commit(0x7FEA_0000, 0x1_0000);
+    xenon_rt::guard::commit(audio::REGISTERS, audio::REGISTER_BYTES);
     let mut pool = Heap::new("pool", POOL.0, POOL.1, 0x10);
     let mut alloc = |size: u32| pool.alloc(size, 16).unwrap().0;
 

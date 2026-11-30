@@ -879,12 +879,14 @@ fn submitted_frames_reach_the_wav_as_stereo() {
         .all(|s| (s[0] - 0.5).abs() < 1e-3 && (s[1] + 0.25).abs() < 1e-3));
 }
 
-/// Runs 20 decoder rounds over a context whose buffer 0 holds 8 packets of
+/// Runs 20 decoder passes over a context whose buffer 0 holds 8 packets of
 /// one silent frame each (frame i at bit i * 16384 + 32), with an 8-block
-/// output ring the title reads in full after each round. `words` sets the
-/// loop fields. Returns the blocks written and the context, or None
-/// without FFmpeg.
-fn play_context(rt: &Runtime, words: impl Fn(&mut [u32; 10])) -> Option<(u32, u32)> {
+/// output ring the title reads in full after each pass. `words` sets the
+/// loop fields. With `kick` the context comes from XMACreateContext and
+/// each pass is a kick store, as the title makes it; otherwise each pass
+/// calls the decoder directly. Returns the blocks written and the context,
+/// or None without FFmpeg.
+fn play_context(rt: &Runtime, kick: bool, words: impl Fn(&mut [u32; 10])) -> Option<(u32, u32)> {
     if let Err(e) = xenon_audio::ffmpeg::Ffmpeg::load() {
         assert!(
             std::env::var_os("XENON_REQUIRE_FFMPEG").is_none(),
@@ -893,11 +895,22 @@ fn play_context(rt: &Runtime, words: impl Fn(&mut [u32; 10])) -> Option<(u32, u3
         eprintln!("skipping: {e}");
         return None;
     }
-    let (ctx, input, ring) = (
-        memory::physical(rt, 64, 256),
+    let (input, ring) = (
         memory::physical(rt, 8 * 2048, 2048),
         memory::physical(rt, 8 * 256, 256),
     );
+    let ctx = if kick {
+        let out = memory::physical(rt, 4, 4);
+        let mut c = crate::ctx(0x1_E000);
+        call(rt, &mut c, kernel::audio::xma_create_context, &[out as u64]);
+        rt.mem.read_u32(out)
+    } else {
+        memory::physical(rt, 64, 256)
+    };
+    // The title's number for the context and the kick store that names it:
+    // the decoder registers' kick words, a bit a context.
+    let id = ((ctx & 0x1FFF_FFFF) - rt.mem.read_u32(0x7FEA_1800).swap_bytes()) >> 6;
+    let kick_word = 0x7FEA_1940 + 4 * (id >> 5);
     let view = kernel::gpu::gpu_to_cpu;
     for i in 0..8 {
         rt.mem
@@ -925,7 +938,11 @@ fn play_context(rt: &Runtime, words: impl Fn(&mut [u32; 10])) -> Option<(u32, u3
     let mut blocks = 0;
     for _ in 0..20 {
         let before = rt.mem.read_u32(ctx) >> 27 & 31;
-        assert!(kernel::sound::decode(rt, ctx));
+        if kick {
+            rt.write_u32_rev(kick_word, 1 << (id & 31));
+        } else {
+            assert!(kernel::sound::decode(rt, ctx));
+        }
         let after = rt.mem.read_u32(ctx) >> 27 & 31;
         blocks += (after + 8 - before) % 8;
         // The title reads everything written.
@@ -937,7 +954,17 @@ fn play_context(rt: &Runtime, words: impl Fn(&mut [u32; 10])) -> Option<(u32, u3
         out.iter().all(|&b| b == 0),
         "ring holds something but silence"
     );
-    kernel::sound::forget(ctx);
+    if kick {
+        let mut c = crate::ctx(0x1_E000);
+        call(
+            rt,
+            &mut c,
+            kernel::audio::xma_release_context,
+            &[ctx as u64],
+        );
+    } else {
+        kernel::sound::forget(ctx);
+    }
     Some((blocks, ctx))
 }
 
@@ -945,7 +972,7 @@ fn play_context(rt: &Runtime, words: impl Fn(&mut [u32; 10])) -> Option<(u32, u3
 fn decoder_context_plays_its_input_into_the_output_ring() {
     let e = env();
     let rt = &e.rt;
-    let Some((blocks, ctx)) = play_context(rt, |_| ()) else {
+    let Some((blocks, ctx)) = play_context(rt, false, |_| ()) else {
         return;
     };
     let w0 = rt.mem.read_u32(ctx);
@@ -960,11 +987,24 @@ fn decoder_context_plays_its_input_into_the_output_ring() {
 }
 
 #[test]
+fn decoder_context_decodes_a_pass_at_each_kick() {
+    let e = env();
+    let rt = &e.rt;
+    // Through the title's own path: XMACreateContext, then kick stores.
+    let Some((blocks, ctx)) = play_context(rt, true, |_| ()) else {
+        return;
+    };
+    assert_eq!(blocks, 32);
+    assert_eq!(rt.mem.read_u32(ctx) >> 20 & 1, 0, "buffer 0 still valid");
+}
+
+#[test]
 fn decoder_context_writes_one_pass_a_round() {
     let e = env();
     let rt = &e.rt;
     // One subframe a pass: 20 rounds write 20 of the 32 blocks.
-    let Some((blocks, _)) = play_context(rt, |w| w[1] = w[1] & !(0xf << 20) | 1 << 20) else {
+    let Some((blocks, _)) = play_context(rt, false, |w| w[1] = w[1] & !(0xf << 20) | 1 << 20)
+    else {
         return;
     };
     assert_eq!(blocks, 20);
@@ -976,7 +1016,7 @@ fn decoder_context_takes_its_loop() {
     let rt = &e.rt;
     // Loop twice from frame 0 to frame 1, ending after frame 1's subframe
     // 1 and skipping frame 0's first subframe on each return.
-    let Some((blocks, ctx)) = play_context(rt, |w| {
+    let Some((blocks, ctx)) = play_context(rt, false, |w| {
         w[0] |= 2 << 12;
         w[1] |= 1 << 12 | 1 << 17;
         w[3] = 32;
