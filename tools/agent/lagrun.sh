@@ -4,7 +4,8 @@
 set -u
 W="${XENON_WORK:?set XENON_WORK to the work folder (README.md)}"
 S="$W/agent-tools"
-if tasklist | grep -qi game-play; then echo "owner is playing; not running"; exit 3; fi
+# The launcher starts the owner's game as game.exe (older play builds were game-play.exe).
+if tasklist //FO CSV //NH | grep -qiE '"game(-play)?\.exe"'; then echo "owner is playing; not running"; exit 3; fi
 : "${XENON_FFMPEG_DIR:?set XENON_FFMPEG_DIR to the LGPL FFmpeg bin folder (README.md)}"
 [ -f "$W/$2" ] || { echo "$2 is not in the work folder"; exit 2; }
 echo "$1: running $2, file time $(date -r "$W/$2" '+%F %T')"   # a result is about this binary only

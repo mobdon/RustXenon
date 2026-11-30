@@ -6,7 +6,8 @@
 # scripts that hold the lock over several steps.
 # The lock sits in the work folder, so every copy of this script shares it.
 L="${XENON_WORK:?set XENON_WORK to the work folder (README.md)}/heavy.lock"
-busy() { tasklist //FO CSV //NH | grep -qiE '"(game-[^"]*|rustc|cargo)\.exe"'; }
+# game.exe is the game the launcher starts (the owner playing); game-*.exe a run from the work folder.
+busy() { tasklist //FO CSV //NH | grep -qiE '"(game(-[^"]*)?|rustc|cargo)\.exe"'; }
 # The owner line is "<who> <time> [pid]"; only `run` records a pid, the process that drops the lock.
 gone() { # the holder's recorded process has exited, so nothing will drop the lock
   local pid
