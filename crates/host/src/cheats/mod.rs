@@ -313,11 +313,15 @@ pub fn game_pad(p: Pad) -> Pad {
     }
     let open = holds_pad(OPEN_AT.load(Ordering::Relaxed), crate::ms());
     // One step, so a button the tick adds meanwhile is not lost.
-    let before = SWALLOWED
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |s| {
-            Some(hide(p.buttons, open, s).1)
-        })
-        .unwrap_or_default();
+    let mut before = SWALLOWED.load(Ordering::Relaxed);
+    while let Err(now) = SWALLOWED.compare_exchange_weak(
+        before,
+        hide(p.buttons, open, before).1,
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+    ) {
+        before = now;
+    }
     Pad {
         buttons: hide(p.buttons, open, before).0,
         ..p
