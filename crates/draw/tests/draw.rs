@@ -2331,7 +2331,8 @@ fn manifest_pipelines_are_made_before_the_next_drawer_draws() {
     // Written again, as the run used the key: once, and without the
     // damaged line.
     assert_eq!(std::fs::read_to_string(&lines[0]).unwrap(), first);
-    // A key the last run did not use is kept but not warmed up.
+    // A key the last run did not use is kept, and still warmed up: it may
+    // be of a place that run did not visit.
     let unused = first.replacen("\"used\":1", "\"used\":0", 1);
     assert_ne!(unused, first);
     std::fs::write(&lines[0], &unused).unwrap();
@@ -2339,7 +2340,7 @@ fn manifest_pipelines_are_made_before_the_next_drawer_draws() {
         let mut d = drawer().unwrap();
         d.set_pipeline_cache_dir(&dir).unwrap();
         d.async_pipelines = true;
-        assert_eq!(d.set_manifest_dir(&manifest).unwrap(), Some(0));
+        assert_eq!(d.set_manifest_dir(&manifest).unwrap(), Some(1));
     }
     assert_eq!(std::fs::read_to_string(&lines[0]).unwrap(), unused);
     std::fs::remove_dir_all(&dir).unwrap();

@@ -4332,11 +4332,16 @@ impl Drawer {
         let mut known = HashSet::default();
         let mut entries = Vec::new();
         let mut warm = std::collections::VecDeque::new();
-        // Only what the last run used is warmed up, and at most half the
+        // Every key is warmed up in file order (the last run's first, then
+        // older runs', so the pipelines of a place the last run did not
+        // visit are ready when this one gets there), and at most half the
         // cap, so the pipelines a run needs that the file lacks fit before
         // eviction reaches warmed ones: warmed pipelines stay resident, at
         // about 1.6 MB each. A replay that makes its own pipelines warms
         // nothing up (it waits for each anyway) but still notes keys.
+        // shortcut: a key that fails to compile, or that a translator change
+        // made stale, is tried once a run until the file's cap trims it; drop
+        // such keys in manifest_save if failures show up in play logs.
         let most = if self.async_pipelines {
             self.pipeline_cap / 2
         } else {
@@ -4356,7 +4361,7 @@ impl Drawer {
                 continue;
             }
             entries.push((key.clone(), l.to_string(), used));
-            if used && warm.len() < most {
+            if warm.len() < most {
                 warm.push_back((key, vs, ps));
             }
         }
