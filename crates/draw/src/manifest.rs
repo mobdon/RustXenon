@@ -97,8 +97,8 @@ pub(crate) fn uses(keys: &[(bool, bool)], last_drawn: usize) -> Vec<Use> {
 /// A manifest file's header counts (used, drawn) and lines from its keys'
 /// `lines`, each with its [`Use`]: drawn, then carried, then the rest, each
 /// part in its own order (so a boot's keys stay first), at most `cap` in
-/// all. The drawn come first so a warm-up cut short of the used block makes
-/// this run's.
+/// all. The drawn come first so a warm-up cut short of the whole file (it
+/// warms in file order) makes this run's.
 pub(crate) fn order<'a>(
     lines: impl Iterator<Item = (&'a str, Use)> + Clone,
     cap: usize,
