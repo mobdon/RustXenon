@@ -14,6 +14,7 @@
 //! tiles the overlay draws are made once per size and kept.
 
 use crate::settings::{Kind, Settings, FIELDS};
+use crate::title::Icon;
 use crate::{font, Game, Mod, MODS_DIR};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -759,6 +760,29 @@ impl Cv<'_> {
                 };
             }
             (c, 1.0)
+        });
+    }
+
+    /// A picture stretched over a rounded rectangle, smoothly sampled, with
+    /// its own transparency.
+    fn image(&mut self, (x, y, w, h): Rect, r: f32, img: &Icon) {
+        let at = |i: usize, j: usize| {
+            let p = &img.rgba[(j * img.w + i) * 4..][..4];
+            [p[0] as f32, p[1] as f32, p[2] as f32, p[3] as f32 / 255.0]
+        };
+        self.shape((x, y, w, h), r, |u, v, ..| {
+            // Pixel centres, clamped at the edges.
+            let fx = (u / w * img.w as f32 - 0.5).clamp(0.0, (img.w - 1) as f32);
+            let fy = (v / h * img.h as f32 - 0.5).clamp(0.0, (img.h - 1) as f32);
+            let (i, j) = (fx as usize, fy as usize);
+            let (i1, j1) = ((i + 1).min(img.w - 1), (j + 1).min(img.h - 1));
+            let (tx, ty) = (fx - i as f32, fy - j as f32);
+            let lerp = |a: [f32; 4], b: [f32; 4], t: f32| -> [f32; 4] {
+                std::array::from_fn(|k| a[k] + (b[k] - a[k]) * t)
+            };
+            let top = lerp(at(i, j), at(i1, j), tx);
+            let p = lerp(top, lerp(at(i, j1), at(i1, j1), tx), ty);
+            ([p[0], p[1], p[2]], p[3])
         });
     }
 }
@@ -1565,7 +1589,17 @@ fn details(cv: &mut Cv, l: &Lay, v: &View, pulse: f32) {
     match v.page {
         Page::Games => match v.games.get(v.sel) {
             Some(g) => {
-                preview(cv, &initials(&g.title));
+                match &g.icon {
+                    // The title's own icon, square, on the plate.
+                    Some(icon) if note.is_none() => {
+                        let (px, py, pw, ph) = preview_rect(l);
+                        let side = ph - 28.0;
+                        let r = (px + (pw - side) / 2.0, py + 14.0, side, side);
+                        cv.glow(r, 10.0, 8.0, BLACK, 0.5);
+                        cv.image(r, 10.0, icon);
+                    }
+                    _ => preview(cv, &initials(&g.title)),
+                }
                 for s in wrap(&g.title, 3.0, iw, 2) {
                     cv.text_sh(x, y, 3.0, WHITE, &s);
                     y += 28.0;
@@ -1733,6 +1767,7 @@ mod tests {
             update: None,
             data: None,
             recent: true,
+            icon: None,
         };
         vec![g; 9]
     }
@@ -1756,6 +1791,9 @@ mod tests {
             .unwrap();
         s.set_folder(folder, &format!("D:\\{}", "very long ".repeat(20)));
         let games = games();
+        let mut with_icon = games.clone();
+        with_icon[3].icon = crate::title::decode_png(&crate::title::tests::png_bytes(3, 2));
+        assert!(with_icon[3].icon.is_some());
         let mods = mods();
         for (w, h) in [(1280, 720), (333, 777), (1, 1), (64, 16), (800, 600)] {
             let mut px = vec![0; w * h];
@@ -1767,6 +1805,13 @@ mod tests {
             render(&mut px, w, h, &v, 0.3);
             v.page = Page::Mods;
             render(&mut px, w, h, &v, 0.3);
+            // The selected game with its own icon.
+            v.page = Page::Games;
+            v.games = &with_icon;
+            v.note = None;
+            render(&mut px, w, h, &v, 0.3);
+            v.games = &games;
+            v.page = Page::Mods;
             v.page = Page::Settings;
             v.sel = folder;
             render(&mut px, w, h, &v, 0.3);
@@ -1920,6 +1965,26 @@ mod tests {
         assert_eq!(setting(&v, 0), "1280");
         v.settings_err = Some("broken");
         assert_eq!(setting(&v, 0), "?");
+    }
+
+    /// A game's own icon replaces its initials on the preview plate.
+    #[test]
+    fn icon_on_the_plate() {
+        let s = Settings::default();
+        let mut games = games();
+        games[0].icon = crate::title::decode_png(&crate::title::tests::png_bytes(2, 2));
+        let mut v = view(&games, &s);
+        v.note = None;
+        let (w, h) = (1280, 720);
+        let mut px = vec![0; w * h];
+        render(&mut px, w, h, &v, 0.0);
+        let (x, y, pw, ph) = preview_rect(&lay(Page::Games));
+        let c = rgb(px[(y + ph / 2.0) as usize * w + (x + pw / 2.0) as usize]);
+        assert_eq!(
+            c,
+            [10.0, 20.0, 30.0],
+            "the icon's colour at the plate's centre"
+        );
     }
 
     /// The Mods page lists the folder's entries and offers to open it.

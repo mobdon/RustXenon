@@ -23,6 +23,7 @@ pub mod job;
 #[cfg(windows)]
 pub mod pick;
 pub mod settings;
+pub mod title;
 
 use serde::Deserialize;
 use std::ffi::OsString;
@@ -42,6 +43,8 @@ pub struct Game {
     pub data: Option<String>,
     /// Listed in `recent.txt`.
     pub recent: bool,
+    /// The title's own icon, from its executable.
+    pub icon: Option<title::Icon>,
 }
 
 /// The `run.toml` keys the launcher reads; the rest are the game's.
@@ -69,8 +72,12 @@ pub fn load_game(dir: &Path) -> Result<Game, String> {
         let first = first.lines().next().unwrap_or("").to_string();
         format!("run.toml: {first}")
     })?;
-    let title = r.title.filter(|t| !t.trim().is_empty()).unwrap_or_else(|| {
-        // No title chosen: the unpacked game folder's name.
+    // The game starts in its folder, so a relative exe is under it.
+    let own = title::read(&dir.join(&r.exe)).unwrap_or_default();
+    let icon = own.icon.as_deref().and_then(title::decode_png);
+    let chosen = r.title.filter(|t| !t.trim().is_empty());
+    let title = chosen.or(own.name).unwrap_or_else(|| {
+        // No title chosen or in the executable: the unpacked game folder's name.
         // Split by hand: run.toml holds Windows paths on any system.
         let seps = ['\\', '/'];
         let name = r.game.trim_end_matches(seps).rsplit(seps).next();
@@ -91,6 +98,7 @@ pub fn load_game(dir: &Path) -> Result<Game, String> {
         update: r.update,
         data: r.data,
         recent: false,
+        icon,
     })
 }
 
@@ -306,6 +314,26 @@ pub(crate) mod tests {
             .contains("no such folder"));
     }
 
+    /// With no title in run.toml, the executable's own name and icon.
+    #[test]
+    fn title_from_the_executable() {
+        let home = temp("own-title");
+        let d = home.join("games").join("aa");
+        make_game(&d, "exe = 'a.xex'\ngame = 'C:\\y\\Folder'\n");
+        let png = title::tests::png_bytes(4, 4);
+        let x = title::tests::xex(&title::tests::xdbf("Own Name", &png), false);
+        std::fs::write(d.join("a.xex"), x).unwrap();
+        let g = load_game(&d).unwrap();
+        assert_eq!(g.title, "Own Name");
+        assert_eq!(g.icon.map(|i| (i.w, i.h)), Some((4, 4)));
+        // A title in run.toml still wins; the icon stays.
+        make_game(&d, "title = 'Mine'\nexe = 'a.xex'\ngame = 'g'\n");
+        // make_game rewrote game.exe; the executable is still there.
+        assert!(d.join("a.xex").is_file());
+        let g = load_game(&d).unwrap();
+        assert_eq!((g.title.as_str(), g.icon.is_some()), ("Mine", true));
+    }
+
     #[test]
     fn recent_and_merged() {
         let home = temp("merge");
@@ -388,6 +416,7 @@ pub(crate) mod tests {
             update: None,
             data: None,
             recent: false,
+            icon: None,
         };
         let s = |a: Vec<OsString>| {
             a.into_iter()
