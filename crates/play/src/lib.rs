@@ -12,6 +12,7 @@
 //! recent.txt                one built game folder per line, newest first
 //! games/<sha256>/game.exe   a built game program
 //! games/<sha256>/run.toml   its run settings (title, exe, game, update, data)
+//! games/<sha256>/icon.png   its icon, stored from its executable (or the player's own)
 //! mods/                     one folder or file per mod (not loaded into games yet)
 //! ```
 
@@ -57,6 +58,9 @@ struct RunToml {
     data: Option<String>,
 }
 
+/// The game's icon, stored in its folder.
+pub const ICON_FILE: &str = "icon.png";
+
 /// Reads a built game folder, or says why it is not one (without the path:
 /// the caller names the folder as it fits).
 pub fn load_game(dir: &Path) -> Result<Game, String> {
@@ -74,7 +78,16 @@ pub fn load_game(dir: &Path) -> Result<Game, String> {
     })?;
     // The game starts in its folder, so a relative exe is under it.
     let own = title::read(&dir.join(&r.exe)).unwrap_or_default();
-    let icon = own.icon.as_deref().and_then(title::decode_png);
+    // A stored icon wins (the player may put their own picture there); else
+    // the executable's is stored for next time. A failed store only means
+    // it is read from the executable again.
+    let stored = dir.join(ICON_FILE);
+    let png = std::fs::read(&stored).ok().or_else(|| {
+        let b = own.icon?;
+        let _ = std::fs::write(&stored, &b);
+        Some(b)
+    });
+    let icon = png.as_deref().and_then(title::decode_png);
     let chosen = r.title.filter(|t| !t.trim().is_empty());
     let title = chosen.or(own.name).unwrap_or_else(|| {
         // No title chosen or in the executable: the unpacked game folder's name.
@@ -332,6 +345,15 @@ pub(crate) mod tests {
         assert!(d.join("a.xex").is_file());
         let g = load_game(&d).unwrap();
         assert_eq!((g.title.as_str(), g.icon.is_some()), ("Mine", true));
+        // The icon was stored, and the stored one is used even with the
+        // executable gone; the player's own picture there wins.
+        assert_eq!(std::fs::read(d.join(ICON_FILE)).unwrap(), png);
+        std::fs::remove_file(d.join("a.xex")).unwrap();
+        let g = load_game(&d).unwrap();
+        assert_eq!(g.icon.map(|i| (i.w, i.h)), Some((4, 4)));
+        std::fs::write(d.join(ICON_FILE), title::tests::png_bytes(2, 3)).unwrap();
+        let g = load_game(&d).unwrap();
+        assert_eq!(g.icon.map(|i| (i.w, i.h)), Some((2, 3)));
     }
 
     #[test]
