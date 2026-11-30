@@ -1,6 +1,6 @@
 #!/bin/bash
 # usage: g9run.sh <tag> <exe in the work folder>: one headless route run on
-# a fresh copy of the save in data-test, after waiting for no game-*.exe,
+# a fresh copy of the save in data-test, after waiting for no game.exe or game-*.exe,
 # plus a once-a-second per-thread CPU log (r-g9-<tag>.cpu.csv).
 set -u
 W="${XENON_WORK:?set XENON_WORK to the work folder (README.md)}"
@@ -9,7 +9,7 @@ T="$(cd "$(dirname "$0")" && pwd)"  # this folder: the sampler and scorers
 : "${XENON_FFMPEG_DIR:?set XENON_FFMPEG_DIR to the LGPL FFmpeg bin folder (README.md)}"
 [ -f "$W/$2" ] || { echo "$2 is not in the work folder"; exit 2; }
 echo "$1: running $2, file time $(date -r "$W/$2" '+%F %T')"   # a result is about this binary only
-while tasklist //FO CSV //NH | grep -qi '"game-[^"]*\.exe"'; do sleep 60; done
+while tasklist //FO CSV //NH | grep -qiE '"game(-[^"]*)?\.exe"'; do sleep 60; done
 sleep 30
 rm -rf "$W/data-test/content" "$W/data-test/profile"
 cp -r "$S/save-backup/content" "$S/save-backup/profile" "$W/data-test/"
