@@ -200,6 +200,8 @@ struct App {
     /// Wheel or touchpad scroll not yet turned into a whole row, in rows.
     wheel: f32,
     started: Instant,
+    /// When the next frame is drawn (see `xenon_play::next_frame`).
+    frame_due: Instant,
 }
 
 impl App {
@@ -233,6 +235,7 @@ impl App {
             cursor: (-1.0, -1.0),
             wheel: 0.0,
             started: Instant::now(),
+            frame_due: Instant::now(),
         };
         app.refresh();
         app
@@ -727,6 +730,10 @@ impl ApplicationHandler for App {
     }
 
     fn window_event(&mut self, ev: &ActiveEventLoop, _: WindowId, e: WindowEvent) {
+        // Input or a window change shows at once, not at the next frame.
+        if !matches!(e, WindowEvent::RedrawRequested) {
+            self.frame_due = Instant::now();
+        }
         match e {
             // Closing the launcher kills a running game through the job, with
             // no chance to save: refuse while one runs. A launcher crash still
@@ -877,6 +884,9 @@ impl ApplicationHandler for App {
                     log(&format!("game exited: {status}"));
                     let title = self.running.take().map(|r| r.0.title).unwrap_or_default();
                     self.pad_settle();
+                    // A "close the game first" note from a press while the
+                    // game was closing is stale now.
+                    self.note = None;
                     if !status.success() {
                         self.note = Some(format!(
                             "{title} stopped ({status}) - see rustxenon-play.log in its folder."
@@ -896,17 +906,15 @@ impl ApplicationHandler for App {
         } else if self.focused {
             self.read_pad();
         }
-        if let Some((w, _)) = &self.window {
-            w.request_redraw();
+        let (draw, due) =
+            xenon_play::next_frame(Instant::now(), self.frame_due, self.running.is_some());
+        if draw {
+            if let Some((w, _)) = &self.window {
+                w.request_redraw();
+            }
         }
-        // About 30 frames a second for the pulse. While a game runs the
-        // window sits behind it and nothing moves, so a redraw a second
-        // only notices the game ending (input still redraws at once): at
-        // ten a second Task Manager showed the launcher using over a core.
-        let wait = if self.running.is_some() { 1000 } else { 33 };
-        ev.set_control_flow(ControlFlow::WaitUntil(
-            Instant::now() + Duration::from_millis(wait),
-        ));
+        self.frame_due = due;
+        ev.set_control_flow(ControlFlow::WaitUntil(due));
     }
 }
 

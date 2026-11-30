@@ -29,6 +29,29 @@ pub mod title;
 use serde::Deserialize;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// Time between launcher frames: about 30 a second for the pulse.
+pub const FRAME_GAP: Duration = Duration::from_millis(33);
+/// Time between frames while a game runs: the window sits behind the game,
+/// so a frame only has to notice the game ending.
+pub const FRAME_GAP_RUNNING: Duration = Duration::from_millis(1000);
+
+/// Whether the launcher draws a frame now, and when the next one is due.
+/// `due` is when this one was due; an input event makes it due at once.
+/// Only a due frame may ask for a redraw: winit wakes the loop at once on a
+/// redraw request, so asking on every wake keeps the launcher busy on a core.
+pub fn next_frame(now: Instant, due: Instant, running: bool) -> (bool, Instant) {
+    if now < due {
+        return (false, due);
+    }
+    let gap = if running {
+        FRAME_GAP_RUNNING
+    } else {
+        FRAME_GAP
+    };
+    (true, now + gap)
+}
 
 /// Most folders kept in `recent.txt`.
 pub const RECENT_MAX: usize = 20;
@@ -304,6 +327,18 @@ pub(crate) mod tests {
         std::fs::create_dir_all(dir).unwrap();
         std::fs::write(dir.join("game.exe"), b"").unwrap();
         std::fs::write(dir.join("run.toml"), run).unwrap();
+    }
+
+    #[test]
+    fn a_frame_is_drawn_only_when_due() {
+        let t = Instant::now();
+        let later = t + Duration::from_millis(5);
+        // A wake before the frame is due draws nothing and keeps the time.
+        assert_eq!(next_frame(t, later, false), (false, later));
+        assert_eq!(next_frame(t, later, true), (false, later));
+        // A due frame draws, and the next one waits a whole gap.
+        assert_eq!(next_frame(later, t, false), (true, later + FRAME_GAP));
+        assert_eq!(next_frame(t, t, true), (true, t + FRAME_GAP_RUNNING));
     }
 
     #[test]
