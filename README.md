@@ -128,10 +128,12 @@ win over both.
 
 Diagnostic sampler flags (environment variables, off by default):
 
-- `XENON_ANISO=N` (2, 4, 8 or 16; anything else warns and stays off) gives
-  that anisotropy, with linear mip filtering, to textures the title samples
-  with linear mag and min filters and no anisotropy of its own. Point
-  filters, base maps and the title's own anisotropy stay as they are.
+- `XENON_ANISO=N` (2, 4, 8 or 16; anything else warns and stays off) is a
+  floor: textures the title samples with linear mag and min filters and
+  less anisotropy than N get N, with linear mip filtering. Titles often ask
+  for 4:1 on world textures, so 16 sharpens far streets and walls seen at
+  a steep angle. Point filters, base maps and more anisotropy than N stay
+  as they are.
 - `XENON_FORCE_LINEAR=1` makes every sampler's mag and min filters linear,
   point ones too. It is for diagnosis only: lookup and data textures break.
 

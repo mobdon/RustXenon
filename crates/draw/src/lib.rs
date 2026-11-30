@@ -2522,8 +2522,8 @@ pub struct Drawer {
     /// hash in hex); off without it. Draws whose shaders fail translation
     /// (such as a cube or 3D fetch) do not log.
     pub texture_log: Option<Option<u64>>,
-    /// Diagnostic: anisotropy for linear/linear fetches without any, 1 off
-    /// (see [`sampler_diagnostics`]). Default from `XENON_ANISO`.
+    /// The least anisotropy linear/linear fetches get, 1 off (see
+    /// [`sampler_diagnostics`]). Default from `XENON_ANISO`.
     pub force_aniso: u16,
     /// Diagnostic: every sampler's mag and min filters linear. Default from
     /// `XENON_FORCE_LINEAR=1`.
@@ -3604,15 +3604,16 @@ fn sampler_key(
 
 /// The diagnostic overrides on a guest sampler. `force_linear` makes mag
 /// and min linear even for point fetches (diagnosis only: it breaks lookup
-/// and data textures). `force_aniso` (1 is off) gives that anisotropy, with
-/// linear mip filtering, to linear/linear fetches without any; it never
-/// touches point filters, base maps or the guest's own anisotropy.
+/// and data textures). `force_aniso` (1 is off) is a floor: linear/linear
+/// fetches with less anisotropy get that much, with linear mip filtering.
+/// Titles often ask for 4:1 on world textures, so only a floor sharpens
+/// them. It never touches point filters, base maps or more anisotropy than
+/// it gives.
 fn sampler_diagnostics(mut k: SamplerKey, force_aniso: u16, force_linear: bool) -> SamplerKey {
     if force_linear {
         (k.mag, k.min) = (wgpu::FilterMode::Linear, wgpu::FilterMode::Linear);
     }
-    if force_aniso > 1
-        && k.anisotropy == 1
+    if k.anisotropy < force_aniso
         && k.mag == wgpu::FilterMode::Linear
         && k.min == wgpu::FilterMode::Linear
         && !k.base_map
@@ -11104,9 +11105,18 @@ mod tests {
         ] {
             assert_eq!(sampler_diagnostics(k, 1, false), k);
         }
-        for k in [base, guest, mixed, sampler_key(&point, None, false)] {
+        for k in [base, mixed, sampler_key(&point, None, false)] {
             assert_eq!(sampler_diagnostics(k, 16, false), k);
         }
+        // Forced anisotropy is a floor: the guest's 4:1 rises to 16, and
+        // the guest's 16:1 stays under a floor of 4 (and of 16).
+        assert_eq!(guest.anisotropy, 4);
+        assert_eq!(sampler_diagnostics(guest, 16, false).anisotropy, 16);
+        assert_eq!(sampler_diagnostics(guest, 4, false), guest);
+        let sharp = sampler_key(&sampler_fetch([0; 3], [1, 1, 1, 5], 0), None, false);
+        assert_eq!(sharp.anisotropy, 16);
+        assert_eq!(sampler_diagnostics(sharp, 4, false), sharp);
+        assert_eq!(sampler_diagnostics(sharp, 16, false), sharp);
         // Forced linear turns point filters linear, and then forced
         // anisotropy applies.
         let k = sampler_diagnostics(sampler_key(&point, None, false), 4, true);

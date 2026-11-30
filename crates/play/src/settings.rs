@@ -55,7 +55,7 @@ pub const FIELDS: [Field; 7] = [
         table: "draw",
         key: "aniso",
         label: "Anisotropic filter",
-        help: "Texture sharpness at steep angles. 1 is off, 16 is sharpest.",
+        help: "Texture sharpness at steep angles, at least this much. 1 keeps the game's own, 16 is sharpest.",
         kind: Kind::Int(&[1, 2, 4, 8, 16], 1, true),
     },
     Field {
@@ -230,7 +230,7 @@ mod tests {
         let mut s = Settings::default();
         assert_eq!(s.show(0), "1280");
         assert_eq!(s.show(2), "Off");
-        // The game draws with anisotropy off when the key is missing.
+        // A missing key keeps the game's own anisotropy.
         assert_eq!(s.show(4), "1");
         s.step(0, 1);
         assert_eq!(s.int(0), 1600);
