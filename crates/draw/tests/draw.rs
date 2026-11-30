@@ -1529,6 +1529,41 @@ fn depth_write_needs_depth_test() {
     assert_eq!(px(&img, W, 10, 10), GREEN);
 }
 
+/// A depth-only draw (edram mode 5) writes depth even when its oC0 alpha
+/// fails the alpha test left on: Xenia runs no pixel shader in that mode.
+/// Games clear depth this way under the HUD with alpha 0 and NOTEQUAL 0;
+/// a discarded clear left stale depth that hid the HUD drawn after it.
+#[test]
+fn depth_only_draw_is_not_alpha_tested() {
+    let Some(mut d) = drawer() else { return };
+    let mut mem = memory();
+    let transparent = [255, 0, 0, 0];
+    mem.write_words(
+        VERTS,
+        &[full_triangle(transparent, 0.5), full_triangle(GREEN, 0.7)].concat(),
+    );
+    let less_write = 2 | 4 | (1 << 4);
+    let not_equal_test = 8 | 5;
+    let mut s = Stream::default();
+    s.setup()
+        .resolve(&mut mem, W, H, false, Some((rgba(CLEAR), 0xFFFF_FF00)))
+        .shader(false, &vs_color())
+        .shader(true, &ps_interp())
+        .regs(RB_DEPTHCONTROL, &[less_write])
+        .regs(RB_COLORCONTROL, &[not_equal_test])
+        .regs(RB_ALPHA_REF, &[f(0.0)])
+        .regs(RB_MODECONTROL, &[5])
+        .vertex_fetch(0, VERTS, 12)
+        .draw_auto(PRIM_TRI_LIST, 3)
+        .regs(RB_MODECONTROL, &[4])
+        .vertex_fetch(0, VERTS + 48, 12)
+        .draw_auto(PRIM_TRI_LIST, 3);
+    let report = run(&mut d, &s, &mut mem);
+    assert_eq!(report.draws, 2, "{report:?}");
+    let img = d.read_render_target(COLOR_KEY, 0, 0, W, H).unwrap();
+    assert_eq!(px(&img, W, 10, 10), CLEAR, "behind the depth-only draw");
+}
+
 /// The window scissor (offset disabled) limits a full-target draw.
 #[test]
 fn window_scissor_limits_draw() {

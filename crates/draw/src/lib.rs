@@ -3416,11 +3416,16 @@ const ALPHA_TO_MASK_EXTRA: u16 = 1 << 5;
 
 /// The pixel module extra bits of RB_COLORCONTROL's alpha test and alpha to
 /// mask, as Xenia applies them: only to a shader that writes oC0, on its
-/// alpha before the exponent bias. Bit 1: alpha test on, bits 2..5: its
+/// alpha before the exponent bias, and only when the draw draws colour
+/// (`color_on`, edram mode 4). Bit 1: alpha test on, bits 2..5: its
 /// `xenos::CompareFunction`; bit 5: alpha to mask. (Bit 0 is the dropped
 /// depth export.)
-fn alpha_extra(colorcontrol: u32, writes_c0: bool) -> u16 {
-    if !writes_c0 {
+fn alpha_extra(colorcontrol: u32, writes_c0: bool, color_on: bool) -> u16 {
+    // Xenia runs no pixel shader in depth-only mode (5), so it never alpha
+    // tests there (IsPixelShaderNeededWithRasterization): games leave the
+    // test on for depth clears whose oC0 alpha is 0, and discarding those
+    // left stale depth that hid later HUD draws (the phone).
+    if !writes_c0 || !color_on {
         return 0;
     }
     let func = colorcontrol & 7;
@@ -8636,6 +8641,7 @@ impl Drawer {
             | alpha_extra(
                 self.regs.get(regs::RB_COLORCONTROL),
                 ps_t.info.colour_targets_written & 1 != 0,
+                color_on,
             );
 
         let key_stencil = stencil
@@ -12312,19 +12318,26 @@ fn vs_main(@builtin(vertex_index) host_index: u32, @builtin(instance_index) xe_i
     }
 
     /// RB_COLORCONTROL's alpha test needs bit 3 and a function other than
-    /// always, and both it and alpha to mask need a shader writing oC0.
+    /// always, and both it and alpha to mask need a shader writing oC0 in
+    /// a draw that draws colour.
     #[test]
     fn alpha_test_bits_and_wgsl() {
         // Greater (4), test on: bit 1 and the function in bits 2..5.
-        assert_eq!(alpha_extra(0x0C, true), 2 | 4 << 2);
-        assert_eq!(alpha_extra(0x0C, false), 0);
-        assert_eq!(alpha_extra(0x04, true), 0, "test off");
-        assert_eq!(alpha_extra(0x0F, true), 0, "always");
-        assert_eq!(alpha_extra(0x08, true), 2, "never");
-        assert_eq!(alpha_extra(0x10, true), 1 << 5, "alpha to mask");
+        assert_eq!(alpha_extra(0x0C, true, true), 2 | 4 << 2);
+        assert_eq!(alpha_extra(0x0C, false, true), 0);
+        assert_eq!(alpha_extra(0x0C, true, false), 0, "depth only");
+        assert_eq!(
+            alpha_extra(0x10, true, false),
+            0,
+            "depth only, alpha to mask"
+        );
+        assert_eq!(alpha_extra(0x04, true, true), 0, "test off");
+        assert_eq!(alpha_extra(0x0F, true, true), 0, "always");
+        assert_eq!(alpha_extra(0x08, true, true), 2, "never");
+        assert_eq!(alpha_extra(0x10, true, true), 1 << 5, "alpha to mask");
         let store = "    out.c0 = o_col[0];
 ";
-        let ps = alpha_test_wgsl(store, alpha_extra(0x0E, true)).unwrap();
+        let ps = alpha_test_wgsl(store, alpha_extra(0x0E, true, true)).unwrap();
         assert_eq!(
             ps,
             "    if !(o_col[0].w >= xe_alpha_ref()) { discard; }
@@ -12340,7 +12353,7 @@ fn vs_main(@builtin(vertex_index) host_index: u32, @builtin(instance_index) xe_i
 {store}"
             )
         };
-        let mask = alpha_extra(0x08 | 0x10, true);
+        let mask = alpha_extra(0x08 | 0x10, true, true);
         let ps = alpha_test_wgsl(&entry(""), mask).unwrap();
         assert!(ps.starts_with(&format!(
             "fn ps_main({A2M_POS_PARAM}, ) -> PsOut {{
