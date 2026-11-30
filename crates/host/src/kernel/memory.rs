@@ -154,7 +154,12 @@ pub fn mm_free_physical_memory(rt: &Runtime, c: &mut Context) {
 }
 
 pub fn mm_get_physical_address(rt: &Runtime, c: &mut Context) {
-    ret(c, arg(rt, c, 0) & 0x1FFF_FFFF);
+    ret(c, physical_address(arg(rt, c, 0)));
+}
+
+/// The physical address behind a guest address of physical memory.
+pub fn physical_address(a: u32) -> u32 {
+    a & 0x1FFF_FFFF
 }
 
 fn find_any(a: u32) -> Option<(u32, u32)> {

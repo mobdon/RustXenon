@@ -577,8 +577,9 @@ closed (Esc, B or Back). --home is the player's folder (default: the folder
 above games\\<sha256>\\ when this program is game.exe there, else its own
 folder). Its settings.toml, then this game's run.toml (beside this program,
 else <home>\\games\\<sha256>\\run.toml), give [window] width, height,
-fullscreen (borderless) and refresh (frame rate, only 60 for now), and [draw] aniso, force_linear and scale
-(XENON_ANISO, XENON_FORCE_LINEAR and XENON_SCALE when set win); run.toml
+fullscreen (borderless) and refresh (frame rate, only 60 for now), and [draw] aniso, force_linear, scale
+and distance_blur (false turns off the game's distance blur where its hooks.toml names the shader;
+XENON_ANISO, XENON_FORCE_LINEAR, XENON_SCALE and XENON_PS_CONSTANTS when set win); run.toml
 also gives exe, game, update and data when the options do not.";
 
 fn opt(args: &[String], name: &str) -> Option<String> {
@@ -660,10 +661,13 @@ pub fn run(sha256: &str, regs: &[fn(&mut Runtime)]) -> ExitCode {
         log(w);
     }
     // Before any thread starts: the drawer reads these when it opens.
-    for (k, v) in conf
-        .layer
-        .draw_env(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()))
-    {
+    let no_blur = hook_roles::no_distance_blur(sha256);
+    if conf.layer.distance_blur == Some(false) && no_blur.is_empty() {
+        log("[draw] distance_blur = false: this game's hooks.toml names no blur shader; the blur stays");
+    }
+    for (k, v) in conf.layer.draw_env(&no_blur, |k| {
+        std::env::var_os(k).is_some_and(|v| !v.is_empty())
+    }) {
         log(&format!("{k}={v} from the settings files"));
         std::env::set_var(k, v);
     }

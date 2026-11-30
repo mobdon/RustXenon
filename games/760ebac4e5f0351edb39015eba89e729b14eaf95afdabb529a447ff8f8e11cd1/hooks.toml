@@ -77,3 +77,10 @@ script_helmet_look = 0x825c8ab8
 # Takes a player's helmet off (player, at once) and puts one on (player).
 script_remove_helmet = 0x825b6020
 script_give_helmet = 0x825b5fd0
+
+# The final composite blends in a blur by depth; its c211 sets the ramp
+# from near to far. All zero leaves far scenery sharp.
+[[draw.no_distance_blur]]
+ps = "63b68fa3e0c8c045"
+c = 211
+value = [0.0, 0.0, 0.0, 0.0]

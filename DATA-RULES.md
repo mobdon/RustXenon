@@ -31,7 +31,8 @@ not permission: check `git status` before every commit.
 ## What per-game config may be in git
 
 Only `games/<sha256>/hooks.toml`: a short file of guest addresses with neutral
-role names, found by our own analysis. See `games/README.md`.
+role names, and drawing settings (a pixel shader's hash, a constant number and
+the value we give it), found by our own analysis. See `games/README.md`.
 
 ## Tests
 

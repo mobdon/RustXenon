@@ -121,6 +121,7 @@ refresh = 60
 aniso = 16           # XENON_ANISO
 force_linear = false # XENON_FORCE_LINEAR
 scale = 1            # XENON_SCALE
+distance_blur = true # false: no blur of far scenery, in games whose hooks.toml names it
 ```
 
 `run.toml` wins over `settings.toml`; the environment variables, when set,
@@ -149,7 +150,7 @@ lists the vehicles, weapon levels, colour names and helmet looks to offer
 player's own and stays out of git. The menu is off whenever the game is not
 offline.
 
-Diagnostic sampler flags (environment variables, off by default):
+Diagnostic drawing flags (environment variables, off by default):
 
 - `XENON_ANISO=N` (2, 4, 8 or 16; anything else warns and stays off) is a
   floor: textures the title samples with linear mag and min filters and
@@ -159,6 +160,10 @@ Diagnostic sampler flags (environment variables, off by default):
   as they are.
 - `XENON_FORCE_LINEAR=1` makes every sampler's mag and min filters linear,
   point ones too. It is for diagnosis only: lookup and data textures break.
+- `XENON_PS_CONSTANTS=<shader hash>:c<n>=<x>,<y>,<z>,<w>` (entries joined by
+  `;`) sets pixel shader float constants for every draw with that shader.
+  `distance_blur = false` sets it from the game's hook file; see
+  [games/README.md](games/README.md) for finding a game's blur.
 
 ## Plan
 

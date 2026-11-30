@@ -31,10 +31,7 @@ pub fn x_audio_register_render_driver_client(rt: &Runtime, c: &mut Context) {
                     std::thread::sleep(next.saturating_duration_since(std::time::Instant::now()));
                     let mut c = base.clone();
                     c.r[3] = user as u64;
-                    {
-                        let _apu = APU.lock().unwrap();
-                        rt.call(&mut c, f);
-                    }
+                    rt.call(&mut c, f);
                     if ticks {
                         super::sound::tick();
                     }
@@ -47,16 +44,6 @@ pub fn x_audio_register_render_driver_client(rt: &Runtime, c: &mut Context) {
 
 static CLIENTS: AtomicU32 = AtomicU32::new(0);
 static TICKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Held while a render client's callback runs and while one decoder context
-/// is drained. While the callback runs (itself, or a guest thread it waits
-/// for) the title locks each context it updates through the decoder's lock
-/// register, which here is plain memory, copies the context out, edits the
-/// copy and writes all of it back. A decoder round in between would be
-/// undone by that write-back (the old read offset comes back and the same
-/// sound is decoded twice), so decoding waits for the callback, as the
-/// hardware does for a locked context.
-static APU: Mutex<()> = Mutex::new(());
 
 pub fn x_audio_unregister_render_driver_client(_: &Runtime, c: &mut Context) {
     ret(c, STATUS_SUCCESS);
@@ -94,7 +81,121 @@ pub fn x_audio_get_speaker_config(rt: &Runtime, c: &mut Context) {
 /// Decoder contexts: 64-byte records in physical memory that the title
 /// fills (input buffers, output ring) and the decoder hardware drains.
 const CONTEXTS: u32 = 320;
-static XMA: Mutex<Option<(u32, Vec<bool>)>> = Mutex::new(None);
+/// Bytes of one context.
+const CONTEXT_BYTES: u32 = 64;
+/// The decoder's register block: plain memory, but for the stores below.
+pub const REGISTERS: u32 = 0x7FEA_0000;
+pub const REGISTER_BYTES: u32 = 0x1_0000;
+/// Register offsets the title uses (names as in Xenia's register table,
+/// facts only): the physical address of context 0, which the title reads
+/// once to number its contexts; then kick (decode one pass of a context),
+/// lock (the title is about to copy it; counted only) and clear (reset its
+/// decoder state), each a run of words with one bit per context, 32 to a
+/// word, written with byte-reversed stores.
+const CONTEXT_ARRAY: u32 = 0x1800;
+const KICK: u32 = 0x1940;
+const LOCK: u32 = 0x1A40;
+const CLEAR: u32 = 0x1A80;
+const MASK_WORDS: u32 = CONTEXTS.div_ceil(32);
+
+/// The decoder contexts handed out. The title copies a context into a
+/// shadow (after a lock store, or with none when it only reads it), may
+/// keep the copy for many callbacks while it edits it, writes it back and
+/// kicks the context when it wants more decoded. The hardware then decodes
+/// one pass (a few subframes,
+/// [`xenon_audio::xma::Context::subframes_per_pass`]) and waits for the
+/// next kick. So the host decodes the pass at the kick store itself, inside
+/// the title's own lock on the voice: a copy taken at any other time is
+/// never stale, and a write-back never undoes a decode.
+struct Contexts {
+    base: u32,
+    used: Vec<bool>,
+}
+
+/// Kick and lock stores seen, for the once-a-second line.
+static KICKS: AtomicU64 = AtomicU64::new(0);
+static LOCKS: AtomicU64 = AtomicU64::new(0);
+
+/// (kicks, locks) the title has written since the start.
+pub fn register_counts() -> (u64, u64) {
+    (KICKS.load(Ordering::Relaxed), LOCKS.load(Ordering::Relaxed))
+}
+
+static XMA: Mutex<Option<Contexts>> = Mutex::new(None);
+
+impl Contexts {
+    fn new(rt: &Runtime) -> Self {
+        Self {
+            base: super::memory::physical(rt, CONTEXTS * CONTEXT_BYTES, 256),
+            used: vec![false; CONTEXTS as usize],
+        }
+    }
+
+    fn index(&self, ctx: u32) -> Option<usize> {
+        let i = ctx.checked_sub(self.base)? / CONTEXT_BYTES;
+        (i < CONTEXTS).then_some(i as usize)
+    }
+
+    /// A store of `v` at register offset `off`: the contexts handed out
+    /// that it kicks, and those it clears.
+    fn write(&self, off: u32, v: u32) -> (Vec<u32>, Vec<u32>) {
+        let (mut kicked, mut cleared) = (vec![], vec![]);
+        let Some((reg, word)) = [KICK, LOCK, CLEAR].into_iter().find_map(|r| {
+            (r..r + 4 * MASK_WORDS)
+                .contains(&off)
+                .then(|| (r, (off - r) / 4))
+        }) else {
+            return (kicked, cleared);
+        };
+        let ctxs = (0..32)
+            .filter(|b| v >> b & 1 != 0)
+            .map(|b| (word * 32 + b) as usize)
+            .filter(|&i| i < self.used.len() && self.used[i])
+            .map(|i| self.base + CONTEXT_BYTES * i as u32);
+        match reg {
+            KICK => kicked.extend(ctxs.inspect(|_| {
+                KICKS.fetch_add(1, Ordering::Relaxed);
+            })),
+            LOCK => {
+                LOCKS.fetch_add(ctxs.count() as u64, Ordering::Relaxed);
+            }
+            _ => cleared.extend(ctxs),
+        }
+        (kicked, cleared)
+    }
+}
+
+/// Sets up the decoder contexts and their registers: the title reads where
+/// context 0 sits from the register block (byte-reversed) and numbers its
+/// contexts from it; its kick, lock and clear stores reach
+/// [`register_write`].
+pub fn install(rt: &mut Runtime) {
+    let x = Contexts::new(rt);
+    rt.mem.write_u32(
+        REGISTERS + CONTEXT_ARRAY,
+        super::memory::physical_address(x.base).swap_bytes(),
+    );
+    *XMA.lock().unwrap() = Some(x);
+    rt.mmio_range = (REGISTERS, REGISTERS + REGISTER_BYTES - 1);
+    rt.mmio_write = Some(register_write);
+}
+
+/// A byte-reversed store into the decoder's registers: a clear forgets a
+/// context's decoder state, a kick decodes one pass of it now, on the
+/// thread that kicks (see [`Contexts`]).
+fn register_write(rt: &Runtime, addr: u32, v: u32) {
+    let (kicked, cleared) = XMA
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map_or_else(Default::default, |x| x.write(addr - REGISTERS, v));
+    for c in cleared {
+        super::sound::forget(c);
+    }
+    for c in kicked {
+        drain(rt, c);
+    }
+}
 
 /// Context words (each a big-endian word; bit numbers from the low end):
 /// word 0: input buffer 0 valid (bit 20) and 1 valid (21), output block
@@ -102,8 +203,8 @@ static XMA: Mutex<Option<(u32, Vec<bool>)>> = Mutex::new(None);
 /// word 2: input read offset (0..26); word 4: current input buffer (31);
 /// word 7: output buffer; word 9: output read offset (0..5).
 ///
-/// With FFmpeg loaded, [`super::sound::decode`] does the round. Without it
-/// each round consumes the current input buffer at once and fills the
+/// With FFmpeg loaded, [`super::sound::decode`] does the pass. Without it
+/// each pass consumes the current input buffer at once and fills the
 /// output ring with silence, so streams move on as if played.
 fn drain(rt: &Runtime, ctx: u32) {
     let w0 = rt.mem.read_u32(ctx);
@@ -161,44 +262,17 @@ fn drain(rt: &Runtime, ctx: u32) {
     }
 }
 
-fn start_decoder(rt: std::sync::Arc<Runtime>, base: u32) {
-    std::thread::Builder::new()
-        .name("audio-decoder".into())
-        .spawn(move || loop {
-            let used: Vec<u32> = match &*XMA.lock().unwrap() {
-                Some((_, u)) => u
-                    .iter()
-                    .enumerate()
-                    .filter(|x| *x.1)
-                    .map(|x| base + 64 * x.0 as u32)
-                    .collect(),
-                None => vec![],
-            };
-            for c in used {
-                let _apu = APU.lock().unwrap();
-                drain(&rt, c);
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        })
-        .expect("cannot start a host thread");
-}
-
 /// (context out): a free context, zeroed.
 pub fn xma_create_context(rt: &Runtime, c: &mut Context) {
     let out = arg(rt, c, 0);
     let mut x = XMA.lock().unwrap();
-    if x.is_none() {
-        let base = super::memory::physical(rt, CONTEXTS * 64, 256);
-        *x = Some((base, vec![false; CONTEXTS as usize]));
-        start_decoder(crate::runtime(), base);
-    }
-    let (base, used) = x.as_mut().unwrap();
-    let Some(i) = used.iter().position(|u| !u) else {
+    let x = x.get_or_insert_with(|| Contexts::new(rt));
+    let Some(i) = x.used.iter().position(|u| !u) else {
         return ret(c, STATUS_NO_MEMORY);
     };
-    used[i] = true;
-    let a = *base + 64 * i as u32;
-    fill(rt, a, 64, 0);
+    x.used[i] = true;
+    let a = x.base + CONTEXT_BYTES * i as u32;
+    fill(rt, a, CONTEXT_BYTES, 0);
     super::sound::forget(a);
     rt.mem.write_u32(out, a);
     ret(c, STATUS_SUCCESS);
@@ -206,15 +280,45 @@ pub fn xma_create_context(rt: &Runtime, c: &mut Context) {
 
 pub fn xma_release_context(rt: &Runtime, c: &mut Context) {
     let a = arg(rt, c, 0);
-    if let Some((base, used)) = XMA.lock().unwrap().as_mut() {
-        if let Some(u) = a
-            .checked_sub(*base)
-            .map(|o| o / 64)
-            .and_then(|i| used.get_mut(i as usize))
-        {
-            *u = false;
+    if let Some(x) = XMA.lock().unwrap().as_mut() {
+        if let Some(i) = x.index(a) {
+            x.used[i] = false;
             super::sound::forget(a);
         }
     }
     ret(c, STATUS_SUCCESS);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kicks_and_clears_name_contexts_handed_out() {
+        let mut x = Contexts {
+            base: 0xA010_0000,
+            used: vec![true; CONTEXTS as usize],
+        };
+        let ctx = |i: u32| 0xA010_0000 + CONTEXT_BYTES * i;
+        // Word 1 holds contexts 32..63.
+        assert_eq!(
+            x.write(KICK + 4, 1 << 1 | 1 << 2),
+            (vec![ctx(33), ctx(34)], vec![])
+        );
+        assert_eq!(
+            x.write(CLEAR + 4 * 9, 1 << 31 | 1 << 2),
+            (vec![], vec![ctx(290), ctx(319)])
+        );
+        // A lock only counts; past the last word and other registers do nothing.
+        assert_eq!(x.write(LOCK, 1), (vec![], vec![]));
+        assert_eq!(x.write(KICK + 4 * MASK_WORDS, 1), (vec![], vec![]));
+        assert_eq!(x.write(KICK - 4, u32::MAX), (vec![], vec![]));
+        // A context not handed out is not decoded.
+        x.used[33] = false;
+        assert_eq!(x.write(KICK + 4, 1 << 1), (vec![], vec![]));
+        assert_eq!(
+            (x.index(ctx(319)), x.index(ctx(CONTEXTS))),
+            (Some(319), None)
+        );
+    }
 }

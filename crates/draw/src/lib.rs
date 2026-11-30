@@ -2528,6 +2528,10 @@ pub struct Drawer {
     /// Diagnostic: every sampler's mag and min filters linear. Default from
     /// `XENON_FORCE_LINEAR=1`.
     pub force_linear: bool,
+    /// Pixel shader float constants set for every draw with that shader,
+    /// such as a game's distance blur turned off. Default from
+    /// `XENON_PS_CONSTANTS` (see [`ps_constants_env`]).
+    pub ps_constants: Vec<PsConstant>,
     timings: Timings,
     /// GPU timestamps around the batch's passes, when enabled.
     gpu_clock: Option<GpuClock>,
@@ -2772,7 +2776,7 @@ fn recent_program(recent: &mut Vec<Program>, words: &[u32]) -> Program {
         return p.clone();
     }
     let p = Program {
-        hash: hash_words(words),
+        hash: program_hash(words),
         words: words.into(),
     };
     if recent.len() >= RECENT_PROGRAMS {
@@ -2785,7 +2789,9 @@ fn recent_program(recent: &mut Vec<Program>, words: &[u32]) -> Program {
 /// Programs per stage [`recent_program`] keeps.
 const RECENT_PROGRAMS: usize = 32;
 
-fn hash_words(words: &[u32]) -> u64 {
+/// The hash that names the shader program of `words`: what the texture log
+/// prints and a [`PsConstant`] holds.
+pub fn program_hash(words: &[u32]) -> u64 {
     let mut h = DefaultHasher::new();
     words.hash(&mut h);
     h.finish()
@@ -3063,8 +3069,15 @@ type StagedFloats = Option<((u64, [u64; 4]), (u64, u64))>;
 
 /// The float constants of `stage` (0 vertex, 1 pixel) that `mask` names,
 /// in ascending order, written to `out` (16 bytes each) as the bytes of a
-/// stage's `fc` binding.
-fn float_consts(r: &regs::RegisterFile, stage: u32, mask: &[u64; 4], out: &mut [u8]) {
+/// stage's `fc` binding; those `set` names (constant, value bits) take its
+/// value instead of the register's.
+fn float_consts(
+    r: &regs::RegisterFile,
+    stage: u32,
+    mask: &[u64; 4],
+    set: &[(u32, [u32; 4])],
+    out: &mut [u8],
+) {
     let all = r.slice(
         regs::SHADER_CONSTANT_FLOAT + FLOAT_STAGE_REGS * stage,
         FLOAT_STAGE_REGS,
@@ -3079,7 +3092,10 @@ fn float_consts(r: &regs::RegisterFile, stage: u32, mask: &[u64; 4], out: &mut [
         })
     });
     for (o, i) in out.chunks_exact_mut(16).zip(read) {
-        words_into(&all[4 * i..4 * i + 4], o);
+        match set.iter().find(|s| s.0 as usize == i) {
+            Some((_, v)) => words_into(v, o),
+            None => words_into(&all[4 * i..4 * i + 4], o),
+        }
     }
 }
 
@@ -3631,6 +3647,42 @@ fn sampler_diagnostics(mut k: SamplerKey, force_aniso: u16, force_linear: bool) 
     k
 }
 
+/// One pixel shader float constant the player's settings set: the shader's
+/// hash (as the texture log prints it), the constant (0..=255) and its value.
+pub type PsConstant = (u64, u32, [f32; 4]);
+
+/// `XENON_PS_CONSTANTS` for `list`: `<hash>:c<n>=<x>,<y>,<z>,<w>` entries
+/// joined by `;`, which [`Drawer::new`] reads back.
+pub fn ps_constants_env(list: &[PsConstant]) -> String {
+    let entry = |(ps, c, [x, y, z, w]): &PsConstant| format!("{ps:016x}:c{c}={x},{y},{z},{w}");
+    list.iter().map(entry).collect::<Vec<_>>().join(";")
+}
+
+/// The constants `XENON_PS_CONSTANTS` sets; an entry that is not
+/// [`ps_constants_env`]'s form warns and is left out.
+fn ps_constants_from(v: Option<&str>) -> Vec<PsConstant> {
+    let parse = |e: &str| -> Option<PsConstant> {
+        let (ps, rest) = e.split_once(":c")?;
+        let (c, value) = rest.split_once('=')?;
+        let (ps, c) = (u64::from_str_radix(ps, 16).ok()?, c.parse().ok()?);
+        let value: Vec<f32> = value
+            .split(',')
+            .map(|x| x.parse().ok())
+            .collect::<Option<_>>()?;
+        (c < FLOAT_STAGE_REGS / 4).then_some((ps, c, value.try_into().ok()?))
+    };
+    let entries = v.into_iter().flat_map(|v| v.split(';')).map(str::trim);
+    (entries.filter(|e| !e.is_empty()))
+        .filter_map(|e| {
+            let p = parse(e);
+            if p.is_none() {
+                eprintln!("XENON_PS_CONSTANTS entry {e:?} is not <16 hex digits>:c<0..255>=x,y,z,w; left out");
+            }
+            p
+        })
+        .collect()
+}
+
 /// `XENON_ANISO`: 2, 4, 8 or 16; anything else warns and is off (1).
 fn force_aniso_from(v: Option<&str>) -> u16 {
     match v.map(str::trim) {
@@ -4026,6 +4078,7 @@ impl Drawer {
                 eprintln!("XENON_FORCE_LINEAR=1: every sampler linear (diagnostic only; breaks lookup textures)");
                 true
             },
+            ps_constants: ps_constants_from(std::env::var("XENON_PS_CONSTANTS").ok().as_deref()),
             timings: Timings::default(),
             gpu_clock: None,
             cache_key: required_features
@@ -4331,7 +4384,7 @@ impl Drawer {
         let mut program = |name: String| {
             let p = programs.entry(name).or_insert_with_key(|name| {
                 manifest::read_program(&shaders, name).map(|words| Program {
-                    hash: hash_words(&words),
+                    hash: program_hash(&words),
                     words,
                 })
             });
@@ -8743,9 +8796,15 @@ impl Drawer {
         // when one of the stage's registers was written since.
         let float_masks = [&vs_t.info, &ps_t.info].map(|info| info.float_consts_bound());
         let float_keys = [0, 1].map(|i| float_masks[i].map(|m| (self.float_gens[i], m)));
+        // The player's pixel shader constants for this shader: staged anew
+        // and never kept, as the registers no longer say what was staged.
+        let ps_set: Vec<(u32, [u32; 4])> = (self.ps_constants.iter())
+            .filter(|p| p.0 == ps.hash)
+            .map(|p| (p.1, p.2.map(f32::to_bits)))
+            .collect();
         let mut kept_floats = [0, 1].map(|i| {
             (self.staged_floats[i].zip(float_keys[i]))
-                .filter(|((k, _), key)| k == key)
+                .filter(|((k, _), key)| k == key && (i == 0 || ps_set.is_empty()))
                 .map(|((_, s), _)| s)
         });
         // Whether all of it fits is decided on the sizes alone: a stage's
@@ -8877,8 +8936,15 @@ impl Drawer {
                     let len = float_len[i].expect("float constants read");
                     let s = self.push(len, |_| true).expect("float constants staged");
                     let at = (s.0 - self.staged_base) as usize;
-                    float_consts(&self.regs, i as u32, &key.1, &mut self.staged[at..at + len]);
-                    self.staged_floats[i] = Some((key, s));
+                    let set = if i == 1 { &ps_set[..] } else { &[] };
+                    float_consts(
+                        &self.regs,
+                        i as u32,
+                        &key.1,
+                        set,
+                        &mut self.staged[at..at + len],
+                    );
+                    self.staged_floats[i] = set.is_empty().then_some((key, s));
                     s
                 }
             };
@@ -11232,7 +11298,7 @@ mod tests {
         }
         for stage in 0..2 {
             let mut out = vec![0; 16 * picked.len()];
-            float_consts(&r, stage, &mask, &mut out);
+            float_consts(&r, stage, &mask, &[], &mut out);
             let want: Vec<u32> = (picked.iter())
                 .flat_map(|&i| {
                     (0..4).map(move |c| 0x1000_0000 + FLOAT_STAGE_REGS * stage + 4 * i as u32 + c)
@@ -11241,8 +11307,51 @@ mod tests {
             assert_eq!(out, to_bytes(&want), "stage {stage}");
         }
         let mut none = [7u8; 16];
-        float_consts(&r, 0, &[0; 4], &mut none);
+        float_consts(&r, 0, &[0; 4], &[], &mut none);
         assert_eq!(none, [7; 16]);
+        // A set constant takes its value in its own place; one the mask
+        // leaves out is not written.
+        let mut out = vec![0; 16 * picked.len()];
+        float_consts(&r, 1, &mask, &[(130, [1, 2, 3, 4]), (7, [9; 4])], &mut out);
+        let got = |n: usize| &out[16 * n..16 * n + 16];
+        assert_eq!(got(4), to_bytes(&[1u32, 2, 3, 4]), "c130, the fifth picked");
+        let c64 = FLOAT_STAGE_REGS + 4 * 64;
+        assert_eq!(
+            got(3),
+            to_bytes(&[
+                0x1000_0000 + c64,
+                0x1000_0001 + c64,
+                0x1000_0002 + c64,
+                0x1000_0003 + c64
+            ])
+        );
+    }
+
+    /// Hook files in git name shaders by this hash: a toolchain whose hasher
+    /// gives other values has to fail here, not turn their entries off.
+    #[test]
+    fn program_hash_stays_what_hook_files_hold() {
+        assert_eq!(program_hash(&[1, 2, 3]), 0xBC87_EB5A_F6D7_0CEA);
+    }
+
+    /// `XENON_PS_CONSTANTS` reads back what [`ps_constants_env`] writes, and
+    /// a bad entry is skipped, not the rest.
+    #[test]
+    fn ps_constants_round_trip_and_skip_bad_entries() {
+        let list = [
+            (0xF3B6_8FA3_E0C8_C045, 211, [0.0, -0.25, 1.5, 0.0]),
+            (1, 0, [1.0; 4]),
+        ];
+        let env = ps_constants_env(&list);
+        assert_eq!(
+            env,
+            "f3b68fa3e0c8c045:c211=0,-0.25,1.5,0;0000000000000001:c0=1,1,1,1"
+        );
+        assert_eq!(ps_constants_from(Some(&env)), list);
+        assert_eq!(ps_constants_from(None), []);
+        let bad = "zz:c1=0,0,0,0;0000000000000002:c256=0,0,0,0;0000000000000003:c1=0,0,0;\
+                   0000000000000004:c5=1,2,3,4";
+        assert_eq!(ps_constants_from(Some(bad)), [(4, 5, [1.0, 2.0, 3.0, 4.0])]);
     }
 
     /// A program loaded again is the one made before (same words, so the
@@ -11254,8 +11363,8 @@ mod tests {
         let b = recent_program(&mut recent, &[4, 5]);
         let a2 = recent_program(&mut recent, &[1, 2, 3]);
         assert!(Arc::ptr_eq(&a.words, &a2.words));
-        assert_eq!(a.hash, hash_words(&[1, 2, 3]));
-        assert_eq!(b.hash, hash_words(&[4, 5]));
+        assert_eq!(a.hash, program_hash(&[1, 2, 3]));
+        assert_eq!(b.hash, program_hash(&[4, 5]));
         assert_eq!(recent.len(), 2);
         for n in 0..2 * RECENT_PROGRAMS as u32 {
             let p = recent_program(&mut recent, &[n, 99]);
