@@ -145,17 +145,24 @@ the game's phone. D-pad moves, Left and Right change a value, A does the row,
 B closes. LB and RB switch between its four tabs (Player, Weapons, Vehicle,
 World), which add never wanted, a wanted level, fast run, vehicle god mode,
 the time of day, the weather, slow motion and no gravity to the earlier
-cheats. It needs the script natives named in the game's `hooks.toml`; a
-game without them runs as before. A `cheats.toml` in the folder names the
+cheats, and now super jump, another model for the player, explosive bullets
+and a teleport to the map's waypoint. It needs the script natives named in
+the game's `hooks.toml`; a game without them runs as before, and one whose
+file lacks only the newest roles has the menu without their rows. A
+`cheats.toml` in the folder names the
 game's text key the menu draws with (without it the menu stays off) and
 lists the vehicles, weapon levels, colour names and helmet looks to offer,
 and may set the menu's own colour (`accent`)
 (its format is at the top of `crates/host/src/cheats/config.rs`); the file is the
 player's own and stays out of git. It may also list built-in cheats of the
-game itself (`game_cheats`), each a row on the Weapons tab. For a game with
-add-on packs, a file `cheats-pack<n>.toml` beside it adds its vehicles, weapon
-sets and game cheats while the game runs pack `n`, so each pack offers what
-only it has. The menu is off whenever the game is not offline.
+game itself (`game_cheats`), each a row on the Weapons tab, and models the
+player can take (`models`). Two rows show only when the file gives the
+game's number for them: the teleport needs the sprite number of the map's
+waypoint marker (`waypoint_sprite`), and explosive bullets the add-on pack
+whose bullets the game lets explode (`explosive_bullets_pack`). For a game with
+add-on packs, a file `cheats-pack<n>.toml` beside it adds its vehicles, models,
+weapon sets and game cheats while the game runs pack `n`, so each pack offers
+what only it has. The menu is off whenever the game is not offline.
 
 Diagnostic drawing flags (environment variables, off by default):
 

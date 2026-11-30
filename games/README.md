@@ -30,6 +30,10 @@ main_loop_tick       = 0x82000000
 file_open            = 0x82000100
 start_in_world       = 0x82000200
 
+[data]
+# role name          = guest address of a piece of the game's data
+frame_counter        = 0x82f00000
+
 [functions]
 # Function starts that analysis missed.
 extra = [0x82000300]
@@ -56,7 +60,8 @@ c = 211
 value = [0.0, 0.0, 0.0, 0.0]
 ```
 
-Every hook address is also registered as a function start. Unknown keys are
+Every hook address is also registered as a function start. A `[data]`
+address is not: it names data the host reads or writes at run time. Unknown keys are
 an error, so a typo is caught. `xenon-recomp scan` prints the SHA-256 and
 picks this file up from `games/<sha256>/hooks.toml` by itself.
 

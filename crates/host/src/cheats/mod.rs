@@ -1,9 +1,10 @@
 //! A single-player cheat menu inside the game, in four tabs the shoulder
 //! buttons switch between. Player: money, god mode, health and armour,
-//! never wanted, setting and clearing the wanted level, fast run and a
-//! fixed motorbike helmet. Weapons: infinite ammunition and weapon levels.
-//! Vehicle: spawning one, its colours, repair and vehicle god mode. World:
-//! the time of day, the weather, slow motion and no gravity.
+//! never wanted, setting and clearing the wanted level, fast run, a fixed
+//! motorbike helmet, super jump and another model. Weapons: infinite
+//! ammunition, weapon levels and explosive bullets. Vehicle: spawning one,
+//! its colours, repair and vehicle god mode. World: the time of day, the
+//! weather, slow motion, no gravity and a teleport to the map's waypoint.
 //!
 //! It is a mod: it runs when the folder `<home>\mods\cheat-menu\` exists,
 //! the launcher has not switched it off (a `disabled` file in that folder),
@@ -34,7 +35,7 @@ use crate::kernel::net::NetMode;
 use crate::natives::{Arg, Caller, Reply, CALL_BYTES};
 use config::{Config, GameCheat};
 use layout::Shape;
-use menu::{Action, Menu, Toggle};
+use menu::{Action, Menu, Row, Tab, Toggle};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -116,10 +117,34 @@ enum N {
     /// Whether the game has a model, by its hash. Unlike the natives that
     /// load one, it is safe to ask about a model the game does not have.
     ModelExists,
+    // From here on a game's hook file may lack any: see [`REQUIRED`].
+    /// The first map marker with a sprite, as its result; 0 is none.
+    FirstMarker,
+    MarkerExists,
+    /// A map marker's position: a vector result, so [`N::CopyVectors`]
+    /// must follow it.
+    MarkerPosition,
+    /// Not a native: the script machine's step after each one, which
+    /// copies vector results out of the call record.
+    CopyVectors,
+    /// Asks for the ground's collision around a point to be loaded.
+    RequestCollision,
+    /// Given a height of [`FIND_GROUND`] or lower it finds the ground
+    /// itself. Moves the vehicle of a character that is in one.
+    SetCharPosition,
+    CharInAir,
+    CharVelocity,
+    SetCharVelocity,
+    /// Builds a player a new character with another model; 0 is the
+    /// game's own. It does not check that the model is loaded.
+    SetPlayerModel,
+    /// Not a native: the game runs it for each bullet hit, and it makes
+    /// the explosion of an exploding bullet. Wrapped, never called.
+    BulletHit,
 }
 
 /// Each native's role name, in the order of [`N`].
-const ROLES: [(N, &str); 53] = [
+const ROLES: [(N, &str); 64] = [
     (N::Wait, "script_wait"),
     (N::GameTimer, "script_game_timer"),
     (N::AddMoney, "script_add_money"),
@@ -173,7 +198,39 @@ const ROLES: [(N, &str); 53] = [
     (N::Pack, "script_addon_pack"),
     (N::GameCheat, "script_game_cheat"),
     (N::ModelExists, "script_model_exists"),
+    (N::FirstMarker, "script_first_marker"),
+    (N::MarkerExists, "script_marker_exists"),
+    (N::MarkerPosition, "script_marker_position"),
+    (N::CopyVectors, "script_copy_vectors"),
+    (N::RequestCollision, "script_request_collision"),
+    (N::SetCharPosition, "script_set_char_position"),
+    (N::CharInAir, "script_char_in_air"),
+    (N::CharVelocity, "script_char_velocity"),
+    (N::SetCharVelocity, "script_set_char_velocity"),
+    (N::SetPlayerModel, "script_set_player_model"),
+    (N::BulletHit, "bullet_hit"),
 ];
+/// How many of [`ROLES`], from the first, the menu cannot run without. A
+/// game's hook file may lack any role after them, or the build its
+/// function: the menu then has no row for what needs it.
+const REQUIRED: usize = 53;
+/// The address of a native past [`REQUIRED`] that this game lacks.
+const ABSENT: u32 = 0;
+/// What the teleport row and the super jump row call.
+const TELEPORT: [N; 6] = [
+    N::FirstMarker,
+    N::MarkerExists,
+    N::MarkerPosition,
+    N::CopyVectors,
+    N::RequestCollision,
+    N::SetCharPosition,
+];
+const SUPER_JUMP: [N; 3] = [N::CharInAir, N::CharVelocity, N::SetCharVelocity];
+/// The pieces of the game's data the explosive bullets toggle sets, by role
+/// in the hook file's `[data]`: the word holding the add-on pack the game
+/// runs, and the byte that is not 0 while the game's own explosive bullets
+/// cheat is on.
+const BULLET_DATA: [&str; 2] = ["addon_pack", "explosive_bullets"];
 
 /// Text lines: the title, the largest tab's rows, the status line and the
 /// tab names, with room to spare.
@@ -232,8 +289,22 @@ const VEHICLE_FIRST: &str = "Get in a vehicle first";
 const MENU_NUMBER: &str = "1337";
 /// The helmet look that leaves the pick to the game.
 const RANDOM_HELMET: u32 = u32::MAX;
-/// How long a vehicle model may take to load before the spawn gives up.
-const SPAWN_TIMEOUT_MS: u32 = 5000;
+/// How long a model may take to load before the menu gives up on it.
+const LOAD_TIMEOUT_MS: u32 = 5000;
+/// The model hash that stands for the game's own model of the player.
+const DEFAULT_MODEL: u32 = 0;
+/// A height no ground is at: the set-position native, given one this low,
+/// puts the character on the ground there itself.
+const FIND_GROUND: f32 = -100.0;
+/// The height collision is asked for at a waypoint, which has none of its
+/// own.
+const WAYPOINT_HEIGHT: f32 = 0.0;
+/// The upward speed a super jump starts with, in the game's units a
+/// second; a plain jump starts several times slower.
+const SUPER_JUMP_UP: f32 = 15.0;
+/// The least upward speed that counts as a jump: stepping off a ledge
+/// starts at none.
+const JUMP_MIN_UP: f32 = 1.0;
 /// How long a status message stays.
 const STATUS_MS: u32 = 3000;
 /// Without a tick for this long (host ms) the menu counts as closed for the
@@ -250,6 +321,18 @@ const AT_ONCE: u32 = 1;
 static STATE: Mutex<Option<Cheats>> = Mutex::new(None);
 static WAIT: OnceLock<GuestFn> = OnceLock::new();
 static HASH_KEY: OnceLock<GuestFn> = OnceLock::new();
+static BULLET_HIT: OnceLock<GuestFn> = OnceLock::new();
+/// What [`bullet_hit`] sets around the game's function.
+static BULLETS: OnceLock<Bullets> = OnceLock::new();
+/// Whether the explosive bullets toggle is on. The game handles a bullet
+/// hit on a thread of its own choosing, which cannot wait for the menu.
+static EXPLOSIVE: AtomicBool = AtomicBool::new(false);
+/// The bullet hits now inside the game's function with the toggle on, on
+/// any thread, and what they changed.
+static HITS: Mutex<Hits> = Mutex::new(Hits {
+    inside: 0,
+    before: (0, 0),
+});
 /// The menu's number was dialled; the next tick opens the menu.
 static DIALLED: AtomicBool = AtomicBool::new(false);
 /// Whether the menu is installed, for [`game_pad`].
@@ -275,11 +358,19 @@ pub fn install(rt: &mut Runtime, sha256: &str, home: &Path, net: NetMode) {
         return log("off: cheats.toml needs text_key, the game's text key for a literal string");
     }
     let names = ROLES.map(|r| r.1);
-    let Some(natives) = crate::hook_roles::roles(sha256, names) else {
+    let found = crate::hook_roles::each_role(sha256, names);
+    if found[..REQUIRED].iter().any(Option::is_none) {
         return log("off: this game's hook file does not name the natives it needs");
-    };
-    if let Some(i) = natives.iter().position(|&a| rt.function(a).is_none()) {
+    }
+    let in_build = |a: &u32| rt.function(*a).is_some();
+    let mut natives = found.map(|a| a.filter(in_build).unwrap_or(ABSENT));
+    if let Some(i) = natives[..REQUIRED].iter().position(|&a| a == ABSENT) {
         return log(&format!("off: this build lacks the native {}", names[i]));
+    }
+    let hit = &mut natives[N::BulletHit as usize];
+    let data = crate::hook_roles::data(sha256, BULLET_DATA);
+    if !wrap_bullet_hit(rt, *hit, config.explosive_bullets_pack, data) {
+        *hit = ABSENT;
     }
     let block = crate::kernel::k().pool_alloc(rt, BLOCK_BYTES);
     *STATE.lock().unwrap() = Some(Cheats::new(rt, natives, block, config, dir));
@@ -291,6 +382,98 @@ pub fn install(rt: &mut Runtime, sha256: &str, home: &Path, net: NetMode) {
     );
     ACTIVE.store(true, Ordering::Relaxed);
     log("on: click both sticks (C and X on the keyboard) to open it");
+}
+
+/// The add-on pack and the flag the game checks before it makes a bullet
+/// explode, and where it reads them.
+struct Bullets {
+    pack_at: u32,
+    /// The pack whose bullets may explode.
+    pack: u32,
+    flag_at: u32,
+}
+
+/// Whether the byte at `at` is none of the game's to read: past its
+/// memory, or, with guarded memory, on a page it never got, where a read
+/// would stop the run as a wild pointer of the game's.
+fn outside(rt: &Runtime, at: u32) -> bool {
+    at as usize >= rt.mem.len() || !xenon_rt::guard::readable(at, 1)
+}
+
+/// Wraps the game's bullet-hit function at `hit` for the explosive bullets
+/// toggle, when the game has one, the player's file names the `pack` whose
+/// bullets may explode and the hook file names `data`, the addresses of
+/// [`BULLET_DATA`]. Returns whether it did: without, the menu has no such
+/// row.
+fn wrap_bullet_hit(rt: &mut Runtime, hit: u32, pack: Option<u32>, data: Option<[u32; 2]>) -> bool {
+    let (Some(pack), Some([pack_at, flag_at])) = (pack, data) else {
+        return false;
+    };
+    let pack_end = pack_at.saturating_add(3);
+    if hit == ABSENT || [pack_at, pack_end, flag_at].iter().any(|&a| outside(rt, a)) {
+        return false;
+    }
+    let _ = BULLETS.set(Bullets {
+        pack_at,
+        pack,
+        flag_at,
+    });
+    crate::hook_roles::wrap(rt, [hit], [(&BULLET_HIT, bullet_hit)], "cheat menu");
+    true
+}
+
+/// The wrapped bullet-hit function. The game makes a bullet explode only
+/// while it runs one add-on pack and its own explosive bullets cheat is on.
+/// While the menu's toggle is on, both read so for this one call, in any
+/// pack. The game's own flag is put back, so nothing that clears it (a
+/// death, a save load) switches the toggle off, and the game's own cheat
+/// still works alone.
+// shortcut: game code on another thread that reads the pack word during the call sees the add-on's number, and a change it makes to the word or the flag then is undone, wrap the check's own read if anything else changes while shooting.
+fn bullet_hit(rt: &Runtime, c: &mut Context) {
+    let original = BULLET_HIT.get().unwrap();
+    let on = EXPLOSIVE.load(Ordering::Relaxed);
+    let Some(b) = BULLETS.get().filter(|_| on) else {
+        return original(rt, c);
+    };
+    hit_starts(&rt.mem, b);
+    original(rt, c);
+    hit_ends(&rt.mem, b);
+}
+
+/// The bullet hits inside the game's function with the toggle on. Hits on
+/// two threads can overlap: were each to put back what it found, the later
+/// one would put back what the earlier one set, for good.
+struct Hits {
+    inside: u32,
+    /// The pack word and the flag before the first of them.
+    before: (u32, u8),
+}
+
+/// [`HITS`]; a panic in one hit leaves it usable for the next.
+fn hits() -> std::sync::MutexGuard<'static, Hits> {
+    HITS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A hit goes into the game's function: the first one in keeps what the
+/// game has at `b`'s addresses and sets what makes a bullet explode.
+fn hit_starts(m: &xenon_rt::GuestMemory, b: &Bullets) {
+    let mut hits = hits();
+    if hits.inside == 0 {
+        hits.before = (m.read_u32(b.pack_at), m.read_u8(b.flag_at));
+        m.write_u32(b.pack_at, b.pack);
+        m.write_u8(b.flag_at, 1);
+    }
+    hits.inside += 1;
+}
+
+/// A hit comes back out: the last one out puts the game's own back.
+fn hit_ends(m: &xenon_rt::GuestMemory, b: &Bullets) {
+    let mut hits = hits();
+    hits.inside -= 1;
+    if hits.inside == 0 {
+        m.write_u32(b.pack_at, hits.before.0);
+        m.write_u8(b.flag_at, hits.before.1);
+    }
 }
 
 /// A line in the game's log, under the mod's name.
@@ -442,10 +625,27 @@ fn reached(now: u32, at: u32) -> bool {
     now.wrapping_sub(at) as i32 >= 0
 }
 
-/// A vehicle model being loaded to spawn.
-struct Spawn {
-    vehicle: usize,
+/// What a model is loaded for, by its index in the config's list.
+#[derive(Clone, Copy)]
+enum Load {
+    /// To spawn this vehicle.
+    Vehicle(usize),
+    /// To give the player this model.
+    Player(usize),
+}
+
+/// A model being loaded, and when the menu gives up on it.
+struct Loading {
+    what: Load,
     until: u32,
+}
+
+/// The velocity that makes a jump a super jump, for a character on foot
+/// that was or was not in the air a frame ago, is or is not now, and moves
+/// at `v` (x, y, up); None when no jump has just started.
+// shortcut: anything that throws the player up off the ground (a blast, a car, a ramp at speed) counts as a jump, read the jump button or the character's jump state once a role for one is known.
+fn super_jump(was_in_air: bool, in_air: bool, v: [f32; 3]) -> Option<[f32; 3]> {
+    (!was_in_air && in_air && v[2] > JUMP_MIN_UP).then_some([v[0], v[1], SUPER_JUMP_UP])
 }
 
 /// The player, as the game's scripts name them.
@@ -470,14 +670,21 @@ struct Cheats {
     pack: u32,
     /// What the menu offers now: the main file, then the pack's file.
     config: Config,
-    /// Model hash of each vehicle in the config.
-    models: Vec<u32>,
+    /// Model hash of each vehicle and each player model in the config.
+    vehicle_models: Vec<u32>,
+    player_models: Vec<u32>,
     menu: Menu,
     /// Game time of the last frame handled.
     frame: Option<u32>,
     /// When the toggles in [`REFRESHED`] and the helmet look are set again.
     refresh_at: u32,
-    spawn: Option<Spawn>,
+    loading: Option<Loading>,
+    /// Whether the player was in the air at the last tick with super jump
+    /// on.
+    in_air: bool,
+    /// The game has built the player a new character since their handle
+    /// was last asked for.
+    rebuilt: bool,
     /// A message under the rows, and the game time it goes.
     status: Option<(String, u32)>,
 }
@@ -502,11 +709,14 @@ impl Cheats {
             main: config,
             pack: 0,
             config: Config::default(),
-            models: Vec::new(),
+            vehicle_models: Vec::new(),
+            player_models: Vec::new(),
             menu: Menu::new(0, 0, false, 0),
             frame: None,
             refresh_at: 0,
-            spawn: None,
+            loading: None,
+            in_air: false,
+            rebuilt: false,
             status: None,
         };
         cheats.use_pack(rt, 0);
@@ -525,7 +735,7 @@ impl Cheats {
             let extra = read_config(&self.dir, &name);
             if extra.has_other_keys() {
                 log(&format!(
-                    "{name}: only vehicles, weapons and game_cheats are read from a pack's file"
+                    "{name}: only vehicles, models, weapons and game_cheats are read from a pack's file"
                 ));
             }
             let left_out = self.config.add(extra);
@@ -537,11 +747,7 @@ impl Cheats {
             }
         }
         for cheat in &mut self.config.game_cheats {
-            // With guarded memory, reading a page the game never got would
-            // stop the run as a wild pointer of the game's.
-            let outside =
-                |at: u32| at as usize >= rt.mem.len() || !xenon_rt::guard::readable(at, 1);
-            if cheat.flag.is_some_and(outside) {
+            if cheat.flag.is_some_and(|at| outside(rt, at)) {
                 let name = &cheat.name;
                 log(&format!(
                     "game cheat {name:?}: its flag is outside the game's memory, so its row shows no state"
@@ -550,18 +756,52 @@ impl Cheats {
             }
         }
         let c = &self.config;
-        self.models = (c.vehicles.iter())
-            .map(|v| config::model_hash(&v.model))
-            .collect();
-        self.menu = Menu::new(
+        let hashes = |list: &[config::Model]| -> Vec<u32> {
+            (list.iter().map(|m| config::model_hash(&m.model))).collect()
+        };
+        self.vehicle_models = hashes(&c.vehicles);
+        self.player_models = hashes(&c.models);
+        let mut menu = Menu::new(
             c.weapons.len(),
             c.vehicles.len(),
             !c.colours.is_empty(),
             c.helmets as usize,
-        )
-        .with_game_cheats(c.game_cheats.len());
-        // A pending spawn names its vehicle by its place in the old list.
-        self.spawn = None;
+        );
+        // The rows only some games and some players' files have.
+        let (toggle, models) = (Row::Toggle, c.models.len());
+        let extra = [
+            (
+                self.has(&[N::BulletHit]),
+                Tab::Weapons,
+                toggle(Toggle::ExplosiveBullets),
+                0,
+            ),
+            (
+                self.has(&SUPER_JUMP),
+                Tab::Player,
+                toggle(Toggle::SuperJump),
+                0,
+            ),
+            // The first choice is the game's own model; alone it is no choice.
+            (
+                self.has(&[N::SetPlayerModel]) && models > 0,
+                Tab::Player,
+                Row::Model,
+                models + 1,
+            ),
+            (
+                self.has(&TELEPORT) && c.waypoint_sprite.is_some(),
+                Tab::World,
+                Row::Teleport,
+                0,
+            ),
+        ];
+        for (_, tab, row, choices) in extra.into_iter().filter(|e| e.0) {
+            menu = menu.with_row(tab, row, choices);
+        }
+        self.menu = menu.with_game_cheats(c.game_cheats.len());
+        // A pending load names its model by its place in the old list.
+        self.loading = None;
         if pack != 0 {
             let (v, w, g) = (c.vehicles.len(), c.weapons.len(), c.game_cheats.len());
             log(&format!(
@@ -572,6 +812,32 @@ impl Cheats {
 
     fn call<const K: usize>(&self, rt: &Runtime, c: &mut Context, n: N, args: [Arg; K]) -> Reply {
         self.caller.call(rt, c, self.natives[n as usize], args)
+    }
+
+    /// Whether this game has every one of `natives`.
+    fn has(&self, natives: &[N]) -> bool {
+        natives.iter().all(|&n| self.natives[n as usize] != ABSENT)
+    }
+
+    /// The player `player` with their character as the game names it now;
+    /// None while they have none. The handle changes when the game builds
+    /// the character anew, and the natives do not check a stale one.
+    fn me(&mut self, rt: &Runtime, c: &mut Context, player: u32) -> Option<Me> {
+        self.rebuilt = false;
+        let char = self
+            .call(rt, c, N::PlayerChar, [Arg::Int(player), Arg::Slot(0)])
+            .slot(0);
+        (char != 0).then_some(Me { player, char })
+    }
+
+    /// `me`, asked for again if a model change has built the player a new
+    /// character since.
+    fn fresh(&mut self, rt: &Runtime, c: &mut Context, me: Me) -> Option<Me> {
+        if self.rebuilt {
+            self.me(rt, c, me.player)
+        } else {
+            Some(me)
+        }
     }
 
     /// The game time, when this is the first call of a new game frame.
@@ -585,7 +851,7 @@ impl Cheats {
             // vehicle being loaded belong to the game that was left.
             self.refresh_at = now;
             self.status = None;
-            self.spawn = None;
+            self.loading = None;
         }
         (before != Some(now)).then_some(now)
     }
@@ -597,21 +863,26 @@ impl Cheats {
         let Some(player) = player else {
             return;
         };
-        // Asked every frame: the handle changes when the game rebuilds the
-        // character, and the natives do not check a stale one.
-        let char = self
-            .call(rt, c, N::PlayerChar, [Arg::Int(player), Arg::Slot(0)])
-            .slot(0);
-        if char == 0 {
+        // Asked every frame, not kept.
+        let Some(me) = self.me(rt, c, player) else {
             return;
-        }
-        let me = Me { player, char };
+        };
         // Asked every frame, first: the game can change pack without
         // restarting (another pack's save, a new game from its menu), and
         // nothing of the old pack may be asked for after that. Not with the
         // refresh below: a save load sets the game's clock to the save's,
         // which can put the next refresh hours off.
-        let pack = self.call(rt, c, N::Pack, []).result;
+        let pack = {
+            // Not while a bullet hit on another thread has the pack word
+            // set, and none may set it while the game is asked: the menu
+            // would start over for a pack the game does not run.
+            let hits = hits();
+            if hits.inside == 0 {
+                self.call(rt, c, N::Pack, []).result
+            } else {
+                self.pack
+            }
+        };
         if pack != self.pack {
             self.use_pack(rt, pack);
         }
@@ -632,12 +903,23 @@ impl Cheats {
         if self.menu.is_on(Toggle::InfiniteAmmo) {
             self.fill_weapon(rt, c, me);
         }
-        if let Some(s) = self.spawn.take() {
-            self.spawn = self.load_and_spawn(rt, c, me, s, now);
+        if self.menu.is_on(Toggle::SuperJump) {
+            self.boost_jump(rt, c, me);
         }
+        if let Some(l) = self.loading.take() {
+            self.loading = self.load(rt, c, me, l, now);
+        }
+        let Some(me) = self.fresh(rt, c, me) else {
+            return;
+        };
         if let Some(a) = self.menu.update(buttons, now) {
             self.act(rt, c, me, a, now);
         }
+        let explosive = self.menu.is_on(Toggle::ExplosiveBullets);
+        EXPLOSIVE.store(explosive, Ordering::Relaxed);
+        let Some(me) = self.fresh(rt, c, me) else {
+            return;
+        };
         if self.menu.is_open() {
             self.draw(rt, c, me, now);
         }
@@ -670,6 +952,10 @@ impl Cheats {
                 self.switch(rt, c, me, t, on);
                 if on && t == Toggle::God {
                     self.heal(rt, c, me);
+                }
+                if t == Toggle::SuperJump {
+                    // Switched on in mid-air is no jump starting.
+                    self.in_air = true;
                 }
                 self.say(format!("{} {}", t.name(), on_or_off(on)), now);
             }
@@ -709,7 +995,19 @@ impl Cheats {
                 self.call(rt, c, N::ClearWanted, [int(me.player)]);
                 self.say("Wanted level cleared".into(), now);
             }
-            Action::Spawn(i) => self.start_spawn(rt, c, me, i, now),
+            Action::Spawn(i) => self.start_load(rt, c, me, Load::Vehicle(i), now),
+            Action::Model(Some(i)) => self.start_load(rt, c, me, Load::Player(i), now),
+            Action::Model(None) => {
+                // A model still loading for the player is wanted no more:
+                // it would replace this one as it arrives.
+                if let Some(l) = self.loading.take_if(|l| matches!(l.what, Load::Player(_))) {
+                    let (hash, _) = self.model(l.what);
+                    self.call(rt, c, N::ModelUnneeded, [int(hash)]);
+                }
+                self.set_model(rt, c, me, DEFAULT_MODEL, now);
+                self.say("Model: default".into(), now);
+            }
+            Action::Teleport => self.teleport(rt, c, me, now),
             Action::Colour { part, step } => match self.vehicle(rt, c, me) {
                 Some(car) => {
                     let mut cols = self.colours(rt, c, car);
@@ -768,8 +1066,9 @@ impl Cheats {
             Toggle::God => {
                 self.call(rt, c, N::PlayerInvincible, [int(me.player), flag]);
             }
-            // Nothing to switch: the tick fills the held weapon while on.
-            Toggle::InfiniteAmmo => {}
+            // Nothing to switch: the tick fills the held weapon while on,
+            // boosts a jump as it starts, and tells the bullet-hit wrapper.
+            Toggle::InfiniteAmmo | Toggle::SuperJump | Toggle::ExplosiveBullets => {}
             Toggle::NeverWanted => {
                 let cap = if on { NO_WANTED } else { menu::MAX_WANTED };
                 self.call(rt, c, N::SetMaxWanted, [int(cap)]);
@@ -863,59 +1162,143 @@ impl Cheats {
         [r.slot(0), r.slot(1)]
     }
 
-    /// Asks the game to load the vehicle's model; [`Cheats::tick`] spawns
-    /// it once loaded.
-    fn start_spawn(&mut self, rt: &Runtime, c: &mut Context, me: Me, vehicle: usize, now: u32) {
-        if self.spawn.is_some() {
-            return self.say("Still loading the last vehicle".into(), now);
-        }
-        // The new vehicle is made where the player is: not inside another.
+    /// One frame of super jump for a player on foot: a jump that has just
+    /// left the ground is sent up faster. Set once, in the air, as the game
+    /// may keep its own speed for a character on the ground.
+    fn boost_jump(&mut self, rt: &Runtime, c: &mut Context, me: Me) {
+        let (int, float, slot) = (Arg::Int, Arg::Float, Arg::Slot);
         if self.vehicle(rt, c, me).is_some() {
+            // As in the air, so that getting out is no jump starting.
+            self.in_air = true;
+            return;
+        }
+        let in_air = self.call(rt, c, N::CharInAir, [int(me.char)]).result != 0;
+        let was_in_air = std::mem::replace(&mut self.in_air, in_air);
+        let v = self.call(
+            rt,
+            c,
+            N::CharVelocity,
+            [int(me.char), slot(0), slot(0), slot(0)],
+        );
+        let v = [v.slot_f32(0), v.slot_f32(1), v.slot_f32(2)];
+        if let Some([x, y, up]) = super_jump(was_in_air, in_air, v) {
+            let to = [int(me.char), float(x), float(y), float(up)];
+            self.call(rt, c, N::SetCharVelocity, to);
+        }
+    }
+
+    /// Puts the player at the waypoint set on the game's map, on the
+    /// ground, in one frame.
+    fn teleport(&mut self, rt: &Runtime, c: &mut Context, me: Me, now: u32) {
+        let (int, float) = (Arg::Int, Arg::Float);
+        let Some(sprite) = self.config.waypoint_sprite else {
+            return;
+        };
+        let marker = self.call(rt, c, N::FirstMarker, [int(sprite)]).result;
+        if marker == 0 || self.call(rt, c, N::MarkerExists, [int(marker)]).result == 0 {
+            return self.say("No waypoint is set".into(), now);
+        }
+        let [position, copy_out] =
+            [N::MarkerPosition, N::CopyVectors].map(|n| self.natives[n as usize]);
+        let at = (self.caller).call_vectors(rt, c, position, copy_out, [int(marker), Arg::Vector]);
+        // A waypoint has no height of its own.
+        let [x, y, _] = at.vector(0);
+        let ground = [float(x), float(y), float(WAYPOINT_HEIGHT)];
+        self.call(rt, c, N::RequestCollision, ground);
+        // shortcut: ground far away is not loaded yet and the game then picks a fixed height, wait for the collision over some frames if players land in the air or under the map.
+        let to = [int(me.char), float(x), float(y), float(FIND_GROUND)];
+        self.call(rt, c, N::SetCharPosition, to);
+        self.say("Teleported to the waypoint".into(), now);
+    }
+
+    /// Gives the player the model with hash `hash`, which must be loaded;
+    /// [`DEFAULT_MODEL`] always is. They keep their place and their
+    /// vehicle.
+    fn set_model(&mut self, rt: &Runtime, c: &mut Context, me: Me, hash: u32, now: u32) {
+        self.call(
+            rt,
+            c,
+            N::SetPlayerModel,
+            [Arg::Int(me.player), Arg::Int(hash)],
+        );
+        // The game builds a new character for it, with a new handle and
+        // none of what the toggles set on the old one: those are due again.
+        self.rebuilt = true;
+        self.refresh_at = now;
+    }
+
+    /// The hash and the shown name of the model `what` is loaded for.
+    fn model(&self, what: Load) -> (u32, String) {
+        let (hashes, list, i) = match what {
+            Load::Vehicle(i) => (&self.vehicle_models, &self.config.vehicles, i),
+            Load::Player(i) => (&self.player_models, &self.config.models, i),
+        };
+        (hashes[i], list[i].name.clone())
+    }
+
+    /// Asks the game to load the model for `what`; [`Cheats::tick`] uses
+    /// it once loaded.
+    fn start_load(&mut self, rt: &Runtime, c: &mut Context, me: Me, what: Load, now: u32) {
+        if self.loading.is_some() {
+            return self.say("Still loading the last model".into(), now);
+        }
+        // A new vehicle is made where the player is: not inside another.
+        if matches!(what, Load::Vehicle(_)) && self.vehicle(rt, c, me).is_some() {
             return self.say(LEAVE_FIRST.into(), now);
         }
-        let v = &self.config.vehicles[vehicle];
-        let name = v.name.clone();
-        let hash = self.models[vehicle];
+        let (hash, name) = self.model(what);
         // A name from the file may be wrong for this game or this add-on
         // pack, and the load natives read through a model they do not find.
         if self.call(rt, c, N::ModelExists, [Arg::Int(hash)]).result == 0 {
             return self.say(format!("This game has no {name}"), now);
         }
         self.call(rt, c, N::RequestModel, [Arg::Int(hash)]);
-        self.spawn = Some(Spawn {
-            vehicle,
-            until: now.wrapping_add(SPAWN_TIMEOUT_MS),
+        self.loading = Some(Loading {
+            what,
+            until: now.wrapping_add(LOAD_TIMEOUT_MS),
         });
         self.say(format!("Loading {name}"), now);
     }
 
-    /// One frame of a spawn: still loading (asked again, as scripts do),
-    /// given up, or the vehicle made where the player stands, facing their
-    /// way, with the player in it.
-    fn load_and_spawn(
+    /// One frame of a load: still loading (asked again, as scripts do),
+    /// given up, or the model used for what it was loaded for and handed
+    /// back to the game.
+    fn load(
         &mut self,
         rt: &Runtime,
         c: &mut Context,
         me: Me,
-        s: Spawn,
+        l: Loading,
         now: u32,
-    ) -> Option<Spawn> {
-        let (int, float, slot) = (Arg::Int, Arg::Float, Arg::Slot);
-        let hash = self.models[s.vehicle];
-        let name = self.config.vehicles[s.vehicle].name.clone();
+    ) -> Option<Loading> {
+        let int = Arg::Int;
+        let (hash, name) = self.model(l.what);
         if self.call(rt, c, N::ModelLoaded, [int(hash)]).result == 0 {
-            if reached(now, s.until) {
+            if reached(now, l.until) {
                 self.call(rt, c, N::ModelUnneeded, [int(hash)]);
                 self.say(format!("Could not load {name}"), now);
                 return None;
             }
             self.call(rt, c, N::RequestModel, [int(hash)]);
-            return Some(s);
+            return Some(l);
         }
+        match l.what {
+            Load::Vehicle(_) => self.spawn(rt, c, me, hash, &name, now),
+            Load::Player(_) => {
+                self.set_model(rt, c, me, hash, now);
+                self.say(format!("Model: {name}"), now);
+            }
+        }
+        self.call(rt, c, N::ModelUnneeded, [int(hash)]);
+        None
+    }
+
+    /// Makes the vehicle `name`, whose model `hash` is loaded, where the
+    /// player stands, facing their way, with the player in it.
+    fn spawn(&mut self, rt: &Runtime, c: &mut Context, me: Me, hash: u32, name: &str, now: u32) {
+        let (int, float, slot) = (Arg::Int, Arg::Float, Arg::Slot);
         if self.vehicle(rt, c, me).is_some() {
-            self.call(rt, c, N::ModelUnneeded, [int(hash)]);
-            self.say(LEAVE_FIRST.into(), now);
-            return None;
+            return self.say(LEAVE_FIRST.into(), now);
         }
         let at = self.call(
             rt,
@@ -940,18 +1323,15 @@ impl Cheats {
                 int(SCRIPT_OWNED),
             ],
         );
-        self.call(rt, c, N::ModelUnneeded, [int(hash)]);
         let car = made.slot(0);
         if car == 0 {
-            self.say(format!("Could not spawn {name}"), now);
-            return None;
+            return self.say(format!("Could not spawn {name}"), now);
         }
         self.call(rt, c, N::SetVehicleHeading, [int(car), float(heading)]);
         self.call(rt, c, N::WarpIntoVehicle, [int(me.char), int(car)]);
         // The game may clean it up once the player leaves it.
         self.call(rt, c, N::VehicleUnneeded, [slot(car)]);
         self.say(format!("Spawned {name}"), now);
-        None
     }
 
     /// Draws the open menu with the game's box and text natives.
@@ -988,7 +1368,17 @@ impl Cheats {
         let game_cheats: Vec<(&str, Option<bool>)> = (self.config.game_cheats.iter())
             .map(|g| (g.name.as_str(), flag_on(rt, g)))
             .collect();
-        let rows = (self.menu).texts(&weapons, &vehicles, &colour_names, colours, &game_cheats);
+        let models: Vec<&str> = (self.config.models.iter())
+            .map(|m| m.name.as_str())
+            .collect();
+        let rows = (self.menu).texts(
+            &weapons,
+            &vehicles,
+            &colour_names,
+            colours,
+            &game_cheats,
+            &models,
+        );
         lines.extend(rows);
         if self.status.as_ref().is_some_and(|s| reached(now, s.1)) {
             self.status = None;
@@ -1117,6 +1507,18 @@ mod tests {
     const CHAR: u32 = 0x77;
     const CAR: u32 = 0x55;
     const FRAME_MS: u32 = 16;
+    /// The player's character after a model change.
+    const NEW_CHAR: u32 = 0x78;
+    /// The stand-in game's waypoint marker: its handle, its sprite number
+    /// in [`CONFIG`] and where it is.
+    const MARKER: u32 = 0x31;
+    const SPRITE: u32 = 5;
+    const WAYPOINT: [f32; 3] = [100.0, -200.0, 0.0];
+    /// Where a call record keeps its count of vector results, the out
+    /// pointer of the first and the first itself.
+    const VECTOR_COUNT: u32 = 0x0c;
+    const VECTOR_OUT: u32 = 0x10;
+    const VECTOR_TEMP: u32 = 0x20;
 
     #[derive(Default)]
     struct World {
@@ -1133,6 +1535,14 @@ mod tests {
         pack: u32,
         /// The game has no model of the name asked for.
         no_model: bool,
+        /// The handle of the map's waypoint marker; 0: none is set.
+        marker: u32,
+        /// The marker's handle is one the game no longer has.
+        marker_gone: bool,
+        in_air: bool,
+        velocity: [f32; 3],
+        /// The game has built the player a new character, [`NEW_CHAR`].
+        rebuilt: bool,
         calls: Vec<(usize, Vec<u32>)>,
     }
     static WORLD: Mutex<Option<World>> = Mutex::new(None);
@@ -1153,7 +1563,32 @@ mod tests {
         let answer = |v: bool| rt.mem.write_u32(rt.mem.read_u32(rec), v as u32);
         match ROLES[I].0 {
             N::GameTimer => out(0, w.time),
-            N::PlayerChar => out(1, if w.no_char { 0 } else { CHAR }),
+            N::PlayerChar if w.no_char => out(1, 0),
+            N::PlayerChar => out(1, if w.rebuilt { NEW_CHAR } else { CHAR }),
+            N::SetPlayerModel => w.rebuilt = true,
+            N::FirstMarker => rt.mem.write_u32(rt.mem.read_u32(rec), w.marker),
+            N::MarkerExists => answer(!w.marker_gone),
+            // A vector result, as the game's natives leave one: the out
+            // pointer and the vector in the record's tail, and a count.
+            N::MarkerPosition => {
+                rt.mem.write_u32(rec + VECTOR_OUT, args[1]);
+                for (i, v) in WAYPOINT.into_iter().enumerate() {
+                    rt.mem
+                        .write_u32(rec + VECTOR_TEMP + 4 * i as u32, v.to_bits());
+                }
+                rt.mem.write_u32(rec + VECTOR_COUNT, 1);
+            }
+            // The machine's step after a native: the vector goes out.
+            N::CopyVectors if rt.mem.read_u32(rec + VECTOR_COUNT) == 1 => {
+                let to = rt.mem.read_u32(rec + VECTOR_OUT);
+                for i in (0..3).map(|i| 4 * i) {
+                    let word = rt.mem.read_u32(rec + VECTOR_TEMP + i);
+                    rt.mem.write_u32(to + i, word);
+                }
+                rt.mem.write_u32(rec + VECTOR_COUNT, 0);
+            }
+            N::CharInAir => answer(w.in_air),
+            N::CharVelocity => (0..3).for_each(|i| out(1 + i, w.velocity[i].to_bits())),
             N::CurrentWeapon => out(1, w.weapon.0),
             N::MaxClip => out(2, w.weapon.1),
             N::ModelLoaded => answer(w.loaded),
@@ -1181,6 +1616,7 @@ mod tests {
     const CONFIG: &str = r#"
         text_key = "KEY"
         helmets = 3
+        waypoint_sprite = 5
         colours = [
             { name = "c0", rgb = [200, 0, 0] }, { name = "c1", rgb = [1, 1, 1] },
             { name = "c2", rgb = [2, 2, 2] }, { name = "c3", rgb = [3, 3, 3] },
@@ -1191,6 +1627,9 @@ mod tests {
         [[vehicles]]
         name = "Fast car"
         model = "fastcar"
+        [[models]]
+        name = "Other look"
+        model = "otherlook"
         [[weapons]]
         name = "Level 1"
         give = [{ weapon = 7, ammo = 200 }, { weapon = 12, ammo = 500 }]
@@ -1207,7 +1646,7 @@ mod tests {
         let lock = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         *world_lock() = Some(World::default());
         let mut rt = Runtime::new(xenon_rt::GuestMemory::new(1 << 16));
-        let fns = fakes!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52);
+        let fns = fakes!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63);
         let mut natives = [0; ROLES.len()];
         for (i, f) in fns.into_iter().enumerate() {
             natives[i] = FAKE + 4 * i as u32;
@@ -1374,14 +1813,14 @@ mod tests {
         press(&rt, &mut s, Toggle::God);
         open_at(&rt, &mut s, menu::Row::Spawn);
         frame(&rt, &mut s, A);
-        assert!(s.status.is_some() && s.spawn.is_some());
+        assert!(s.status.is_some() && s.loading.is_some());
         // A save load puts the game's clock back to the save's. God mode is
         // set again within a second on the new clock, not once it has caught
         // up with the old one; the old game's message and spawn are gone.
         world(|w| w.time = 0);
         let set_again = until_refresh(&rt, &mut s, N::PlayerInvincible);
         assert_eq!(set_again, [[PLAYER, 1]]);
-        assert!(s.status.is_none() && s.spawn.is_none());
+        assert!(s.status.is_none() && s.loading.is_none());
         // The clock wrapping round is not it going back: a message from
         // just before the wrap is still there just after it.
         world(|w| w.time = u32::MAX - FRAME_MS);
@@ -1567,7 +2006,7 @@ mod tests {
         // Neither load native is called: both read through a missing model.
         let loads = [N::RequestModel, N::ModelLoaded, N::CreateVehicle];
         assert!(calls.iter().all(|c| !loads.contains(&c.0)), "{calls:?}");
-        assert!(s.spawn.is_none());
+        assert!(s.loading.is_none());
         assert_eq!(s.status.as_ref().unwrap().0, "This game has no Fast car");
     }
 
@@ -1577,11 +2016,11 @@ mod tests {
         open_at(&rt, &mut s, menu::Row::Spawn);
         frame(&rt, &mut s, A);
         let mut unneeded = 0;
-        for _ in 0..(SPAWN_TIMEOUT_MS / FRAME_MS + 2) {
+        for _ in 0..(LOAD_TIMEOUT_MS / FRAME_MS + 2) {
             unneeded += only(&frame(&rt, &mut s, 0), N::ModelUnneeded).len();
         }
         assert_eq!(unneeded, 1);
-        assert!(s.spawn.is_none());
+        assert!(s.loading.is_none());
         assert!(s.status.as_ref().unwrap().0.starts_with("Could not load"));
     }
 
@@ -1674,7 +2113,7 @@ mod tests {
         let calls = frame(&rt, &mut s, A);
         let bike = config::model_hash("packbike");
         assert_eq!(only(&calls, N::RequestModel), [&[bike][..]]);
-        assert!(s.spawn.is_some(), "still loading");
+        assert!(s.loading.is_some(), "still loading");
         // The game changes pack with that spawn pending. On the very next
         // frame the old pack's model is asked for no more: the natives that
         // load one read through a model the game does not have.
@@ -1685,7 +2124,7 @@ mod tests {
         // Pack 1 has no file: the main file's rows alone, and the menu
         // starts over.
         assert_eq!((s.pack, offered(&s)), (1, [1, 1, 0]));
-        assert!(s.spawn.is_none() && !s.menu.is_open());
+        assert!(s.loading.is_none() && !s.menu.is_open());
         // Back to pack 2, then to the base game: the file is read again,
         // and nothing of it stays behind.
         run_pack(&rt, &mut s, 2);
@@ -1769,8 +2208,15 @@ mod tests {
         for (i, (n, _)) in ROLES.iter().enumerate() {
             assert_eq!(*n as usize, i, "{n:?}");
         }
+        assert_eq!(ROLES[REQUIRED].0, N::FirstMarker, "the first optional one");
         // The fullest menu: every optional row and every game cheat row.
-        let mut m = Menu::new(1, 1, true, 1).with_game_cheats(config::MAX_GAME_CHEATS);
+        let game_cheats: String = (0..config::MAX_GAME_CHEATS)
+            .map(|i| format!("[[game_cheats]]\nname = \"c{i}\"\nnumber = {i}\n"))
+            .collect();
+        let (rt, mut s, _l) = rig();
+        s.main = config::parse(&(CONFIG.to_string() + &game_cheats), &mut Vec::new());
+        s.use_pack(&rt, 0);
+        let mut m = s.menu;
         m.open();
         let tabs = m.tabs().len();
         let mut most_rows = 0;
@@ -1894,16 +2340,13 @@ mod tests {
         frame(&rt, &mut s, A);
         frame(&rt, &mut s, 0);
         assert!(only(&frame(&rt, &mut s, A), N::CreateVehicle).is_empty());
-        assert_eq!(
-            s.status.as_ref().unwrap().0,
-            "Still loading the last vehicle"
-        );
+        assert_eq!(s.status.as_ref().unwrap().0, "Still loading the last model");
         world(|w| w.loaded = true);
         let calls = frame(&rt, &mut s, 0);
         assert_eq!(only(&calls, N::CreateVehicle).len(), 1);
         assert_eq!(only(&calls, N::ModelUnneeded).len(), 1);
         assert!(only(&calls, N::WarpIntoVehicle).is_empty());
-        assert!(s.spawn.is_none());
+        assert!(s.loading.is_none());
     }
 
     #[test]
@@ -2106,5 +2549,339 @@ mod tests {
         world(|w| w.calls.clear());
         s.act(&rt, &mut c, ME, Action::Weather(Some(types)), 0);
         world(|w| assert!(w.calls.is_empty()));
+    }
+    /// Whether any tab of the menu has `row`.
+    fn has_row(s: &mut Cheats, row: Row) -> bool {
+        (0..s.menu.tabs().len()).any(|_| {
+            let has = s.menu.rows().contains(&row);
+            s.menu.update(RIGHT_SHOULDER, 0);
+            s.menu.update(0, 0);
+            has
+        })
+    }
+
+    #[test]
+    fn a_game_or_a_file_without_the_newer_cheats_has_no_rows_for_them() {
+        use Toggle::{ExplosiveBullets, SuperJump};
+        let (rt, mut s, _l) = rig();
+        s.menu.open();
+        let toggles = [Row::Toggle(SuperJump), Row::Toggle(ExplosiveBullets)];
+        for row in [Row::Teleport, Row::Model].into_iter().chain(toggles) {
+            assert!(has_row(&mut s, row), "{row:?}");
+        }
+        // The player's file names no waypoint sprite and no models.
+        let full = std::mem::replace(
+            &mut s.main,
+            config::parse("text_key = \"KEY\"", &mut Vec::new()),
+        );
+        s.use_pack(&rt, 0);
+        s.menu.open();
+        assert!(!has_row(&mut s, Row::Teleport) && !has_row(&mut s, Row::Model));
+        assert!(toggles.into_iter().all(|row| has_row(&mut s, row)));
+        // The hook file lacks one native of several a row needs.
+        s.main = full;
+        let all = s.natives;
+        for n in TELEPORT {
+            s.natives = all;
+            s.natives[n as usize] = ABSENT;
+            s.use_pack(&rt, 0);
+            s.menu.open();
+            assert!(!has_row(&mut s, Row::Teleport), "{n:?}");
+            assert!(has_row(&mut s, Row::Model));
+        }
+        // It lacks them all: the menu as it was before them, and working.
+        s.natives[REQUIRED..].fill(ABSENT);
+        s.use_pack(&rt, 0);
+        s.menu.open();
+        for row in [Row::Teleport, Row::Model].into_iter().chain(toggles) {
+            assert!(!has_row(&mut s, row), "{row:?}");
+        }
+        open_at(&rt, &mut s, Row::Money);
+        let calls = frame(&rt, &mut s, A);
+        assert_eq!(only(&calls, N::AddMoney), [&[PLAYER, 10_000][..]]);
+        assert!(!only(&frame(&rt, &mut s, 0), N::DrawRect).is_empty());
+    }
+
+    #[test]
+    fn teleport_puts_the_player_on_the_ground_at_the_waypoint() {
+        let (rt, mut s, _l) = rig();
+        open_at(&rt, &mut s, Row::Teleport);
+        let moves = [N::MarkerPosition, N::RequestCollision, N::SetCharPosition];
+        // No waypoint on the map: nobody moves, and the menu says so.
+        let calls = frame(&rt, &mut s, A);
+        assert_eq!(only(&calls, N::FirstMarker), [&[SPRITE][..]]);
+        assert!(calls.iter().all(|c| !moves.contains(&c.0)), "{calls:?}");
+        assert_eq!(s.status.take().unwrap().0, "No waypoint is set");
+        frame(&rt, &mut s, 0);
+        // Nor with a marker the game no longer has.
+        world(|w| (w.marker, w.marker_gone) = (MARKER, true));
+        let calls = frame(&rt, &mut s, A);
+        assert_eq!(only(&calls, N::MarkerExists), [&[MARKER][..]]);
+        assert!(calls.iter().all(|c| !moves.contains(&c.0)), "{calls:?}");
+        assert_eq!(s.status.take().unwrap().0, "No waypoint is set");
+        frame(&rt, &mut s, 0);
+        // A waypoint: collision is asked for there, and the player is put
+        // there at the height that makes the game find the ground.
+        world(|w| w.marker_gone = false);
+        let calls = frame(&rt, &mut s, A);
+        let [x, y, _] = WAYPOINT.map(f32::to_bits);
+        assert_eq!(only(&calls, N::MarkerPosition)[0][0], MARKER);
+        assert_eq!(
+            only(&calls, N::RequestCollision),
+            [&[x, y, WAYPOINT_HEIGHT.to_bits()][..]]
+        );
+        assert_eq!(
+            only(&calls, N::SetCharPosition),
+            [&[CHAR, x, y, FIND_GROUND.to_bits()][..]]
+        );
+        let order: Vec<N> = calls.iter().map(|c| c.0).collect();
+        let at = |n| order.iter().position(|&x| x == n).unwrap();
+        assert_eq!(at(N::CopyVectors), at(N::MarkerPosition) + 1);
+        assert!(at(N::RequestCollision) < at(N::SetCharPosition));
+        assert_eq!(s.status.as_ref().unwrap().0, "Teleported to the waypoint");
+    }
+
+    #[test]
+    fn a_jump_is_leaving_the_ground_going_up() {
+        let v = [1.0, 2.0, 3.0];
+        assert_eq!(super_jump(false, true, v), Some([1.0, 2.0, SUPER_JUMP_UP]));
+        assert_eq!(super_jump(true, true, v), None, "already in the air");
+        assert_eq!(super_jump(false, false, v), None, "on the ground");
+        let ledge = [1.0, 2.0, JUMP_MIN_UP];
+        assert_eq!(super_jump(false, true, ledge), None, "not fast enough up");
+        assert_eq!(super_jump(false, true, [0.0, 0.0, -5.0]), None, "falling");
+    }
+
+    #[test]
+    fn super_jump_boosts_a_jump_once_as_it_starts() {
+        let (rt, mut s, _l) = rig();
+        let set = |calls: &[(N, Vec<u32>)]| -> Vec<Vec<u32>> {
+            (only(calls, N::SetCharVelocity).iter())
+                .map(|a| a.to_vec())
+                .collect()
+        };
+        press(&rt, &mut s, Toggle::SuperJump);
+        assert!(set(&frame(&rt, &mut s, 0)).is_empty(), "on the ground");
+        world(|w| (w.in_air, w.velocity) = (true, [1.0, 2.0, 3.0]));
+        let calls = frame(&rt, &mut s, 0);
+        assert_eq!(only(&calls, N::CharInAir), [&[CHAR][..]]);
+        let boosted = [1.0, 2.0, SUPER_JUMP_UP].map(f32::to_bits);
+        assert_eq!(set(&calls), [[&[CHAR][..], &boosted[..]].concat()]);
+        assert!(set(&frame(&rt, &mut s, 0)).is_empty(), "once a jump");
+        // Landed, then off a ledge: no jump.
+        world(|w| w.in_air = false);
+        frame(&rt, &mut s, 0);
+        world(|w| (w.in_air, w.velocity) = (true, [1.0, 0.0, -0.5]));
+        assert!(set(&frame(&rt, &mut s, 0)).is_empty());
+        // In a vehicle that leaves the ground the player is not asked
+        // about, and getting out of it in the air is no jump either.
+        world(|w| w.in_air = false);
+        frame(&rt, &mut s, 0);
+        world(|w| (w.in_car, w.in_air, w.velocity) = (true, true, [0.0, 0.0, 3.0]));
+        let calls = frame(&rt, &mut s, 0);
+        assert!(only(&calls, N::CharInAir).is_empty() && set(&calls).is_empty());
+        world(|w| w.in_car = false);
+        assert!(set(&frame(&rt, &mut s, 0)).is_empty());
+        // Off: a jump is the game's own again.
+        world(|w| w.in_air = false);
+        press(&rt, &mut s, Toggle::SuperJump);
+        world(|w| w.in_air = true);
+        let calls = frame(&rt, &mut s, 0);
+        assert!(only(&calls, N::CharInAir).is_empty() && set(&calls).is_empty());
+    }
+
+    #[test]
+    fn model_row_gives_the_default_at_once_and_another_once_loaded() {
+        let (rt, mut s, _l) = rig();
+        let hash = config::model_hash("otherlook");
+        let loaders = [
+            N::ModelExists,
+            N::RequestModel,
+            N::ModelLoaded,
+            N::ModelUnneeded,
+        ];
+        open_at(&rt, &mut s, Row::Model);
+        // The game's own model is no model to load.
+        let calls = frame(&rt, &mut s, A);
+        assert_eq!(
+            only(&calls, N::SetPlayerModel),
+            [&[PLAYER, DEFAULT_MODEL][..]]
+        );
+        assert!(calls.iter().all(|c| !loaders.contains(&c.0)), "{calls:?}");
+        assert_eq!(s.status.as_ref().unwrap().0, "Model: default");
+        frame(&rt, &mut s, 0);
+        frame(&rt, &mut s, 0x0008);
+        frame(&rt, &mut s, 0);
+        // One the game lacks is asked about, and for nothing more.
+        world(|w| w.no_model = true);
+        let calls = frame(&rt, &mut s, A);
+        assert_eq!(only(&calls, N::ModelExists), [&[hash][..]]);
+        let after = [N::RequestModel, N::ModelLoaded, N::SetPlayerModel];
+        assert!(calls.iter().all(|c| !after.contains(&c.0)), "{calls:?}");
+        assert!(s.loading.is_none());
+        assert_eq!(s.status.as_ref().unwrap().0, "This game has no Other look");
+        frame(&rt, &mut s, 0);
+        // One it has is asked for, and given only once it has loaded.
+        world(|w| w.no_model = false);
+        let calls = frame(&rt, &mut s, A);
+        assert_eq!(only(&calls, N::RequestModel), [&[hash][..]]);
+        let calls = frame(&rt, &mut s, 0);
+        assert_eq!(only(&calls, N::RequestModel).len(), 1, "asked again");
+        assert!(only(&calls, N::SetPlayerModel).is_empty());
+        world(|w| w.loaded = true);
+        let calls = frame(&rt, &mut s, 0);
+        assert_eq!(only(&calls, N::SetPlayerModel), [&[PLAYER, hash][..]]);
+        assert_eq!(only(&calls, N::ModelUnneeded), [&[hash][..]]);
+        let order: Vec<N> = calls.iter().map(|c| c.0).collect();
+        let at = |n| order.iter().position(|&x| x == n).unwrap();
+        assert!(at(N::SetPlayerModel) < at(N::ModelUnneeded));
+        assert!(s.loading.is_none());
+        assert_eq!(s.status.as_ref().unwrap().0, "Model: Other look");
+        let calls = frame(&rt, &mut s, 0);
+        assert!(only(&calls, N::SetPlayerModel).is_empty(), "once");
+    }
+
+    #[test]
+    fn the_default_model_drops_one_still_loading() {
+        let (rt, mut s, _l) = rig();
+        let hash = config::model_hash("otherlook");
+        open_at(&rt, &mut s, Row::Model);
+        frame(&rt, &mut s, 0x0008);
+        frame(&rt, &mut s, 0);
+        frame(&rt, &mut s, A);
+        frame(&rt, &mut s, 0);
+        assert!(s.loading.is_some());
+        // Back to the default before the other has loaded.
+        frame(&rt, &mut s, 0x0004);
+        frame(&rt, &mut s, 0);
+        let calls = frame(&rt, &mut s, A);
+        assert_eq!(
+            only(&calls, N::SetPlayerModel),
+            [&[PLAYER, DEFAULT_MODEL][..]]
+        );
+        assert_eq!(only(&calls, N::ModelUnneeded), [&[hash][..]]);
+        assert!(s.loading.is_none());
+        // The other arrives too late to replace the last choice.
+        world(|w| w.loaded = true);
+        let calls = frame(&rt, &mut s, 0);
+        assert!(only(&calls, N::SetPlayerModel).is_empty(), "{calls:?}");
+        assert_eq!(s.status.as_ref().unwrap().0, "Model: default");
+    }
+
+    #[test]
+    fn a_model_change_leaves_no_stale_character_behind() {
+        let (rt, mut s, _l) = rig();
+        press(&rt, &mut s, Toggle::FastRun);
+        open_at(&rt, &mut s, Row::Model);
+        frame(&rt, &mut s, 0x0008);
+        frame(&rt, &mut s, 0);
+        frame(&rt, &mut s, A);
+        frame(&rt, &mut s, 0);
+        open_at(&rt, &mut s, Row::Heal);
+        assert!(s.loading.is_some());
+        // The model arrives in the frame the player asks for health: the
+        // game has built a new character by then, and that one gets it.
+        world(|w| w.loaded = true);
+        let calls = frame(&rt, &mut s, A);
+        assert_eq!(only(&calls, N::SetPlayerModel).len(), 1);
+        assert_eq!(only(&calls, N::SetHealth), [&[NEW_CHAR, FULL_HEALTH][..]]);
+        // The new character runs at the game's own speed: fast run is set
+        // again on the next frame, not up to a second later.
+        let calls = frame(&rt, &mut s, 0);
+        assert_eq!(
+            only(&calls, N::RunSpeed),
+            [&[NEW_CHAR, FAST_RUN.to_bits()][..]]
+        );
+    }
+
+    /// The stand-in game's pack word and explosive bullets flag, where its
+    /// bullet-hit function notes what it read of them, and the pack whose
+    /// bullets may explode.
+    const PACK_AT: u32 = 0xf010;
+    const FLAG_AT: u32 = 0xf020;
+    const SEEN: u32 = 0xf030;
+    const PACK: u32 = 2;
+    /// The game's bullet-hit function: notes the pack and flag it reads.
+    fn game_hit(rt: &Runtime, _: &mut Context) {
+        rt.mem.write_u32(SEEN, rt.mem.read_u32(PACK_AT));
+        rt.mem.write_u8(SEEN + 4, rt.mem.read_u8(FLAG_AT));
+    }
+
+    #[test]
+    fn explosive_bullets_set_the_games_checks_for_each_hit_alone() {
+        let _ = BULLET_HIT.set(game_hit);
+        let _ = BULLETS.set(Bullets {
+            pack_at: PACK_AT,
+            pack: PACK,
+            flag_at: FLAG_AT,
+        });
+        let (rt, mut s, _l) = rig();
+        // A bullet hits: what the game read meanwhile, and what is there
+        // afterwards.
+        let hit = |rt: &Runtime| {
+            bullet_hit(rt, &mut Context::new());
+            let m = &rt.mem;
+            let seen = (m.read_u32(SEEN), m.read_u8(SEEN + 4));
+            (seen, (m.read_u32(PACK_AT), m.read_u8(FLAG_AT)))
+        };
+        frame(&rt, &mut s, 0);
+        assert_eq!(hit(&rt), ((0, 0), (0, 0)), "off: the game's own");
+        press(&rt, &mut s, Toggle::ExplosiveBullets);
+        assert_eq!(hit(&rt), ((PACK, 1), (0, 0)), "on, and put back");
+        // What the game itself has there comes back as it was.
+        rt.mem.write_u32(PACK_AT, 1);
+        rt.mem.write_u8(FLAG_AT, 7);
+        assert_eq!(hit(&rt), ((PACK, 1), (1, 7)));
+        // The menu starting over (another pack) switches the toggle off.
+        run_pack(&rt, &mut s, 1);
+        assert_eq!(hit(&rt), ((1, 7), (1, 7)));
+        // Two hits on two threads overlap: the first one out leaves the
+        // other its checks, and the last one out puts back the game's own,
+        // not what the first one set.
+        let b = BULLETS.get().unwrap();
+        let now = |rt: &Runtime| (rt.mem.read_u32(PACK_AT), rt.mem.read_u8(FLAG_AT));
+        hit_starts(&rt.mem, b);
+        hit_starts(&rt.mem, b);
+        hit_ends(&rt.mem, b);
+        assert_eq!(now(&rt), (PACK, 1));
+        // Meanwhile the menu does not ask the game its pack: the answer
+        // may be the number set here, and the menu would start over.
+        world(|w| w.pack = PACK);
+        frame(&rt, &mut s, 0);
+        assert_eq!(s.pack, 1);
+        hit_ends(&rt.mem, b);
+        assert_eq!(now(&rt), (1, 7));
+        frame(&rt, &mut s, 0);
+        assert_eq!(s.pack, PACK, "asked again after the hit");
+    }
+
+    #[test]
+    fn bullet_hit_is_wrapped_only_with_all_it_needs() {
+        /// Where the stand-in game's bullet-hit function is.
+        const HIT: u32 = FAKE - 0x100;
+        const DATA: Option<[u32; 2]> = Some([PACK_AT, FLAG_AT]);
+        let (mut rt, _s, _l) = rig();
+        rt.register(HIT, game_hit);
+        let end = rt.mem.len() as u32;
+        // The pack a hit reads with the toggle on: the menu's when wrapped.
+        let seen = |rt: &Runtime| {
+            EXPLOSIVE.store(true, Ordering::Relaxed);
+            rt.call(&mut Context::new(), HIT);
+            EXPLOSIVE.store(false, Ordering::Relaxed);
+            rt.mem.read_u32(SEEN)
+        };
+        // No wrapper for a game without the hook file's data, a file
+        // without the pack, a build without the function, or data outside
+        // the game's memory (the pack word's last byte too).
+        assert!(!wrap_bullet_hit(&mut rt, HIT, Some(PACK), None));
+        assert!(!wrap_bullet_hit(&mut rt, HIT, None, DATA));
+        assert!(!wrap_bullet_hit(&mut rt, ABSENT, Some(PACK), DATA));
+        let past = Some([end - 3, FLAG_AT]);
+        assert!(!wrap_bullet_hit(&mut rt, HIT, Some(PACK), past));
+        let past = Some([PACK_AT, end]);
+        assert!(!wrap_bullet_hit(&mut rt, HIT, Some(PACK), past));
+        assert_eq!(seen(&rt), 0, "the game's function alone");
+        assert!(wrap_bullet_hit(&mut rt, HIT, Some(PACK), DATA));
+        assert_eq!(seen(&rt), PACK);
     }
 }

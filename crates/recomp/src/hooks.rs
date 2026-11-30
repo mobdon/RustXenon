@@ -16,6 +16,10 @@ pub struct Hooks {
     /// Role name to guest function address.
     #[serde(default)]
     pub hooks: BTreeMap<String, u32>,
+    /// Role name to the guest address of a piece of the game's data. Unlike
+    /// `hooks`, these are not function starts.
+    #[serde(default)]
+    pub data: BTreeMap<String, u32>,
     #[serde(default)]
     pub functions: Functions,
     #[serde(default)]
