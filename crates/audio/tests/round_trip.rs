@@ -134,6 +134,29 @@ fn ffmpeg_xma2_hand_built_silence() {
 }
 
 #[test]
+fn ffmpeg_wmapro_decodes_xma_frames_one_at_a_time() {
+    let Some(ff) = ffmpeg() else { return };
+    for ch in [1u16, 2] {
+        let mut d = Decoder::xma_frames(&ff, SAMPLE_RATE, ch).unwrap();
+        let silence = xma::silent_frame(ch);
+        for seq in 0..20u8 {
+            let mut pcm = Vec::new();
+            let p = xma::frame_packet(&silence, seq).unwrap();
+            d.decode(&p, &mut pcm).unwrap();
+            // The first frame's output is dropped; each later one comes out
+            // as it goes in.
+            let want = if seq == 0 {
+                0
+            } else {
+                xma::FRAME_SAMPLES * ch as usize
+            };
+            assert_eq!(pcm.len(), want, "{ch} channels, packet {seq}");
+            assert!(pcm.iter().all(|&v| v == 0.0));
+        }
+    }
+}
+
+#[test]
 fn ffmpeg_channel_mismatch_is_an_error() {
     let Some(ff) = ffmpeg() else { return };
     // Mono stream data, opened as stereo: FFmpeg decodes one channel, and

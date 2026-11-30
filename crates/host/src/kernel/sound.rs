@@ -34,15 +34,66 @@ fn ffmpeg() -> Option<&'static Ffmpeg> {
     .as_ref()
 }
 
-/// One context's decoder and what it decoded but could not write yet.
+/// Most frames one round decodes for a context, so a loop that keeps no
+/// samples cannot hold the round for ever.
+const ROUND_FRAMES: usize = 64;
+
+/// One context's decoder, where it reads, and what it decoded but could not
+/// write yet.
 #[derive(Default)]
 struct Ctx {
     dec: Option<Decoder<'static>>,
     format: (u32, u16),
     stream: xma::Stream,
-    /// The read offset this module last wrote; another value means the
-    /// title moved it (a new sound or a seek).
-    expect: Option<u32>,
+    cursor: xma::Cursor,
+    /// Sequence number of the next packet fed to `dec`.
+    seq: u8,
+    /// The current buffer and read offset this module last wrote; other
+    /// values mean the title moved them (a new sound or a seek).
+    expect: Option<(u32, u32)>,
+}
+
+impl Ctx {
+    /// Decodes one frame into 512 samples per channel, interleaved. A new
+    /// decoder is first fed a silent frame: FFmpeg drops the output of the
+    /// first frame it decodes, and after a clear the console's decoder
+    /// overlaps the first frame with silence. A frame FFmpeg cuts short or
+    /// cannot decode is padded with silence at its start, so later frames
+    /// keep their place.
+    fn frame(&mut self, ff: &'static Ffmpeg, a: u32, frame: &xma::Bits) -> Vec<f32> {
+        let (rate, channels) = self.format;
+        if self.dec.is_none() {
+            self.dec = Decoder::xma_frames(ff, rate, channels)
+                .map_err(|e| error(a, &e))
+                .ok();
+            self.feed(a, &xma::silent_frame(channels));
+        }
+        let o = self.feed(a, frame);
+        let want = xma::FRAME_SAMPLES * channels as usize;
+        let mut padded = vec![0.0; want.saturating_sub(o.len())];
+        padded.extend_from_slice(&o[..o.len().min(want)]);
+        padded
+    }
+
+    fn feed(&mut self, a: u32, frame: &xma::Bits) -> Vec<f32> {
+        let mut o = Vec::new();
+        let Some(d) = self.dec.as_mut() else {
+            return o;
+        };
+        let Some(p) = xma::frame_packet(frame, self.seq) else {
+            error(
+                a,
+                &format!("a frame of {} bits does not fit a packet", frame.len()),
+            );
+            return o;
+        };
+        self.seq = self.seq.wrapping_add(1);
+        if let Err(e) = d.decode(&p, &mut o) {
+            error(a, &e);
+        }
+        DECODED.fetch_add(o.len() as u64, Ordering::Relaxed);
+        o
+    }
 }
 
 static CTXS: Mutex<Option<HashMap<u32, Ctx>>> = Mutex::new(None);
@@ -63,9 +114,10 @@ fn error(ctx: u32, e: &dyn std::fmt::Display) {
     }
 }
 
-/// One decoder round for the context at `a`: feeds its input packets and
-/// fills its output ring as far as the title has read it. Returns false
-/// when no FFmpeg is loaded (the caller writes silence instead).
+/// One decoder round for the context at `a`: decodes its input frame by
+/// frame, as the hardware plays it (loops, start and loop skips), and fills
+/// its output ring as far as the title has read it. Returns false when no
+/// FFmpeg is loaded (the caller writes silence instead).
 pub fn decode(rt: &Runtime, a: u32) -> bool {
     let Some(ff) = ffmpeg() else {
         return false;
@@ -73,85 +125,75 @@ pub fn decode(rt: &Runtime, a: u32) -> bool {
     let c = xma::Context(std::array::from_fn(|i| rt.mem.read_u32(a + 4 * i as u32)));
     let mut all = CTXS.lock().unwrap();
     let s = all.get_or_insert_with(HashMap::new).entry(a).or_default();
-    let off = c.read_offset();
     let format = (c.rate(), c.channels());
-    if s.expect != Some(off) || s.format != format {
+    if s.format != format {
         *s = Ctx {
             format,
             ..Ctx::default()
         };
     }
+    let mut skip_used = false;
+    if s.expect != Some((c.current(), c.read_offset())) {
+        // The console's decoder keeps its state across a new start; what it
+        // decoded for the old position is not written.
+        s.cursor = xma::Cursor::new(c.current(), c.read_offset(), c.start_skip());
+        s.stream = xma::Stream::default();
+        skip_used = c.start_skip() != 0;
+    }
     let blocks = c.blocks();
     let (mut space, mut wr) = (c.out_space(), c.write_offset());
     let out = super::gpu::gpu_to_cpu(c.output_ptr());
-    let (mut cur, mut packet, mut consumed, mut moved) = (c.current(), off >> 14, 0u32, false);
-    let mut buf = vec![0u8; xma::PACKET_BYTES];
-    while space > 0 {
-        if let Some(b) = s.stream.block() {
-            rt.mem.write_bytes(out + 256 * wr, &b);
+    let mut loops = c.loop_count();
+    let packet = |buf: u32, i: u32| {
+        let mut p = [0u8; xma::PACKET_BYTES];
+        let at = super::gpu::gpu_to_cpu(c.input_ptr(buf)) + i * xma::PACKET_BYTES as u32;
+        rt.mem.read_bytes(at, &mut p);
+        p
+    };
+    let ch = format.1 as usize;
+    for frames in 0..=ROUND_FRAMES {
+        while space > 0 {
+            let Some(b) = s.stream.block() else {
+                break;
+            };
+            rt.mem.write_bytes(out + xma::BLOCK_BYTES as u32 * wr, &b);
             wr = (wr + 1) % blocks;
             space -= 1;
-            continue;
         }
-        if !c.input_valid(cur) || consumed >> cur & 1 != 0 {
-            // Input ran dry. FFmpeg holds about 8 frames back, so flush
-            // them now or the end of a sound never plays.
-            // shortcut: a stream refilled late restarts its decoder and
-            // loses a frame that spans the gap; keep the decoder across
-            // short gaps if that is heard.
-            if let Some(mut d) = s.dec.take() {
-                let mut o = Vec::new();
-                if let Err(e) = d.finish(&mut o) {
-                    error(a, &e);
-                }
-                DECODED.fetch_add(o.len() as u64, Ordering::Relaxed);
-                s.stream.push(&o);
-                s.stream.pad();
-                continue;
-            }
+        if space == 0 || frames == ROUND_FRAMES {
             break;
         }
-        moved = true;
-        if packet >= c.packets(cur) {
-            consumed |= 1 << cur;
-            cur ^= 1;
-            packet = 0;
-            continue;
-        }
-        let src = super::gpu::gpu_to_cpu(c.input_ptr(cur)) + (xma::PACKET_BYTES as u32) * packet;
-        rt.mem.read_bytes(src, &mut buf);
-        if s.dec.is_none() {
-            s.dec = Decoder::xma2(ff, format.0, format.1)
-                .map_err(|e| error(a, &e))
-                .ok();
-        }
-        let dec = s.dec.as_mut();
-        s.stream.feed(&buf, |p, o| {
-            if let Some(d) = dec {
-                if let Err(e) = d.decode(p, o) {
-                    error(a, &e);
-                }
-            }
-            DECODED.fetch_add(o.len() as u64, Ordering::Relaxed);
-        });
-        packet += 1;
+        let next = s.cursor.next(&c, &mut loops, packet);
+        s.stream.mark(s.cursor.ended);
+        let Some(n) = next else {
+            break;
+        };
+        let pcm = s.frame(ff, a, &n.frame);
+        s.stream.push(&pcm[n.keep.start * ch..n.keep.end * ch]);
     }
+    // A buffer's valid bit clears once all its output is in the ring.
+    let done = s.stream.taken_buffers();
+    s.cursor.release(done);
     // Write back only the fields this round changed: the title sets the
     // other buffer's valid bit and pointer while the decoder runs.
-    let new_off = if moved { packet << 14 } else { off };
-    s.expect = Some(new_off);
-    if new_off != off {
+    let (cur, off) = (s.cursor.buf, s.cursor.off);
+    s.expect = Some((cur, off));
+    if off != c.read_offset() {
         let w2 = rt.mem.read_u32(a + 8);
-        rt.mem.write_u32(a + 8, w2 & !0x03FF_FFFF | new_off);
+        rt.mem.write_u32(a + 8, w2 & !0x03FF_FFFF | off);
     }
     if cur != c.current() {
         let w4 = rt.mem.read_u32(a + 16);
         rt.mem.write_u32(a + 16, w4 & !(1 << 31) | cur << 31);
     }
-    if consumed != 0 || wr != c.write_offset() {
+    if skip_used {
+        let w1 = rt.mem.read_u32(a + 4);
+        rt.mem.write_u32(a + 4, w1 & !xma::START_SKIP_MASK);
+    }
+    if done != 0 || wr != c.write_offset() || loops != c.loop_count() {
         let w0 = rt.mem.read_u32(a);
-        rt.mem
-            .write_u32(a, (w0 & !(consumed << 20) & !(31 << 27)) | wr << 27);
+        let kept = w0 & !(done << 20) & !(31 << 27) & !(0xff << 12);
+        rt.mem.write_u32(a, kept | wr << 27 | loops << 12);
     }
     true
 }

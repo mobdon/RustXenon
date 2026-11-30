@@ -249,6 +249,18 @@ impl<'a> Decoder<'a> {
         channels: u16,
         extradata: &[u8],
     ) -> Result<Self, Error> {
+        Self::open_with(ff, codec, sample_rate, channels, extradata, &[])
+    }
+
+    /// As [`Decoder::open`], with integer AVOptions set just before it opens.
+    fn open_with(
+        ff: &'a Ffmpeg,
+        codec: &str,
+        sample_rate: u32,
+        channels: u16,
+        extradata: &[u8],
+        ints: &[(&str, i64)],
+    ) -> Result<Self, Error> {
         let name = CString::new(codec).map_err(|_| Error::NoDecoder(codec.into()))?;
         if !(1..=8).contains(&channels) {
             return Err(Error::Call("open: 1 to 8 channels supported", -22));
@@ -303,6 +315,9 @@ impl<'a> Decoder<'a> {
             if (ff.av_opt_set)(d.ctx, key.as_ptr(), val.as_ptr(), 0) < 0 {
                 d.opt_int("ac", channels as i64)?; // FFmpeg before 5.1
             }
+            for &(k, v) in ints {
+                d.opt_int(k, v)?;
+            }
             let r = (ff.avcodec_open2)(d.ctx, dec, std::ptr::null_mut());
             if r < 0 {
                 return Err(Error::Call("avcodec_open2", r));
@@ -319,6 +334,22 @@ impl<'a> Decoder<'a> {
             sample_rate,
             channels,
             &crate::xma::xma2_extradata(channels),
+        )
+    }
+
+    /// FFmpeg's plain WMA Pro decoder set up for one XMA stream of 1 or 2
+    /// channels, to be fed one frame per packet ([`crate::xma::frame_packet`]).
+    /// Unlike the "xma2" decoder it holds no frames back, so each frame's
+    /// 512 samples come out as it goes in; like it, it drops the output of
+    /// the first frame it decodes.
+    pub fn xma_frames(ff: &'a Ffmpeg, sample_rate: u32, channels: u16) -> Result<Self, Error> {
+        Self::open_with(
+            ff,
+            "wmapro",
+            sample_rate,
+            channels,
+            &crate::xma::wmapro_extradata(channels),
+            &[("block_align", crate::xma::PACKET_BYTES as i64)],
         )
     }
 
