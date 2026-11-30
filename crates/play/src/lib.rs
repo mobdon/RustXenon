@@ -151,12 +151,18 @@ pub fn discover(home: &Path) -> Vec<Game> {
 /// The mods folder under home.
 pub const MODS_DIR: &str = "mods";
 
+/// A file of this name in a mod's folder switches the mod off. Games read
+/// it too (`MOD_OFF` in crates/host's cheat menu).
+pub const MOD_OFF: &str = "disabled";
+
 /// One entry of the mods folder.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Mod {
     pub name: String,
     /// A folder; else a file, such as an archive not unpacked yet.
     pub folder: bool,
+    /// A folder without the [`MOD_OFF`] file: games that know it load it.
+    pub on: bool,
 }
 
 /// The entries of `<home>/mods` by name, making the folder first so the
@@ -166,13 +172,31 @@ pub fn mods(home: &Path) -> std::io::Result<Vec<Mod>> {
     std::fs::create_dir_all(&dir)?;
     let mut out: Vec<Mod> = std::fs::read_dir(&dir)?
         .flatten()
-        .map(|e| Mod {
-            name: e.file_name().to_string_lossy().into_owned(),
-            folder: e.file_type().is_ok_and(|t| t.is_dir()),
+        .map(|e| {
+            let folder = e.file_type().is_ok_and(|t| t.is_dir());
+            Mod {
+                name: e.file_name().to_string_lossy().into_owned(),
+                folder,
+                on: folder && !e.path().join(MOD_OFF).exists(),
+            }
         })
         .collect();
     out.sort_by_cached_key(|m| (m.name.to_lowercase(), m.name.clone()));
     Ok(out)
+}
+
+/// Switches the mod folder `name` on or off by removing or making its
+/// [`MOD_OFF`] file.
+pub fn set_mod_on(home: &Path, name: &str, on: bool) -> std::io::Result<()> {
+    let off = home.join(MODS_DIR).join(name).join(MOD_OFF);
+    if on {
+        match std::fs::remove_file(&off) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    } else {
+        std::fs::write(&off, b"")
+    }
 }
 
 /// A path compared loosely: separators, a trailing separator and letter case
@@ -506,15 +530,24 @@ pub(crate) mod tests {
         assert!(home.join(MODS_DIR).is_dir(), "made when missing");
         std::fs::create_dir(home.join(MODS_DIR).join("alpha")).unwrap();
         std::fs::write(home.join(MODS_DIR).join("Beta.zip"), b"").unwrap();
-        let m = |name: &str, folder| Mod {
+        let m = |name: &str, folder, on| Mod {
             name: name.into(),
             folder,
+            on,
         };
         // By name with case ignored: byte order would put "Beta.zip" first.
         assert_eq!(
             mods(&home).unwrap(),
-            [m("alpha", true), m("Beta.zip", false)]
+            [m("alpha", true, true), m("Beta.zip", false, false)]
         );
+        // Switched off and on again; on twice is fine.
+        set_mod_on(&home, "alpha", false).unwrap();
+        assert_eq!(mods(&home).unwrap()[0], m("alpha", true, false));
+        set_mod_on(&home, "alpha", true).unwrap();
+        set_mod_on(&home, "alpha", true).unwrap();
+        assert_eq!(mods(&home).unwrap()[0], m("alpha", true, true));
+        // A mod that is gone says so.
+        assert!(set_mod_on(&home, "gone", false).is_err());
         // A file where the folder goes: says why, makes nothing.
         let home = temp("mods-file");
         std::fs::write(home.join(MODS_DIR), b"").unwrap();

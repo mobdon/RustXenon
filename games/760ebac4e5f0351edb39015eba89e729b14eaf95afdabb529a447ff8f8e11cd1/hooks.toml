@@ -15,6 +15,68 @@ frame_counts = 0x82a46d70
 script_player_char = 0x825b6c38
 # Script native: whether a character is in any vehicle (handle -> flag).
 script_in_vehicle = 0x825c2528
+# Script natives the cheat menu mod calls or wraps (crates/host/src/cheats).
+# Runs from every script while it waits: the menu's once-a-frame tick.
+script_wait = 0x82843908
+# Game time in ms (out value).
+script_game_timer = 0x825d50c0
+# Adds money to a player (player, amount).
+script_add_money = 0x825b4620
+# Makes a player take no damage (player, flag).
+script_player_invincible = 0x825b5e80
+# Sets a character's health (character, value).
+script_set_health = 0x825c3230
+# Adds armour to a character (character, amount).
+script_add_armour = 0x825c37d8
+# Clears a player's wanted level (player).
+script_clear_wanted = 0x825b49e8
+# Gives a character a weapon (character, weapon type, ammunition, flag).
+script_give_weapon = 0x825814b8
+# The weapon a character holds (character, out weapon type).
+script_current_weapon = 0x82581cb8
+# A weapon's clip size (character, weapon type, out size).
+script_max_clip = 0x82581d38
+# Sets the rounds in a weapon's clip (character, weapon type, rounds).
+script_set_clip = 0x82581888
+# Sets a weapon's ammunition (character, weapon type, rounds).
+script_set_ammo = 0x825814a0
+# Asks for a model to be loaded, whether it is, and lets it go (model hash).
+script_request_model = 0x82586a30
+script_model_loaded = 0x82586aa0
+script_model_unneeded = 0x82586ae0
+# A character's position (character, out x, out y, out z) and heading
+# (character, out degrees).
+script_char_position = 0x825cda98
+script_char_heading = 0x825cdb10
+# Makes a vehicle (model hash, x, y, z, out handle, flag).
+script_create_vehicle = 0x8259ee78
+# Turns a vehicle (handle, degrees).
+script_set_vehicle_heading = 0x82598bf8
+# Puts a character in a vehicle's driving seat (character, vehicle).
+script_warp_into_vehicle = 0x825c3848
+# Hands a script-made vehicle back to the game (pointer to its handle).
+script_vehicle_unneeded = 0x8259ef70
+# The vehicle a character is in (character, out handle).
+script_vehicle_of_char = 0x825ce2c0
+# A vehicle's two colours: read (vehicle, out, out) and set (vehicle, a, b).
+script_vehicle_colours = 0x8259f3d0
+script_set_vehicle_colours = 0x82599250
+# Repairs a vehicle (vehicle).
+script_repair_vehicle = 0x8259c3a8
+# Draws a filled box (centre x, y, width, height, red, green, blue, alpha).
+script_draw_rect = 0x8247bd88
+# Size (x, y) and colour (red, green, blue, alpha) of the next text drawn.
+script_text_scale = 0x825daa88
+script_text_colour = 0x825dbbc0
+# Draws text holding one literal string (x, y, text key, string).
+script_text_literal = 0x825dc968
+# Hashes a string (string -> hash).
+script_hash_key = 0x825d5440
+# Pins the look of a character's motorbike helmet (character, index).
+script_helmet_look = 0x825c8ab8
+# Takes a player's helmet off (player, at once) and puts one on (player).
+script_remove_helmet = 0x825b6020
+script_give_helmet = 0x825b5fd0
 
 # The final composite blends in a blur by depth; its c211 sets the ramp
 # from near to far. All zero leaves far scenery sharp.

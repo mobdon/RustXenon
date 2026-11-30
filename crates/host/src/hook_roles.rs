@@ -45,6 +45,12 @@ fn roles_in<const N: usize>(text: &str, sha256: &str, names: [&str; N]) -> Optio
     Some(addrs)
 }
 
+/// The addresses of the roles `names` in the hook file baked in for the
+/// executable `sha256`, when it names them all.
+pub(crate) fn roles<const N: usize>(sha256: &str, names: [&str; N]) -> Option<[u32; N]> {
+    hook_file(sha256).and_then(|t| roles_in(t, sha256, names))
+}
+
 /// Wraps the functions at the roles `names` with `wraps`, in the same
 /// order, when this game's hook file names them all. `what` names the
 /// feature in the log. Call before [`Runtime::share`], after the game's
@@ -56,14 +62,19 @@ pub(crate) fn wrap_roles<const N: usize>(
     wraps: [Wrap; N],
     what: &str,
 ) {
-    if let Some(addrs) = hook_file(sha256).and_then(|t| roles_in(t, sha256, names)) {
+    if let Some(addrs) = roles(sha256, names) {
         wrap(rt, addrs, wraps, what);
     }
 }
 
 /// Wraps the functions at `addrs` with `wraps`, or none of them when the
 /// build lacks any: a hook with an empty original slot would panic.
-fn wrap<const N: usize>(rt: &mut Runtime, addrs: [u32; N], wraps: [Wrap; N], what: &str) {
+pub(crate) fn wrap<const N: usize>(
+    rt: &mut Runtime,
+    addrs: [u32; N],
+    wraps: [Wrap; N],
+    what: &str,
+) {
     let originals = addrs.map(|a| rt.function(a));
     if originals.iter().any(Option::is_none) {
         crate::log(&format!(

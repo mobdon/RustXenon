@@ -8,11 +8,13 @@
 //! A generated game crate calls [`run`] with the SHA-256 it was built from
 //! and the register functions of its code crates.
 
+pub mod cheats;
 pub mod cpu_profile;
 pub mod frame_wait;
 pub mod heap;
 mod hook_roles;
 pub mod kernel;
+mod natives;
 pub mod pipeline_dirs;
 pub mod settings;
 pub mod vehicle;
@@ -778,6 +780,8 @@ pub fn run(sha256: &str, regs: &[fn(&mut Runtime)]) -> ExitCode {
     // Not bytes_mut: with guarded memory most of the range is inaccessible.
     mem.write_bytes(image.base, &image.data);
     let mut rt = Runtime::new(mem);
+    // The only mode so far; a lobby setting will be read here.
+    let net = kernel::net::NetMode::Offline;
     for r in regs {
         r(&mut rt);
     }
@@ -789,13 +793,13 @@ pub fn run(sha256: &str, regs: &[fn(&mut Runtime)]) -> ExitCode {
             game_dir: game.into(),
             data_dir: data,
             update_dir: arg_or("--update", &conf.update).map(PathBuf::from),
-            // The only mode so far; a lobby setting will be read here.
-            net: kernel::net::NetMode::Offline,
+            net,
         },
     );
     // After the kernel: the hook needs the thunk range.
     install_trace(&mut rt);
     vehicle::install(&mut rt, sha256);
+    cheats::install(&mut rt, sha256, &home, net);
     frame_wait::install(&mut rt, sha256);
     let rt = rt.share();
     set_runtime(rt.clone());

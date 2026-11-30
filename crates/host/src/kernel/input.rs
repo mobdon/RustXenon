@@ -123,12 +123,23 @@ pub fn buttons_at(s: &Script, ms: u64) -> Option<u16> {
     }
 }
 
-fn now() -> Option<Pad> {
+/// The pad as the player holds it now, or None when unplugged.
+fn held() -> Option<Pad> {
     let s = script();
     if let (Script::Live, Some(w)) = (s, WINDOW.get()) {
         return Some(w.pad());
     }
     buttons_at(s, crate::ms() as u64).map(scripted_pad)
+}
+
+/// The pad the game sees: [`held`] less what the cheat menu takes.
+fn now() -> Option<Pad> {
+    held().map(crate::cheats::game_pad)
+}
+
+/// The buttons the player holds, for the cheat menu.
+pub fn held_buttons() -> u16 {
+    held().map_or(0, |p| p.buttons)
 }
 
 /// The pad a script's bits stand for: its buttons, and a trigger fully
