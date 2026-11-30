@@ -3416,15 +3416,17 @@ const ALPHA_TO_MASK_EXTRA: u16 = 1 << 5;
 
 /// The pixel module extra bits of RB_COLORCONTROL's alpha test and alpha to
 /// mask, as Xenia applies them: only to a shader that writes oC0, on its
-/// alpha before the exponent bias, and only when the draw draws colour
-/// (`color_on`, edram mode 4). Bit 1: alpha test on, bits 2..5: its
-/// `xenos::CompareFunction`; bit 5: alpha to mask. (Bit 0 is the dropped
-/// depth export.)
+/// alpha before the exponent bias, and only in edram mode 4 (`color_on`),
+/// even with every colour channel masked off. Bit 1: alpha test on, bits
+/// 2..5: its `xenos::CompareFunction`; bit 5: alpha to mask. (Bit 0 is the
+/// dropped depth export.)
 fn alpha_extra(colorcontrol: u32, writes_c0: bool, color_on: bool) -> u16 {
     // Xenia runs no pixel shader in depth-only mode (5), so it never alpha
     // tests there (IsPixelShaderNeededWithRasterization): games leave the
     // test on for depth clears whose oC0 alpha is 0, and discarding those
     // left stale depth that hid later HUD draws (the phone).
+    // shortcut: mode 5 still runs the pixel shader's kills and depth
+    // export, which Xenia skips too; drop them if a mode 5 draw uses them.
     if !writes_c0 || !color_on {
         return 0;
     }
@@ -12319,7 +12321,7 @@ fn vs_main(@builtin(vertex_index) host_index: u32, @builtin(instance_index) xe_i
 
     /// RB_COLORCONTROL's alpha test needs bit 3 and a function other than
     /// always, and both it and alpha to mask need a shader writing oC0 in
-    /// a draw that draws colour.
+    /// edram mode 4.
     #[test]
     fn alpha_test_bits_and_wgsl() {
         // Greater (4), test on: bit 1 and the function in bits 2..5.

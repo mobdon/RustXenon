@@ -1533,35 +1533,45 @@ fn depth_write_needs_depth_test() {
 /// fails the alpha test left on: Xenia runs no pixel shader in that mode.
 /// Games clear depth this way under the HUD with alpha 0 and NOTEQUAL 0;
 /// a discarded clear left stale depth that hid the HUD drawn after it.
+/// The same draw in mode 4 with every colour channel masked (a cut-out
+/// depth pre-pass) is still alpha tested and writes no depth.
 #[test]
 fn depth_only_draw_is_not_alpha_tested() {
     let Some(mut d) = drawer() else { return };
     let mut mem = memory();
     let transparent = [255, 0, 0, 0];
-    mem.write_words(
-        VERTS,
-        &[full_triangle(transparent, 0.5), full_triangle(GREEN, 0.7)].concat(),
-    );
-    let less_write = 2 | 4 | (1 << 4);
+    // The first draw covers the top-left corner only; green covers all.
+    let corner = color_verts(&[
+        (0.0, 0.0, 0.5, transparent),
+        (32.0, 0.0, 0.5, transparent),
+        (0.0, 32.0, 0.5, transparent),
+    ]);
+    mem.write_words(VERTS, &[corner, full_triangle(GREEN, 0.7)].concat());
+    let depth_less_write = 2 | 4 | (1 << 4);
     let not_equal_test = 8 | 5;
-    let mut s = Stream::default();
-    s.setup()
-        .resolve(&mut mem, W, H, false, Some((rgba(CLEAR), 0xFFFF_FF00)))
-        .shader(false, &vs_color())
-        .shader(true, &ps_interp())
-        .regs(RB_DEPTHCONTROL, &[less_write])
-        .regs(RB_COLORCONTROL, &[not_equal_test])
-        .regs(RB_ALPHA_REF, &[f(0.0)])
-        .regs(RB_MODECONTROL, &[5])
-        .vertex_fetch(0, VERTS, 12)
-        .draw_auto(PRIM_TRI_LIST, 3)
-        .regs(RB_MODECONTROL, &[4])
-        .vertex_fetch(0, VERTS + 48, 12)
-        .draw_auto(PRIM_TRI_LIST, 3);
-    let report = run(&mut d, &s, &mut mem);
-    assert_eq!(report.draws, 2, "{report:?}");
-    let img = d.read_render_target(COLOR_KEY, 0, 0, W, H).unwrap();
-    assert_eq!(px(&img, W, 10, 10), CLEAR, "behind the depth-only draw");
+    for (mode, color_mask, want_corner) in [(5, 0xF, CLEAR), (4, 0, GREEN)] {
+        let mut s = Stream::default();
+        s.setup()
+            .resolve(&mut mem, W, H, false, Some((rgba(CLEAR), 0xFFFF_FF00)))
+            .shader(false, &vs_color())
+            .shader(true, &ps_interp())
+            .regs(RB_DEPTHCONTROL, &[depth_less_write])
+            .regs(RB_COLORCONTROL, &[not_equal_test])
+            .regs(RB_ALPHA_REF, &[f(0.0)])
+            .regs(RB_MODECONTROL, &[mode])
+            .regs(RB_COLOR_MASK, &[color_mask])
+            .vertex_fetch(0, VERTS, 12)
+            .draw_auto(PRIM_TRI_LIST, 3)
+            .regs(RB_MODECONTROL, &[4])
+            .regs(RB_COLOR_MASK, &[0xF])
+            .vertex_fetch(0, VERTS + 48, 12)
+            .draw_auto(PRIM_TRI_LIST, 3);
+        let report = run(&mut d, &s, &mut mem);
+        assert_eq!(report.draws, 2, "mode {mode}: {report:?}");
+        let img = d.read_render_target(COLOR_KEY, 0, 0, W, H).unwrap();
+        assert_eq!(px(&img, W, 4, 4), want_corner, "mode {mode}: corner");
+        assert_eq!(px(&img, W, 36, 36), GREEN, "mode {mode}: outside");
+    }
 }
 
 /// The window scissor (offset disabled) limits a full-target draw.
