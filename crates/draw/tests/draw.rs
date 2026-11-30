@@ -2101,10 +2101,42 @@ fn ps_param_gen_scaled() -> Vec<u32> {
     assemble(&[exec(0, 1, true)], &[Instr::Alu(mul)])
 }
 
+/// Pixel shader: oC0 = fract(r1.xyxy * c0), with c0 = (1, 1, 2, 2) set by
+/// `pixel_param_gen_position_per_host_pixel`.
+fn ps_param_gen_fract() -> Vec<u32> {
+    use xenon_shader::asm::*;
+    use xenon_shader::ucode::*;
+    let mul = AluInstr::vector(
+        VectorOp::Mul,
+        2,
+        mask("xyzw"),
+        &[AluSrc::temp(1, swz("xyxy")), AluSrc::constant(0, SWZ_XYZW)],
+    );
+    let frc =
+        AluInstr::vector(VectorOp::Frc, 0, mask("xyzw"), &[AluSrc::temp(2, SWZ_XYZW)]).exported(0);
+    assemble(&[exec(0, 2, true)], &[Instr::Alu(mul), Instr::Alu(frc)])
+}
+
 /// A stream with SQ_PROGRAM_CNTL `program_cntl` (bit 18 is param_gen) and
-/// SQ_CONTEXT_MISC param_gen_pos 1, drawing `count` vertices of `prim` from VERTS.
+/// SQ_CONTEXT_MISC param_gen_pos 1, drawing `count` vertices of `prim` from
+/// VERTS with `ps_param_gen_scaled`.
 fn param_gen_stream(
     mem: &mut xenon_gpu::SliceMemory,
+    mode: u32,
+    program_cntl: u32,
+    prim: u32,
+    count: u32,
+) -> Stream {
+    let c0 = [1.0 / 64.0, 1.0 / 64.0, 0.0, 0.0];
+    let ps = ps_param_gen_scaled();
+    param_gen_stream_with(mem, &ps, c0, mode, program_cntl, prim, count)
+}
+
+/// `param_gen_stream` with pixel shader `ps` and its c0.
+fn param_gen_stream_with(
+    mem: &mut xenon_gpu::SliceMemory,
+    ps: &[u32],
+    c0: [f32; 4],
     mode: u32,
     program_cntl: u32,
     prim: u32,
@@ -2114,12 +2146,9 @@ fn param_gen_stream(
     s.setup()
         .resolve(mem, W, H, false, Some((rgba(CLEAR), 0)))
         .shader(false, &vs_color())
-        .shader(true, &ps_param_gen_scaled())
+        .shader(true, ps)
         .vertex_fetch(0, VERTS, 4 * count)
-        .regs(
-            SHADER_CONSTANT_FLOAT + 256 * 4,
-            &[f(1.0 / 64.0), f(1.0 / 64.0), f(0.0), f(0.0)],
-        )
+        .regs(SHADER_CONSTANT_FLOAT + 256 * 4, &c0.map(f))
         .regs(SQ_PROGRAM_CNTL, &[program_cntl])
         .regs(SQ_CONTEXT_MISC, &[1 << 8])
         .regs(PA_SU_SC_MODE_CNTL, &[mode])
@@ -2128,7 +2157,9 @@ fn param_gen_stream(
 }
 
 /// SQ_PROGRAM_CNTL.param_gen: the pixel shader's r1 is the pixel position
-/// rounded down, with the sign of x set on back faces (Xenia's PsParamGen).
+/// rounded down (above scale 1 its host pixels' positions round down to
+/// it), with
+/// the sign of x set on back faces (Xenia's PsParamGen).
 #[test]
 fn pixel_param_gen_position_and_face() {
     let Some(mut d) = drawer() else { return };
@@ -2155,6 +2186,36 @@ fn pixel_param_gen_position_and_face() {
                 near(p, want(front, x, y), 1),
                 "mode {mode} ({x}, {y}): {p:?}"
             );
+        }
+    }
+}
+
+/// Above scale 1 each host pixel of guest pixel k gets its own position, k
+/// and k + 0.5 at 2x, so a pass reading a screen-sized target at it reads
+/// each host pixel's texel, and rounded down it is still k. Their fractions
+/// (0 and 0.5) average a quarter, and their doubles are whole, where one
+/// position for the guest pixel gave 0 for both (a lighting pass then
+/// worked at guest size). At scale 1 it is k.
+#[test]
+fn pixel_param_gen_position_per_host_pixel() {
+    let Some(mut d) = drawer() else { return };
+    for (scale, want) in [(1, [0; 4]), (2, [64, 64, 0, 0])] {
+        if d.set_scale(scale) != scale {
+            eprintln!("SKIP: the device cannot draw at scale {scale}");
+            return;
+        }
+        let mut mem = memory();
+        mem.write_words(VERTS, &winding_pair());
+        let ps = ps_param_gen_fract();
+        let c0 = [1.0, 1.0, 2.0, 2.0];
+        let s = param_gen_stream_with(&mut mem, &ps, c0, 0, 1 << 18, PRIM_TRI_LIST, 6);
+        let report = run(&mut d, &s, &mut mem);
+        assert_eq!(report.draws, 1, "{report:?}");
+        let img = d.read_render_target(COLOR_KEY, 0, 0, W, H).unwrap();
+        // Inside the front-facing triangle.
+        for (x, y) in [(4, 4), (20, 8)] {
+            let p = px(&img, W, x, y);
+            assert!(near(p, want, 1), "scale {scale} ({x}, {y}): {p:?}");
         }
     }
 }

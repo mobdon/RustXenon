@@ -25,7 +25,9 @@ pub enum ShaderStage {
 /// of a vertex shader output.
 ///
 /// - |x|, |y|: the pixel position in render target pixels, rounded down
-///   (0, 1, 2, ..., no half-pixel offset), as the Direct3D 9 VPOS.
+///   (0, 1, 2, ..., no half-pixel offset), as the Direct3D 9 VPOS; above
+///   a drawing scale of 1, each host pixel's own position in guest pixels
+///   (0, 0.5, 1, ... at 2x; see `param_gen_wgsl`).
 /// - sign of x: set for a back-facing polygon.
 /// - sign of y: set for a point.
 /// - z: -0.0 for a line, else 0.0; w: 0.0.
@@ -717,8 +719,21 @@ pub fn translate_with(
 
 /// The statement writing the pixel parameters to their register. The host
 /// fragment position is the pixel centre (x.5), so rounding down gives
-/// Xenia's .0 position; dividing by `xe_scale` first gives the guest pixel
-/// of a host pixel at a scaled resolution (at 1 the division is exact). The flags are set as sign bits with bitcasts so a
+/// Xenia's .0 position. At a scaled resolution that host position divided
+/// by the scale (as Xenia does) gives each host pixel its own position in
+/// guest pixels, k and k + 0.5 at 2x: rounded down it is still the guest
+/// pixel, so a pass doing whole-pixel maths on it (per-tile addressing)
+/// keeps working, and a pass reading a screen-sized target at it reads
+/// each host pixel's own texel. Dividing before rounding down gave the four
+/// host pixels of a guest pixel one position, so such passes (lighting,
+/// shadow, the final composite) worked at guest size, with 2-pixel steps
+/// on the edges they draw. A centre less half a guest pixel (k -+ 0.25)
+/// was tried too: per-tile passes then drew a 1-pixel seam every 40 guest
+/// pixels.
+/// shortcut: a pass that adds half a pixel before a point-filtered read
+/// reads its host texel one to the right and down; a per-title rounding
+/// would fix that if a title shows a 1-pixel shift.
+/// The flags are set as sign bits with bitcasts so a
 /// zero coordinate keeps its sign.
 fn param_gen_wgsl(p: ParamGen) -> String {
     const SIGN: &str = "0x80000000u";
@@ -739,7 +754,7 @@ fn param_gen_wgsl(p: ParamGen) -> String {
         _ => "0.0".into(),
     };
     format!(
-        "    {{\n        let xy = floor(input.xe_frag_coord.xy / xe_scale);\n        r[{}] = vec4<f32>({x}, {y}, {z}, 0.0);\n    }}\n",
+        "    {{\n        let xy = floor(input.xe_frag_coord.xy) / xe_scale;\n        r[{}] = vec4<f32>({x}, {y}, {z}, 0.0);\n    }}\n",
         p.register
     )
 }
