@@ -135,7 +135,8 @@ const TEXT_AT: u32 = CALL_BYTES;
 /// Room for the text key: the game copies at most this many bytes of one.
 const KEY_BYTES: u32 = 16;
 const LINES_AT: u32 = TEXT_AT + KEY_BYTES;
-const BLOCK_BYTES: u32 = LINES_AT + MAX_LINES * LINE_BYTES;
+/// Each line has a buffer for its name and one for its choice.
+const BLOCK_BYTES: u32 = LINES_AT + 2 * MAX_LINES * LINE_BYTES;
 
 const TITLE: &str = "Cheats";
 const LEAVE_FIRST: &str = "Leave the vehicle first";
@@ -745,7 +746,8 @@ impl Cheats {
             })
             .collect();
         let status = self.status.is_some();
-        let shapes = layout::layout(rows.len(), self.menu.selected(), status, &swatches);
+        let accent = self.config.accent.unwrap_or(layout::ACCENT);
+        let shapes = layout::layout(rows.len(), self.menu.selected(), status, &swatches, accent);
         let (int, float) = (Arg::Int, Arg::Float);
         for s in shapes {
             match s {
@@ -769,9 +771,17 @@ impl Cheats {
                     scale,
                     rgba,
                     line,
+                    value,
                 } => {
-                    let at = self.block + LINES_AT + LINE_BYTES * line as u32;
-                    write_text(rt, at, &lines[line]);
+                    // A row's text is its name, two spaces, its choice.
+                    let (name, choice) = lines[line].split_once("  ").unwrap_or((&lines[line], ""));
+                    let part = if value { choice } else { name };
+                    if part.is_empty() {
+                        continue;
+                    }
+                    let slot = line as u32 + if value { MAX_LINES } else { 0 };
+                    let at = self.block + LINES_AT + LINE_BYTES * slot;
+                    write_text(rt, at, part);
                     let [r, g, b, a] = rgba.map(u32::from);
                     self.call(rt, c, N::TextScale, [float(scale), float(scale)]);
                     self.call(rt, c, N::TextColour, [int(r), int(g), int(b), int(a)]);
@@ -1155,9 +1165,11 @@ mod tests {
         // The row shows the colour's name from the config.
         world(|w| w.colours = [0, 4]);
         let calls = frame(&rt, &mut s, 0);
-        let row = 1 + s.menu.selected();
-        let shown = read_text(&rt, only(&calls, N::TextLiteral)[row][3]);
-        assert_eq!(shown, "Colour 1  < 0 c0 >");
+        let shown: Vec<String> = (only(&calls, N::TextLiteral).iter())
+            .map(|t| read_text(&rt, t[3]))
+            .collect();
+        let at = shown.iter().position(|t| t == "Colour 1").unwrap();
+        assert_eq!(shown[at + 1], "< 0 c0 >");
         // And a swatch of each of the vehicle's two colours.
         let boxes = only(&calls, N::DrawRect);
         for rgb in [[200, 0, 0], [0, 0, 204]] {
@@ -1176,13 +1188,18 @@ mod tests {
         let (rt, mut s, _l) = rig();
         frame(&rt, &mut s, menu::OPEN_COMBO);
         let calls = frame(&rt, &mut s, 0);
-        assert_eq!(only(&calls, N::DrawRect).len(), 3);
+        assert_eq!(only(&calls, N::DrawRect).len(), 4);
         let texts = only(&calls, N::TextLiteral);
-        assert_eq!(texts.len(), 1 + s.menu.rows().len());
+        // The title and each row's name, and a choice where the row has one.
+        assert!(texts.len() > 1 + s.menu.rows().len());
+        assert!(texts.len() <= 1 + 2 * s.menu.rows().len());
         let read = |p: u32| read_text(&rt, p);
         assert_eq!(read(texts[0][2]), "KEY");
         assert_eq!(read(texts[0][3]), TITLE);
-        assert_eq!(read(texts[1][3]), "Add money  < $10,000 >");
+        assert_eq!(read(texts[1][3]), "Add money");
+        assert_eq!(read(texts[2][3]), "< $10,000 >");
+        // The choice starts in its own column, right of the name.
+        assert!(f32::from_bits(texts[2][0]) > f32::from_bits(texts[1][0]));
         // Closed: nothing drawn.
         frame(&rt, &mut s, 0x2000);
         assert!(only(&frame(&rt, &mut s, 0), N::DrawRect).is_empty());

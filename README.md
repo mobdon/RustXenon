@@ -145,7 +145,8 @@ the game's phone. D-pad moves, Left and Right change a value, A does the row,
 B closes. It needs the script natives named in the game's `hooks.toml`; a
 game without them runs as before. A `cheats.toml` in the folder names the
 game's text key the menu draws with (without it the menu stays off) and
-lists the vehicles, weapon levels, colour names and helmet looks to offer
+lists the vehicles, weapon levels, colour names and helmet looks to offer,
+and may set the menu's own colour (`accent`)
 (its format is at the top of `crates/host/src/cheats/config.rs`); the file is the
 player's own and stays out of git. The menu is off whenever the game is not
 offline.

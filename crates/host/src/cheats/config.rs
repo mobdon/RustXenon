@@ -6,6 +6,7 @@
 //! ```toml
 //! text_key = "KEY"         # the game's text key for one literal string
 //! helmets = 4              # motorbike helmet looks the player's model has
+//! accent = [240, 160, 0]   # the menu's own colour: red, green, blue
 //! [[colours]]              # in the order of the game's colour numbers
 //! name = "black"
 //! rgb = [0, 0, 0]          # shown as a swatch beside the name
@@ -47,6 +48,8 @@ pub struct Config {
     pub colours: Vec<Colour>,
     /// Motorbike helmet looks to choose from; 0: no helmet row.
     pub helmets: u32,
+    /// The menu's highlight colour (red, green, blue); none: its default.
+    pub accent: Option<[u8; 3]>,
     pub vehicles: Vec<Vehicle>,
     pub weapons: Vec<WeaponSet>,
 }
@@ -90,6 +93,7 @@ struct File {
     colours: Vec<Colour>,
     #[serde(default)]
     helmets: u32,
+    accent: Option<[u8; 3]>,
     #[serde(default)]
     vehicles: Vec<Vehicle>,
     #[serde(default)]
@@ -132,6 +136,7 @@ pub fn parse(text: &str, warn: &mut Vec<String>) -> Config {
     } else {
         warn.push(format!("cheats.toml: helmets is above {MAX_HELMETS}"));
     }
+    out.accent = file.accent;
     for v in file.vehicles {
         match shown_name(&v.name).and_then(|_| model_name(&v.model)) {
             Ok(()) => out.vehicles.push(v),
@@ -251,6 +256,7 @@ mod tests {
         let c = parse(&example, &mut warn);
         assert_eq!(warn, Vec::<String>::new());
         assert_eq!((c.text_key.as_str(), c.helmets), ("KEY", 4));
+        assert_eq!(c.accent, Some([240, 160, 0]));
         assert_eq!(
             (c.colours.len(), c.vehicles.len(), c.weapons.len()),
             (1, 1, 1)
