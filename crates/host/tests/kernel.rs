@@ -904,11 +904,11 @@ fn play_context(rt: &Runtime, words: impl Fn(&mut [u32; 10])) -> Option<(u32, u3
             .write_bytes(view(input) + 2048 * i, &xenon_audio::xma::silent_packet());
     }
     rt.mem.write_bytes(view(ring), &[0xAA; 8 * 256]);
-    // 8 packets in buffer 0 (valid), 8 output blocks; 48 kHz mono, output
-    // valid; read offset at the first frame.
+    // 8 packets in buffer 0 (valid), 8 output blocks; 8 subframes a pass,
+    // 48 kHz mono, output valid; read offset at the first frame.
     let mut w = [
         8 | 1 << 20 | 8 << 22,
-        3 << 27 | 1 << 31,
+        8 << 20 | 3 << 27 | 1 << 31,
         32,
         0,
         0,
@@ -957,6 +957,17 @@ fn decoder_context_plays_its_input_into_the_output_ring() {
     );
     // Every frame plays, the first one too: 8 frames of 512, 2 bytes each.
     assert_eq!(blocks, 32);
+}
+
+#[test]
+fn decoder_context_writes_one_pass_a_round() {
+    let e = env();
+    let rt = &e.rt;
+    // One subframe a pass: 20 rounds write 20 of the 32 blocks.
+    let Some((blocks, _)) = play_context(rt, |w| w[1] = w[1] & !(0xf << 20) | 1 << 20) else {
+        return;
+    };
+    assert_eq!(blocks, 20);
 }
 
 #[test]

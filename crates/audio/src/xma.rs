@@ -156,6 +156,11 @@ impl Context {
     pub fn loop_subframe_skip(&self) -> u32 {
         self.0[1] >> 17 & 7
     }
+    /// Subframes of output (128 samples per channel) the decoder writes in
+    /// one pass, that is per kick: 1, 2, 4 or 8.
+    pub fn subframes_per_pass(&self) -> u32 {
+        self.0[1] >> 20 & 0xf
+    }
     /// Subframes (0..=4) dropped from the first frame at the read offset.
     pub fn start_skip(&self) -> u32 {
         (self.0[1] & START_SKIP_MASK) >> 24

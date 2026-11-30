@@ -111,26 +111,38 @@ pub const REGISTERS: u32 = 0x7FEA_0000;
 const REGISTERS_END: u32 = REGISTERS + 0xFFFF;
 /// Register offsets the title uses (names as in Xenia's register table,
 /// facts only): the physical address of context 0, which the title reads
-/// once to number its contexts; then kick (the decoder may work on a
-/// context), lock (the title is editing it; the decoder keeps off) and
-/// clear (reset its decoder state), each a run of words with one bit per
-/// context, 32 to a word, written with byte-reversed stores.
+/// once to number its contexts; then kick (decode one pass of the context),
+/// lock (the title is editing it; the decoder keeps off) and clear (reset
+/// its decoder state), each a run of words with one bit per context, 32 to
+/// a word, written with byte-reversed stores.
 const CONTEXT_ARRAY: u32 = 0x1800;
 const KICK: u32 = 0x1940;
 const LOCK: u32 = 0x1A40;
 const CLEAR: u32 = 0x1A80;
 const MASK_WORDS: u32 = CONTEXTS.div_ceil(32);
 
-/// The decoder contexts: where they sit, which are handed out, and which
-/// the title has locked. A title locks a context and may hold it for many
-/// callbacks, editing a copy, and kicks it once it wants more decoded; on
-/// the hardware nothing decodes a locked context, and a write-back of the
-/// copy would undo anything that did.
+/// The decoder contexts: where they sit, which are handed out, which the
+/// title has locked and which it has kicked. A title locks a context and
+/// may hold it for many callbacks, editing a copy, and kicks it once it
+/// wants more decoded. The hardware decodes a kicked context for one pass
+/// (a few subframes, [`xenon_audio::xma::Context::subframes_per_pass`]) and
+/// waits for the next kick; nothing decodes a locked context, and a
+/// write-back of the copy would undo anything that did.
 struct Contexts {
     base: u32,
     used: Vec<bool>,
     locked: Vec<bool>,
+    kicked: Vec<bool>,
     decoding: bool,
+}
+
+/// Kick and lock stores seen, for the once-a-second line.
+static KICKS: AtomicU64 = AtomicU64::new(0);
+static LOCKS: AtomicU64 = AtomicU64::new(0);
+
+/// (kicks, locks) the title has written since the start.
+pub fn register_counts() -> (u64, u64) {
+    (KICKS.load(Ordering::Relaxed), LOCKS.load(Ordering::Relaxed))
 }
 
 static XMA: Mutex<Option<Contexts>> = Mutex::new(None);
@@ -141,6 +153,7 @@ impl Contexts {
             base: super::memory::physical(rt, CONTEXTS * CONTEXT_BYTES, 256),
             used: vec![false; CONTEXTS as usize],
             locked: vec![false; CONTEXTS as usize],
+            kicked: vec![false; CONTEXTS as usize],
             decoding: false,
         }
     }
@@ -153,10 +166,17 @@ impl Contexts {
     /// Whether the decoder may work on the context at `ctx` now.
     fn runnable(&self, ctx: u32) -> bool {
         self.index(ctx)
-            .is_some_and(|i| self.used[i] && !self.locked[i])
+            .is_some_and(|i| self.used[i] && self.kicked[i] && !self.locked[i])
     }
 
-    /// Contexts handed out and not locked.
+    /// The decoder made its pass over `ctx`: it waits for the next kick.
+    fn passed(&mut self, ctx: u32) {
+        if let Some(i) = self.index(ctx) {
+            self.kicked[i] = false;
+        }
+    }
+
+    /// Contexts handed out, kicked and not locked.
     fn all_runnable(&self) -> Vec<u32> {
         (0..CONTEXTS)
             .map(|i| self.base + CONTEXT_BYTES * i)
@@ -181,9 +201,18 @@ impl Contexts {
                 break;
             }
             match reg {
-                KICK => self.locked[i] = false,
-                LOCK => self.locked[i] = true,
-                _ => cleared.push(self.base + CONTEXT_BYTES * i as u32),
+                KICK => {
+                    (self.kicked[i], self.locked[i]) = (true, false);
+                    KICKS.fetch_add(1, Ordering::Relaxed);
+                }
+                LOCK => {
+                    self.locked[i] = true;
+                    LOCKS.fetch_add(1, Ordering::Relaxed);
+                }
+                _ => {
+                    self.kicked[i] = false;
+                    cleared.push(self.base + CONTEXT_BYTES * i as u32);
+                }
             }
         }
         cleared
@@ -295,6 +324,9 @@ fn start_decoder(rt: std::sync::Arc<Runtime>) {
                 // The callback just waited for may have locked it.
                 if XMA.lock().unwrap().as_ref().is_some_and(|x| x.runnable(c)) {
                     drain(&rt, c);
+                    if let Some(x) = XMA.lock().unwrap().as_mut() {
+                        x.passed(c);
+                    }
                 }
             }
             let (kicked, wake) = &DECODE_NOW;
@@ -317,7 +349,7 @@ pub fn xma_create_context(rt: &Runtime, c: &mut Context) {
     let Some(i) = x.used.iter().position(|u| !u) else {
         return ret(c, STATUS_NO_MEMORY);
     };
-    (x.used[i], x.locked[i]) = (true, false);
+    (x.used[i], x.locked[i], x.kicked[i]) = (true, false, false);
     let a = x.base + CONTEXT_BYTES * i as u32;
     fill(rt, a, CONTEXT_BYTES, 0);
     super::sound::forget(a);
@@ -329,7 +361,7 @@ pub fn xma_release_context(rt: &Runtime, c: &mut Context) {
     let a = arg(rt, c, 0);
     if let Some(x) = XMA.lock().unwrap().as_mut() {
         if let Some(i) = x.index(a) {
-            (x.used[i], x.locked[i]) = (false, false);
+            (x.used[i], x.locked[i], x.kicked[i]) = (false, false, false);
             super::sound::forget(a);
         }
     }
@@ -345,6 +377,7 @@ mod tests {
             base: 0xA010_0000,
             used: vec![true; CONTEXTS as usize],
             locked: vec![false; CONTEXTS as usize],
+            kicked: vec![true; CONTEXTS as usize],
             decoding: false,
         }
     }
@@ -361,6 +394,11 @@ mod tests {
         assert_eq!(x.all_runnable().len(), CONTEXTS as usize - 2);
         x.write(KICK + 4, 1 << 1);
         assert!(x.runnable(c33) && !x.runnable(c34));
+        // One pass per kick.
+        x.passed(c33);
+        assert!(!x.runnable(c33));
+        x.write(KICK + 4, 1 << 1);
+        assert!(x.runnable(c33));
         // Clear names the contexts to reset.
         assert_eq!(
             x.write(CLEAR + 4 * 9, 1 << 31 | 1 << 2),
