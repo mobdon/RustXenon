@@ -751,8 +751,11 @@ impl ApplicationHandler for App {
         if let Some((w, _)) = &self.window {
             w.request_redraw();
         }
-        // About 30 frames a second for the pulse; slower while a game runs.
-        let wait = if self.running.is_some() { 100 } else { 33 };
+        // About 30 frames a second for the pulse. While a game runs the
+        // window sits behind it and nothing moves, so a redraw a second
+        // only notices the game ending (input still redraws at once): at
+        // ten a second Task Manager showed the launcher using over a core.
+        let wait = if self.running.is_some() { 1000 } else { 33 };
         ev.set_control_flow(ControlFlow::WaitUntil(
             Instant::now() + Duration::from_millis(wait),
         ));
