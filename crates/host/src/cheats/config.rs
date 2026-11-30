@@ -1,10 +1,12 @@
 //! The cheat menu's own file, `cheats.toml` in its mod folder: the vehicles
-//! it spawns, the weapons each level gives and how many vehicle colours the
-//! game has. It sits beside the player's games, not in git, because the
-//! names and numbers in it are the game's.
+//! it spawns, the weapons each level gives and the game's vehicle colour
+//! names. It sits beside the player's games, not in git, because the names
+//! and numbers in it are the game's.
 //!
 //! ```toml
-//! colours = 100            # colour numbers run 0 to colours - 1
+//! [[colours]]              # in the order of the game's colour numbers
+//! name = "black"
+//! rgb = [0, 0, 0]          # shown as a swatch beside the name
 //! [[vehicles]]
 //! name = "Shown in the menu"
 //! model = "model name in the game's vehicle data"
@@ -23,7 +25,7 @@ const MAX_NAME: usize = 24;
 /// Longest model name the game's vehicle data uses, with room to spare.
 const MAX_MODEL: usize = 32;
 /// Colour numbers are one byte in the game's vehicle data.
-const MAX_COLOURS: u32 = 256;
+const MAX_COLOURS: usize = 256;
 /// Ammunition the game's counters hold comfortably.
 const MAX_AMMO: u32 = 9999;
 /// Weapon type numbers are small; anything larger is a typo.
@@ -31,10 +33,18 @@ const MAX_WEAPON: u32 = 255;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Config {
-    /// 0: no colour rows.
-    pub colours: u32,
+    /// Vehicle colours by number; none: no colour rows.
+    pub colours: Vec<Colour>,
     pub vehicles: Vec<Vehicle>,
     pub weapons: Vec<WeaponSet>,
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Colour {
+    pub name: String,
+    /// Red, green, blue.
+    pub rgb: [u8; 3],
 }
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
@@ -63,7 +73,7 @@ pub struct Weapon {
 #[serde(deny_unknown_fields)]
 struct File {
     #[serde(default)]
-    colours: u32,
+    colours: Vec<Colour>,
     #[serde(default)]
     vehicles: Vec<Vehicle>,
     #[serde(default)]
@@ -80,10 +90,18 @@ pub fn parse(text: &str, warn: &mut Vec<String>) -> Config {
         }
     };
     let mut out = Config::default();
-    if file.colours <= MAX_COLOURS {
-        out.colours = file.colours;
+    if file.colours.len() <= MAX_COLOURS {
+        // A colour's place is its number, so one with a bad name stays,
+        // without the name.
+        for (i, mut colour) in file.colours.into_iter().enumerate() {
+            if let Err(e) = shown_name(&colour.name) {
+                warn.push(format!("cheats.toml: colour {i} {:?}: {e}", colour.name));
+                colour.name = String::new();
+            }
+            out.colours.push(colour);
+        }
     } else {
-        warn.push(format!("cheats.toml: colours is above {MAX_COLOURS}"));
+        warn.push(format!("cheats.toml: more than {MAX_COLOURS} colours"));
     }
     for v in file.vehicles {
         match shown_name(&v.name).and_then(|_| model_name(&v.model)) {
@@ -167,7 +185,7 @@ mod tests {
     #[test]
     fn reads_a_full_file() {
         let text = r#"
-            colours = 100
+            colours = [{ name = "black", rgb = [0, 0, 0] }, { name = "white", rgb = [255, 255, 255] }]
             [[vehicles]]
             name = "Fast car"
             model = "fastcar"
@@ -178,7 +196,8 @@ mod tests {
         let mut warn = Vec::new();
         let c = parse(text, &mut warn);
         assert_eq!(warn, Vec::<String>::new());
-        assert_eq!(c.colours, 100);
+        assert_eq!(c.colours[1].name, "white");
+        assert_eq!(c.colours[1].rgb, [255, 255, 255]);
         assert_eq!(c.vehicles[0].model, "fastcar");
         assert_eq!(
             c.weapons[0].give[1],
@@ -199,7 +218,7 @@ mod tests {
     #[test]
     fn bad_entries_are_left_out_with_a_reason() {
         let text = r#"
-            colours = 1000
+            colours = [{ name = "red", rgb = [255, 0, 0] }, { name = "~b~blue", rgb = [0, 0, 255] }]
             [[vehicles]]
             name = "Good"
             model = "good_1"
@@ -221,7 +240,13 @@ mod tests {
         "#;
         let mut warn = Vec::new();
         let c = parse(text, &mut warn);
-        assert_eq!(c.colours, 0);
+        let names: Vec<&str> = c.colours.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["red", ""],
+            "a colour with a bad name keeps its place"
+        );
+        assert_eq!(c.colours[1].rgb, [0, 0, 255]);
         assert_eq!(c.vehicles.len(), 1);
         assert_eq!(c.weapons.len(), 1);
         assert_eq!(warn.len(), 5, "{warn:?}");
@@ -232,8 +257,16 @@ mod tests {
     fn unreadable_or_mistyped_file_says_so() {
         let mut warn = Vec::new();
         assert_eq!(parse("colours = [", &mut warn), Config::default());
+        // A colour value outside a byte is a mistyped file too.
+        let big = "colours = [{ name = \"x\", rgb = [0, 0, 256] }]";
+        assert_eq!(parse(big, &mut warn), Config::default());
+        warn.pop();
         assert_eq!(parse("colour = 5", &mut warn), Config::default());
         assert_eq!(warn.len(), 2);
         assert!(warn[1].contains("colour"), "{warn:?}");
+        let one = "{ name = \"c\", rgb = [1, 2, 3] },";
+        let many = format!("colours = [{}]", one.repeat(MAX_COLOURS + 1));
+        assert!(parse(&many, &mut warn).colours.is_empty());
+        assert!(warn[2].contains("more than"), "{warn:?}");
     }
 }

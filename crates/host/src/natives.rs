@@ -18,12 +18,11 @@ const RECORD: u32 = 0x00;
 const RESULT: u32 = 0x10;
 const ARGS: u32 = 0x20;
 const SLOTS: u32 = 0x60;
-/// The most arguments one call takes; more is a bug in the caller.
+/// The most arguments one call takes; more does not compile. Every one
+/// may be a [`Arg::Slot`], so there are as many slot words.
 const MAX_ARGS: usize = 16;
-/// The most out-parameters one call takes.
-const MAX_SLOTS: usize = 8;
 /// Bytes of guest memory a [`Caller`] needs.
-pub const CALL_BYTES: u32 = SLOTS + 4 * MAX_SLOTS as u32;
+pub const CALL_BYTES: u32 = SLOTS + 4 * MAX_ARGS as u32;
 
 /// One argument slot.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -43,7 +42,7 @@ pub enum Arg {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Reply {
     pub result: u32,
-    slots: [u32; MAX_SLOTS],
+    slots: [u32; MAX_ARGS],
 }
 
 impl Reply {
@@ -72,12 +71,16 @@ impl Caller {
     /// Calls the native at `native` with `args` on the script thread whose
     /// context is `c`. The context's r3 and link register are kept, so the
     /// wrapped native that called this can still read its own record.
-    pub fn call(&self, rt: &Runtime, c: &mut Context, native: u32, args: &[Arg]) -> Reply {
-        assert!(
-            args.len() <= MAX_ARGS,
-            "native call with {} arguments",
-            args.len()
-        );
+    pub fn call<const K: usize>(
+        &self,
+        rt: &Runtime,
+        c: &mut Context,
+        native: u32,
+        args: [Arg; K],
+    ) -> Reply {
+        // Checked when compiled: the record's argument and slot areas hold
+        // this many words.
+        const { assert!(K <= MAX_ARGS, "too many arguments for a native call") };
         let m = &rt.mem;
         let b = self.block;
         m.write_u32(b + RECORD, b + RESULT);
@@ -85,12 +88,11 @@ impl Caller {
         m.write_u32(b + RECORD + 8, b + ARGS);
         m.zero_block(b + RESULT, ARGS - RESULT);
         let mut slots = 0;
-        for (i, a) in args.iter().enumerate() {
-            let word = match *a {
+        for (i, a) in args.into_iter().enumerate() {
+            let word = match a {
                 Arg::Int(v) | Arg::Ptr(v) => v,
                 Arg::Float(f) => f.to_bits(),
                 Arg::Slot(v) => {
-                    assert!(slots < MAX_SLOTS, "native call with too many slots");
                     let at = b + SLOTS + 4 * slots as u32;
                     m.write_u32(at, v);
                     slots += 1;
@@ -105,7 +107,7 @@ impl Caller {
         (c.r[3], c.lr) = (r3, lr);
         let mut reply = Reply {
             result: m.read_u32(b + RESULT),
-            slots: [0; MAX_SLOTS],
+            slots: [0; MAX_ARGS],
         };
         for (i, s) in reply.slots.iter_mut().take(slots).enumerate() {
             *s = m.read_u32(b + SLOTS + 4 * i as u32);
@@ -161,7 +163,7 @@ mod tests {
             &rt,
             &mut c,
             NATIVE,
-            &[Arg::Int(20), Arg::Float(2.5), Arg::Slot(0), Arg::Slot(21)],
+            [Arg::Int(20), Arg::Float(2.5), Arg::Slot(0), Arg::Slot(21)],
         );
         assert_eq!(r.result, 22);
         assert_eq!((r.slot(0), r.slot(1)), (40, 42));
@@ -169,7 +171,7 @@ mod tests {
         // A second call starts from a clean result, not the last one's.
         fn silent(_: &Runtime, _: &mut Context) {}
         rt.register(NATIVE + 4, silent);
-        assert_eq!(caller.call(&rt, &mut c, NATIVE + 4, &[]).result, 0);
+        assert_eq!(caller.call(&rt, &mut c, NATIVE + 4, []).result, 0);
     }
 
     #[test]
@@ -180,14 +182,29 @@ mod tests {
         }
         let mut rt = Runtime::new(GuestMemory::new(1 << 16));
         rt.register(NATIVE, heading);
-        let r = Caller::new(BLOCK).call(&rt, &mut Context::new(), NATIVE, &[Arg::Slot(0)]);
+        let r = Caller::new(BLOCK).call(&rt, &mut Context::new(), NATIVE, [Arg::Slot(0)]);
         assert_eq!(r.slot_f32(0), 90.5);
     }
 
     #[test]
-    #[should_panic(expected = "17 arguments")]
-    fn too_many_arguments_is_a_bug() {
-        let rt = Runtime::new(GuestMemory::new(1 << 16));
-        Caller::new(BLOCK).call(&rt, &mut Context::new(), NATIVE, &[Arg::Int(0); 17]);
+    fn a_call_of_all_slots_fits_the_block() {
+        fn fill(rt: &Runtime, c: &mut Context) {
+            let rec = c.r[3] as u32;
+            for i in 0..MAX_ARGS as u32 {
+                let p = arg(rt, rec, i);
+                assert!(p + 4 <= BLOCK + CALL_BYTES, "slot {i} inside the block");
+                rt.mem.write_u32(p, rt.mem.read_u32(p) + 100);
+            }
+        }
+        let mut rt = Runtime::new(GuestMemory::new(1 << 16));
+        rt.register(NATIVE, fill);
+        // A sentinel right after the block: the largest call must not touch it.
+        rt.mem.write_u32(BLOCK + CALL_BYTES, 0x5a5a_5a5a);
+        let args: [Arg; MAX_ARGS] = std::array::from_fn(|i| Arg::Slot(i as u32));
+        let r = Caller::new(BLOCK).call(&rt, &mut Context::new(), NATIVE, args);
+        for i in 0..MAX_ARGS {
+            assert_eq!(r.slot(i), i as u32 + 100);
+        }
+        assert_eq!(rt.mem.read_u32(BLOCK + CALL_BYTES), 0x5a5a_5a5a);
     }
 }

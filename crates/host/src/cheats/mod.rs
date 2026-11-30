@@ -1,6 +1,6 @@
 //! A single-player cheat menu inside the game: money, god mode, health and
-//! armour, weapon levels, clearing the wanted level, spawning a vehicle,
-//! vehicle colours and repair.
+//! armour, infinite ammunition, weapon levels, clearing the wanted level,
+//! spawning a vehicle, vehicle colours and repair.
 //!
 //! It is a mod: it runs when the folder `<home>\mods\cheat-menu\` exists,
 //! the launcher has not switched it off (a `disabled` file in that folder),
@@ -51,6 +51,10 @@ enum N {
     AddArmour,
     ClearWanted,
     GiveWeapon,
+    CurrentWeapon,
+    MaxClip,
+    SetClip,
+    SetAmmo,
     ModelExists,
     RequestModel,
     ModelLoaded,
@@ -73,7 +77,7 @@ enum N {
 }
 
 /// Each native's role name, in the order of [`N`].
-const ROLES: [(N, &str); 27] = [
+const ROLES: [(N, &str); 31] = [
     (N::Wait, "script_wait"),
     (N::GameTimer, "script_game_timer"),
     (N::AddMoney, "script_add_money"),
@@ -82,6 +86,10 @@ const ROLES: [(N, &str); 27] = [
     (N::AddArmour, "script_add_armour"),
     (N::ClearWanted, "script_clear_wanted"),
     (N::GiveWeapon, "script_give_weapon"),
+    (N::CurrentWeapon, "script_current_weapon"),
+    (N::MaxClip, "script_max_clip"),
+    (N::SetClip, "script_set_clip"),
+    (N::SetAmmo, "script_set_ammo"),
     (N::ModelExists, "script_model_exists"),
     (N::RequestModel, "script_request_model"),
     (N::ModelLoaded, "script_model_loaded"),
@@ -120,6 +128,9 @@ const TITLE: &str = "Cheats";
 /// Full health and armour; the game caps them at its own maximum.
 const FULL_HEALTH: u32 = 200;
 const FULL_ARMOUR: u32 = 100;
+/// Ammunition kept in the held weapon while infinite ammunition is on; the
+/// game caps it at the weapon's own maximum.
+const FULL_AMMO: u32 = 9999;
 /// God mode is set again this often, in case the game resets it (after a
 /// death, arrest or mission start).
 const GOD_REFRESH_MS: u32 = 1000;
@@ -282,7 +293,7 @@ impl Cheats {
             menu: Menu::new(
                 config.weapons.len(),
                 config.vehicles.len(),
-                config.colours > 0,
+                !config.colours.is_empty(),
             ),
             config,
             frame: None,
@@ -292,15 +303,15 @@ impl Cheats {
         }
     }
 
-    fn call(&self, rt: &Runtime, c: &mut Context, n: N, args: &[Arg]) -> Reply {
+    fn call<const K: usize>(&self, rt: &Runtime, c: &mut Context, n: N, args: [Arg; K]) -> Reply {
         self.caller.call(rt, c, self.natives[n as usize], args)
     }
 
     /// Once a game frame, for the player `me` (None until a script names
-    /// them) holding `buttons`: god mode, a pending spawn, the asked-for
-    /// action and the drawing.
+    /// them) holding `buttons`: god mode, infinite ammunition, a pending
+    /// spawn, the asked-for action and the drawing.
     fn tick(&mut self, rt: &Runtime, c: &mut Context, me: Option<Me>, buttons: u16) {
-        let now = self.call(rt, c, N::GameTimer, &[Arg::Slot(0)]).slot(0);
+        let now = self.call(rt, c, N::GameTimer, [Arg::Slot(0)]).slot(0);
         if self.frame == Some(now) {
             return;
         }
@@ -310,6 +321,9 @@ impl Cheats {
         };
         if self.menu.god() && reached(now, self.god_at) {
             self.god_mode(rt, c, me, true, now);
+        }
+        if self.menu.ammo() {
+            self.fill_weapon(rt, c, me);
         }
         if let Some(s) = self.spawn.take() {
             self.spawn = self.load_and_spawn(rt, c, me, s, now);
@@ -330,7 +344,7 @@ impl Cheats {
         let int = Arg::Int;
         match a {
             Action::AddMoney(n) => {
-                self.call(rt, c, N::AddMoney, &[int(me.player), int(n)]);
+                self.call(rt, c, N::AddMoney, [int(me.player), int(n)]);
                 self.say(format!("Added {}", menu::dollars(n)), now);
             }
             Action::GodMode(on) => {
@@ -344,6 +358,12 @@ impl Cheats {
                 self.heal(rt, c, me);
                 self.say("Health and armour full".into(), now);
             }
+            Action::InfiniteAmmo(on) => {
+                self.say(
+                    format!("Infinite ammo {}", if on { "on" } else { "off" }),
+                    now,
+                );
+            }
             Action::Weapons(i) => {
                 let set = &self.config.weapons[i];
                 let (give, name) = (set.give.clone(), set.name.clone());
@@ -352,32 +372,32 @@ impl Cheats {
                         rt,
                         c,
                         N::GiveWeapon,
-                        &[int(me.char), int(g.weapon), int(g.ammo), int(0)],
+                        [int(me.char), int(g.weapon), int(g.ammo), int(0)],
                     );
                 }
                 self.say(format!("Weapons: {name}"), now);
             }
             Action::ClearWanted => {
-                self.call(rt, c, N::ClearWanted, &[int(me.player)]);
+                self.call(rt, c, N::ClearWanted, [int(me.player)]);
                 self.say("Wanted level cleared".into(), now);
             }
             Action::Spawn(i) => self.start_spawn(rt, c, i, now),
             Action::Colour { part, step } => match self.vehicle(rt, c, me) {
                 Some(car) => {
                     let mut cols = self.colours(rt, c, car);
-                    cols[part] = step_colour(cols[part], step, self.config.colours);
+                    cols[part] = step_colour(cols[part], step, self.config.colours.len() as u32);
                     self.call(
                         rt,
                         c,
                         N::SetVehicleColours,
-                        &[int(car), int(cols[0]), int(cols[1])],
+                        [int(car), int(cols[0]), int(cols[1])],
                     );
                 }
                 None => self.say("Get in a vehicle first".into(), now),
             },
             Action::Repair => match self.vehicle(rt, c, me) {
                 Some(car) => {
-                    self.call(rt, c, N::RepairVehicle, &[int(car)]);
+                    self.call(rt, c, N::RepairVehicle, [int(car)]);
                     self.say("Vehicle repaired".into(), now);
                 }
                 None => self.say("Get in a vehicle first".into(), now),
@@ -387,7 +407,7 @@ impl Cheats {
 
     fn god_mode(&mut self, rt: &Runtime, c: &mut Context, me: Me, on: bool, now: u32) {
         let args = [Arg::Int(me.player), Arg::Int(on as u32)];
-        self.call(rt, c, N::PlayerInvincible, &args);
+        self.call(rt, c, N::PlayerInvincible, args);
         self.god_at = now.wrapping_add(GOD_REFRESH_MS);
     }
 
@@ -396,23 +416,45 @@ impl Cheats {
             rt,
             c,
             N::SetHealth,
-            &[Arg::Int(me.char), Arg::Int(FULL_HEALTH)],
+            [Arg::Int(me.char), Arg::Int(FULL_HEALTH)],
         );
         self.call(
             rt,
             c,
             N::AddArmour,
-            &[Arg::Int(me.char), Arg::Int(FULL_ARMOUR)],
+            [Arg::Int(me.char), Arg::Int(FULL_ARMOUR)],
+        );
+    }
+
+    /// Keeps the held weapon's clip and ammunition full, so it neither
+    /// runs out nor reloads. A weapon without a clip (fists) is left alone.
+    fn fill_weapon(&self, rt: &Runtime, c: &mut Context, me: Me) {
+        let (int, slot) = (Arg::Int, Arg::Slot);
+        let weapon = self
+            .call(rt, c, N::CurrentWeapon, [int(me.char), slot(0)])
+            .slot(0);
+        let clip = self
+            .call(rt, c, N::MaxClip, [int(me.char), int(weapon), slot(0)])
+            .slot(0);
+        if clip == 0 {
+            return;
+        }
+        self.call(rt, c, N::SetClip, [int(me.char), int(weapon), int(clip)]);
+        self.call(
+            rt,
+            c,
+            N::SetAmmo,
+            [int(me.char), int(weapon), int(FULL_AMMO)],
         );
     }
 
     /// The vehicle the player is in, if any.
     fn vehicle(&self, rt: &Runtime, c: &mut Context, me: Me) -> Option<u32> {
-        if self.call(rt, c, N::InVehicle, &[Arg::Int(me.char)]).result == 0 {
+        if self.call(rt, c, N::InVehicle, [Arg::Int(me.char)]).result == 0 {
             return None;
         }
         let car = self
-            .call(rt, c, N::VehicleOfChar, &[Arg::Int(me.char), Arg::Slot(0)])
+            .call(rt, c, N::VehicleOfChar, [Arg::Int(me.char), Arg::Slot(0)])
             .slot(0);
         (car != 0).then_some(car)
     }
@@ -422,7 +464,7 @@ impl Cheats {
             rt,
             c,
             N::VehicleColours,
-            &[Arg::Int(car), Arg::Slot(0), Arg::Slot(0)],
+            [Arg::Int(car), Arg::Slot(0), Arg::Slot(0)],
         );
         [r.slot(0), r.slot(1)]
     }
@@ -436,10 +478,10 @@ impl Cheats {
         let v = &self.config.vehicles[vehicle];
         let (name, model) = (v.name.clone(), v.model.clone());
         let hash = self.models[vehicle];
-        if self.call(rt, c, N::ModelExists, &[Arg::Int(hash)]).result == 0 {
+        if self.call(rt, c, N::ModelExists, [Arg::Int(hash)]).result == 0 {
             return self.say(format!("No vehicle model {model} in this game"), now);
         }
-        self.call(rt, c, N::RequestModel, &[Arg::Int(hash)]);
+        self.call(rt, c, N::RequestModel, [Arg::Int(hash)]);
         self.spawn = Some(Spawn {
             vehicle,
             until: now.wrapping_add(SPAWN_TIMEOUT_MS),
@@ -461,41 +503,41 @@ impl Cheats {
         let (int, float, slot) = (Arg::Int, Arg::Float, Arg::Slot);
         let hash = self.models[s.vehicle];
         let name = self.config.vehicles[s.vehicle].name.clone();
-        if self.call(rt, c, N::ModelLoaded, &[int(hash)]).result == 0 {
+        if self.call(rt, c, N::ModelLoaded, [int(hash)]).result == 0 {
             if reached(now, s.until) {
-                self.call(rt, c, N::ModelUnneeded, &[int(hash)]);
+                self.call(rt, c, N::ModelUnneeded, [int(hash)]);
                 self.say(format!("Could not load {name}"), now);
                 return None;
             }
-            self.call(rt, c, N::RequestModel, &[int(hash)]);
+            self.call(rt, c, N::RequestModel, [int(hash)]);
             return Some(s);
         }
         let at = self.call(
             rt,
             c,
             N::CharPosition,
-            &[int(me.char), slot(0), slot(0), slot(0)],
+            [int(me.char), slot(0), slot(0), slot(0)],
         );
         let heading = self
-            .call(rt, c, N::CharHeading, &[int(me.char), slot(0)])
+            .call(rt, c, N::CharHeading, [int(me.char), slot(0)])
             .slot_f32(0);
         let (x, y, z) = (at.slot_f32(0), at.slot_f32(1), at.slot_f32(2));
         let made = self.call(
             rt,
             c,
             N::CreateVehicle,
-            &[int(hash), float(x), float(y), float(z), slot(0), int(1)],
+            [int(hash), float(x), float(y), float(z), slot(0), int(1)],
         );
-        self.call(rt, c, N::ModelUnneeded, &[int(hash)]);
+        self.call(rt, c, N::ModelUnneeded, [int(hash)]);
         let car = made.slot(0);
         if car == 0 {
             self.say(format!("Could not spawn {name}"), now);
             return None;
         }
-        self.call(rt, c, N::SetVehicleHeading, &[int(car), float(heading)]);
-        self.call(rt, c, N::WarpIntoVehicle, &[int(me.char), int(car)]);
+        self.call(rt, c, N::SetVehicleHeading, [int(car), float(heading)]);
+        self.call(rt, c, N::WarpIntoVehicle, [int(me.char), int(car)]);
         // The game may clean it up once the player leaves it.
-        self.call(rt, c, N::VehicleUnneeded, &[slot(car)]);
+        self.call(rt, c, N::VehicleUnneeded, [slot(car)]);
         self.say(format!("Spawned {name}"), now);
         None
     }
@@ -525,7 +567,13 @@ impl Cheats {
             .map(|v| v.name.as_str())
             .collect();
         let mut lines = vec![TITLE.to_string()];
-        lines.extend(self.menu.texts(&weapons, &vehicles, colours));
+        let colour_names: Vec<&str> = self
+            .config
+            .colours
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        lines.extend(self.menu.texts(&weapons, &vehicles, &colour_names, colours));
         if let Some((text, until)) = &self.status {
             if reached(now, *until) {
                 self.status = None;
@@ -533,8 +581,17 @@ impl Cheats {
                 lines.push(text.clone());
             }
         }
-        let rows = self.menu.rows().len();
-        let shapes = layout::layout(rows, self.menu.selected(), self.status.is_some());
+        let rows = self.menu.rows();
+        let swatches: Vec<(usize, [u8; 3])> = (rows.iter().enumerate())
+            .filter_map(|(i, row)| match (row, colours) {
+                (&menu::Row::Colour(part), Some(c)) => {
+                    Some((i, self.config.colours.get(c[part] as usize)?.rgb))
+                }
+                _ => None,
+            })
+            .collect();
+        let status = self.status.is_some();
+        let shapes = layout::layout(rows.len(), self.menu.selected(), status, &swatches);
         let (int, float) = (Arg::Int, Arg::Float);
         for s in shapes {
             match s {
@@ -550,7 +607,7 @@ impl Cheats {
                         int(b),
                         int(a),
                     ];
-                    self.call(rt, c, N::DrawRect, &args);
+                    self.call(rt, c, N::DrawRect, args);
                 }
                 Shape::Text {
                     x,
@@ -562,14 +619,14 @@ impl Cheats {
                     let at = self.block + LINES_AT + LINE_BYTES * line as u32;
                     write_text(rt, at, &lines[line]);
                     let [r, g, b, a] = rgba.map(u32::from);
-                    self.call(rt, c, N::TextScale, &[float(scale), float(scale)]);
-                    self.call(rt, c, N::TextColour, &[int(r), int(g), int(b), int(a)]);
+                    self.call(rt, c, N::TextScale, [float(scale), float(scale)]);
+                    self.call(rt, c, N::TextColour, [int(r), int(g), int(b), int(a)]);
                     let key = Arg::Ptr(self.block + TEXT_AT);
                     self.call(
                         rt,
                         c,
                         N::TextLiteral,
-                        &[float(x), float(y), key, Arg::Ptr(at)],
+                        [float(x), float(y), key, Arg::Ptr(at)],
                     );
                 }
             }
@@ -606,6 +663,8 @@ mod tests {
         time: u32,
         loaded: bool,
         in_car: bool,
+        /// The held weapon and its clip size.
+        weapon: (u32, u32),
         colours: [u32; 2],
         calls: Vec<(usize, Vec<u32>)>,
     }
@@ -628,6 +687,8 @@ mod tests {
         match ROLES[I].0 {
             N::GameTimer => out(0, w.time),
             N::ModelExists => answer(true),
+            N::CurrentWeapon => out(1, w.weapon.0),
+            N::MaxClip => out(2, w.weapon.1),
             N::ModelLoaded => answer(w.loaded),
             N::InVehicle => answer(w.in_car),
             N::CharPosition => (0..3).for_each(|i| out(1 + i, (10.0 * (i + 1) as f32).to_bits())),
@@ -647,7 +708,13 @@ mod tests {
     }
 
     const CONFIG: &str = r#"
-        colours = 10
+        colours = [
+            { name = "c0", rgb = [200, 0, 0] }, { name = "c1", rgb = [1, 1, 1] },
+            { name = "c2", rgb = [2, 2, 2] }, { name = "c3", rgb = [3, 3, 3] },
+            { name = "c4", rgb = [0, 0, 204] }, { name = "c5", rgb = [5, 5, 5] },
+            { name = "c6", rgb = [6, 6, 6] }, { name = "c7", rgb = [7, 7, 7] },
+            { name = "c8", rgb = [8, 8, 8] }, { name = "c9", rgb = [9, 9, 9] },
+        ]
         [[vehicles]]
         name = "Fast car"
         model = "fastcar"
@@ -662,7 +729,7 @@ mod tests {
         let lock = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         *world_lock() = Some(World::default());
         let mut rt = Runtime::new(xenon_rt::GuestMemory::new(1 << 16));
-        let fns = fakes!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26);
+        let fns = fakes!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30);
         let mut natives = [0; ROLES.len()];
         for (i, f) in fns.into_iter().enumerate() {
             natives[i] = FAKE + 4 * i as u32;
@@ -710,6 +777,13 @@ mod tests {
             frame(rt, s, 0x0002);
             frame(rt, s, 0);
         }
+    }
+
+    /// The zero-ended text at `p`.
+    fn read_text(rt: &Runtime, p: u32) -> String {
+        let mut b = [0u8; LINE_BYTES as usize];
+        rt.mem.read_bytes(p, &mut b);
+        String::from_utf8_lossy(&b[..b.iter().position(|&x| x == 0).unwrap()]).into_owned()
     }
 
     fn only(calls: &[(N, Vec<u32>)], n: N) -> Vec<&[u32]> {
@@ -783,6 +857,30 @@ mod tests {
     }
 
     #[test]
+    fn infinite_ammo_refills_the_held_weapon_every_frame() {
+        let (rt, mut s, _l) = rig();
+        world(|w| w.weapon = (12, 30));
+        open_at(&rt, &mut s, menu::Row::InfiniteAmmo);
+        assert!(
+            only(&frame(&rt, &mut s, A), N::SetClip).is_empty(),
+            "from the next frame"
+        );
+        for _ in 0..2 {
+            let calls = frame(&rt, &mut s, 0);
+            assert_eq!(only(&calls, N::SetClip), [&[CHAR, 12, 30][..]]);
+            assert_eq!(only(&calls, N::SetAmmo), [&[CHAR, 12, FULL_AMMO][..]]);
+        }
+        // Fists have no clip: left alone.
+        world(|w| w.weapon = (0, 0));
+        let calls = frame(&rt, &mut s, 0);
+        assert!(only(&calls, N::SetClip).is_empty() && only(&calls, N::SetAmmo).is_empty());
+        // Off again.
+        world(|w| w.weapon = (12, 30));
+        frame(&rt, &mut s, A);
+        assert!(only(&frame(&rt, &mut s, 0), N::SetClip).is_empty());
+    }
+
+    #[test]
     fn spawn_waits_for_the_model_then_puts_the_player_in() {
         let (rt, mut s, _l) = rig();
         let hash = config::model_hash("fastcar");
@@ -841,6 +939,17 @@ mod tests {
         open_at(&rt, &mut s, menu::Row::Colour(0));
         let calls = frame(&rt, &mut s, 0x0008);
         assert_eq!(only(&calls, N::SetVehicleColours), [&[CAR, 0, 4][..]]);
+        // The row shows the colour's name from the config.
+        world(|w| w.colours = [0, 4]);
+        let calls = frame(&rt, &mut s, 0);
+        let row = 1 + s.menu.selected();
+        let shown = read_text(&rt, only(&calls, N::TextLiteral)[row][3]);
+        assert_eq!(shown, "Colour 1  < 0 c0 >");
+        // And a swatch of each of the vehicle's two colours.
+        let boxes = only(&calls, N::DrawRect);
+        for rgb in [[200, 0, 0], [0, 0, 204]] {
+            assert!(boxes.iter().any(|b| b[4..7] == rgb), "{rgb:?}");
+        }
         // On foot: nothing to colour, and the menu says so.
         world(|w| w.in_car = false);
         frame(&rt, &mut s, 0);
@@ -857,11 +966,7 @@ mod tests {
         assert_eq!(only(&calls, N::DrawRect).len(), 3);
         let texts = only(&calls, N::TextLiteral);
         assert_eq!(texts.len(), 1 + s.menu.rows().len());
-        let read = |p: u32| {
-            let mut b = [0u8; LINE_BYTES as usize];
-            rt.mem.read_bytes(p, &mut b);
-            String::from_utf8_lossy(&b[..b.iter().position(|&x| x == 0).unwrap()]).into_owned()
-        };
+        let read = |p: u32| read_text(&rt, p);
         assert_eq!(read(texts[0][2]), LITERAL_KEY);
         assert_eq!(read(texts[0][3]), TITLE);
         assert_eq!(read(texts[1][3]), "Add money  < $10,000 >");
@@ -876,7 +981,7 @@ mod tests {
             assert_eq!(*n as usize, i, "{n:?}");
         }
         assert!(
-            MAX_LINES as usize > 1 + 9 + 1,
+            MAX_LINES as usize > 1 + 10 + 1,
             "title, every row and a status line"
         );
     }

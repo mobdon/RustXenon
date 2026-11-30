@@ -34,6 +34,7 @@ pub enum Row {
     Money,
     GodMode,
     Heal,
+    InfiniteAmmo,
     Weapons,
     ClearWanted,
     Spawn,
@@ -49,6 +50,8 @@ pub enum Action {
     GodMode(bool),
     /// Full health and armour.
     Heal,
+    /// A full clip and full ammunition in the held weapon every frame.
+    InfiniteAmmo(bool),
     /// Give the weapon set with this index.
     Weapons(usize),
     ClearWanted,
@@ -71,6 +74,7 @@ pub struct Menu {
     at: usize,
     open: bool,
     god: bool,
+    ammo: bool,
     /// Buttons held at the last update, to see presses.
     held: u16,
     /// When a held direction fires again (game ms).
@@ -82,7 +86,7 @@ impl Menu {
     /// rows with nothing to choose from are left out, and the colour rows
     /// when the game's colour count is unknown.
     pub fn new(weapon_sets: usize, vehicles: usize, colours: bool) -> Menu {
-        let mut rows = vec![Row::Money, Row::GodMode, Row::Heal];
+        let mut rows = vec![Row::Money, Row::GodMode, Row::Heal, Row::InfiniteAmmo];
         if weapon_sets > 0 {
             rows.push(Row::Weapons);
         }
@@ -110,6 +114,7 @@ impl Menu {
             at: 0,
             open: false,
             god: false,
+            ammo: false,
             held: 0,
             repeat_at: 0,
         }
@@ -122,6 +127,11 @@ impl Menu {
     /// Whether god mode is on.
     pub fn god(&self) -> bool {
         self.god
+    }
+
+    /// Whether infinite ammunition is on.
+    pub fn ammo(&self) -> bool {
+        self.ammo
     }
 
     pub fn rows(&self) -> &[Row] {
@@ -181,12 +191,13 @@ impl Menu {
     }
 
     /// Each row's text, its current choice included. `weapons` and
-    /// `vehicles` name the choices; `colours` are the colours of the
-    /// vehicle the player is in, if any.
+    /// `vehicles` name the choices; `colours` are the colour numbers of the
+    /// vehicle the player is in, if any, shown by their `colour_names`.
     pub fn texts(
         &self,
         weapons: &[&str],
         vehicles: &[&str],
+        colour_names: &[&str],
         colours: Option<[u32; 2]>,
     ) -> Vec<String> {
         let pick = |i: usize| self.picked[i];
@@ -195,13 +206,18 @@ impl Menu {
             .enumerate()
             .map(|(i, row)| match *row {
                 Row::Money => format!("Add money  < {} >", dollars(MONEY_STEPS[pick(i)])),
-                Row::GodMode => format!("God mode  {}", if self.god { "On" } else { "Off" }),
+                Row::GodMode => format!("God mode  {}", on_off(self.god)),
                 Row::Heal => "Health and armour".into(),
+                Row::InfiniteAmmo => format!("Infinite ammo  {}", on_off(self.ammo)),
                 Row::Weapons => format!("Weapons  < {} >", weapons[pick(i)]),
                 Row::ClearWanted => "Clear wanted level".into(),
                 Row::Spawn => format!("Spawn  < {} >", vehicles[pick(i)]),
                 Row::Colour(part) => match colours {
-                    Some(c) => format!("Colour {}  < {} >", part + 1, c[part]),
+                    // The number too: several of a game's colours share a name.
+                    Some(c) => match colour_names.get(c[part] as usize) {
+                        Some(name) => format!("Colour {}  < {} {name} >", part + 1, c[part]),
+                        None => format!("Colour {}  < {} >", part + 1, c[part]),
+                    },
                     None => format!("Colour {}  (in a vehicle)", part + 1),
                 },
                 Row::Repair => "Repair vehicle".into(),
@@ -219,12 +235,24 @@ impl Menu {
                 Action::GodMode(self.god)
             }
             Row::Heal => Action::Heal,
+            Row::InfiniteAmmo => {
+                self.ammo = !self.ammo;
+                Action::InfiniteAmmo(self.ammo)
+            }
             Row::Weapons => Action::Weapons(pick),
             Row::ClearWanted => Action::ClearWanted,
             Row::Spawn => Action::Spawn(pick),
             Row::Colour(_) => return None,
             Row::Repair => Action::Repair,
         })
+    }
+}
+
+fn on_off(on: bool) -> &'static str {
+    if on {
+        "On"
+    } else {
+        "Off"
     }
 }
 
@@ -280,7 +308,7 @@ mod tests {
     #[test]
     fn rows_without_choices_are_left_out() {
         let all = Menu::new(3, 2, true);
-        assert_eq!(all.rows().len(), 9);
+        assert_eq!(all.rows().len(), 10);
         let bare = Menu::new(0, 0, false);
         assert_eq!(
             bare.rows(),
@@ -288,6 +316,7 @@ mod tests {
                 Row::Money,
                 Row::GodMode,
                 Row::Heal,
+                Row::InfiniteAmmo,
                 Row::ClearWanted,
                 Row::Repair
             ]
@@ -344,6 +373,9 @@ mod tests {
         assert_eq!(tap(&mut m, A, 140), Some(Action::GodMode(false)));
         tap(&mut m, DOWN, 150);
         assert_eq!(tap(&mut m, A, 160), Some(Action::Heal));
+        tap(&mut m, DOWN, 162);
+        assert_eq!(tap(&mut m, A, 164), Some(Action::InfiniteAmmo(true)));
+        assert!(m.ammo() && !m.god());
         tap(&mut m, DOWN, 170);
         tap(&mut m, LEFT, 180); // last weapon set
         assert_eq!(tap(&mut m, A, 190), Some(Action::Weapons(2)));
@@ -393,20 +425,23 @@ mod tests {
     #[test]
     fn texts_show_each_rows_choice() {
         let mut m = opened(2, 2, true);
-        let names = (["Level 1", "Level 2"], ["Car", "Bike"]);
-        let t = m.texts(&names.0, &names.1, None);
+        let names = (["Level 1", "Level 2"], ["Car", "Bike"], ["Black", "White"]);
+        let t = m.texts(&names.0, &names.1, &names.2, None);
         assert_eq!(t[0], "Add money  < $10,000 >");
         assert_eq!(t[1], "God mode  Off");
-        assert_eq!(t[3], "Weapons  < Level 1 >");
-        assert_eq!(t[5], "Spawn  < Car >");
-        assert_eq!(t[6], "Colour 1  (in a vehicle)");
-        for _ in 0..5 {
+        assert_eq!(t[3], "Infinite ammo  Off");
+        assert_eq!(t[4], "Weapons  < Level 1 >");
+        assert_eq!(t[6], "Spawn  < Car >");
+        assert_eq!(t[7], "Colour 1  (in a vehicle)");
+        for _ in 0..6 {
             tap(&mut m, DOWN, 10);
         }
         tap(&mut m, LEFT, 20);
-        let t = m.texts(&names.0, &names.1, Some([3, 117]));
-        assert_eq!(t[5], "Spawn  < Bike >");
-        assert_eq!(t[7], "Colour 2  < 117 >");
+        // A colour past the named ones shows its number.
+        let t = m.texts(&names.0, &names.1, &names.2, Some([1, 117]));
+        assert_eq!(t[6], "Spawn  < Bike >");
+        assert_eq!(t[7], "Colour 1  < 1 White >");
+        assert_eq!(t[8], "Colour 2  < 117 >");
     }
 
     #[test]
