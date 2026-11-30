@@ -13,7 +13,7 @@
 //! | `0x00100000..0x3F000000` | kernel pool: kernel structures, pool and system-library allocations |
 //! | `0x40000000..0x7F000000` | virtual memory and thread stacks, 64 KB granularity |
 //! | `0x7FC80000` | GPU registers (plain memory, polled by [`video`]) |
-//! | `0x7FEA0000..0x7FEB0000` | audio decoder registers (plain memory, read by the title) |
+//! | `0x7FEA0000..0x7FEB0000` | audio decoder registers (plain memory; kick, lock and clear stores reach [`audio`]) |
 //! | `0x82000000..` | the executable image |
 //! | `0xA0000000..0xC0000000` | physical memory, 4 KB granularity |
 //!
@@ -408,6 +408,7 @@ pub fn install(rt: &mut Runtime, s: &Setup) {
         net_trace: std::env::var_os("XENON_NET_TRACE").is_some_and(|v| v == "1"),
     });
     assert!(ok.is_ok(), "kernel installed twice");
+    audio::install(rt);
 }
 
 pub fn import_name(addr: u32) -> Option<String> {

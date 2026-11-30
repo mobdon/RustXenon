@@ -1306,7 +1306,9 @@ fn op31(
         247 => st("stbux", format!("rt.mem.write_u8(ea as u32, {rs} as u8)"), true),
         407 => st("sthx", format!("rt.mem.write_u16(ea as u32, {rs} as u16)"), false),
         439 => st("sthux", format!("rt.mem.write_u16(ea as u32, {rs} as u16)"), true),
-        662 => st("stwbrx", format!("rt.mem.write_u32(ea as u32, ({rs} as u32).swap_bytes())"), false),
+        // Titles write device registers this way: the runtime passes stores
+        // into a device range on to the host.
+        662 => st("stwbrx", format!("rt.write_u32_rev(ea as u32, {rs} as u32)"), false),
         918 => st("sthbrx", format!("rt.mem.write_u16(ea as u32, ({rs} as u16).swap_bytes())"), false),
         535 => Some(("lfsx", format!("{{ let ea = {ea}; c.f[{d}] = fpu::single_to_double(rt.mem.read_u32(ea as u32)); }}"))),
         567 => Some((
