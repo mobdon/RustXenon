@@ -151,8 +151,11 @@ game's text key the menu draws with (without it the menu stays off) and
 lists the vehicles, weapon levels, colour names and helmet looks to offer,
 and may set the menu's own colour (`accent`)
 (its format is at the top of `crates/host/src/cheats/config.rs`); the file is the
-player's own and stays out of git. The menu is off whenever the game is not
-offline.
+player's own and stays out of git. It may also list built-in cheats of the
+game itself (`game_cheats`), each a row on the Weapons tab. For a game with
+add-on packs, a file `cheats-pack<n>.toml` beside it adds its vehicles, weapon
+sets and game cheats while the game runs pack `n`, so each pack offers what
+only it has. The menu is off whenever the game is not offline.
 
 Diagnostic drawing flags (environment variables, off by default):
 

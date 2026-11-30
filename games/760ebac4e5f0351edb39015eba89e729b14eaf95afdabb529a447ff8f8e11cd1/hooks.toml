@@ -105,6 +105,10 @@ script_time_scale = 0x825d3978
 script_gravity_off = 0x825d4928
 # The shadow of the next text drawn (amount, red, green, blue, alpha).
 script_text_shadow = 0x825dbc10
+# The add-on pack the game runs (-> number; 0 is the base game).
+script_addon_pack = 0x825d4cc8
+# Runs one of the game's own built-in cheats (number 0 to 31, unchecked).
+script_game_cheat = 0x825d4b58
 
 # The final composite blends in a blur by depth; its c211 sets the ramp
 # from near to far. All zero leaves far scenery sharp.

@@ -9,6 +9,10 @@
 //! the launcher has not switched it off (a `disabled` file in that folder),
 //! and the game is offline. `cheats.toml` there lists the vehicles and
 //! weapon levels (see [`config`]); without it the menu has the other rows.
+//! It may also list built-in cheats of the game itself, which get a row
+//! each on the Weapons tab. While the game runs an add-on pack, the pack's
+//! own file there (`cheats-pack<n>.toml`) adds its vehicles, weapon sets
+//! and game cheats: an add-on has models and weapons the base game lacks.
 //!
 //! The game's script machine calls the native in the role `script_wait`
 //! from every script, every frame. The host wraps it; on the first call of
@@ -28,10 +32,10 @@ mod menu;
 
 use crate::kernel::net::NetMode;
 use crate::natives::{Arg, Caller, Reply, CALL_BYTES};
-use config::Config;
+use config::{Config, GameCheat};
 use layout::Shape;
 use menu::{Action, Menu, Toggle};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use xenon_input::Pad;
@@ -104,10 +108,15 @@ enum N {
     GravityOff,
     /// The shadow of the next text drawn.
     TextShadow,
+    /// The add-on pack the game runs, as its result; 0 is the base game.
+    Pack,
+    /// Runs a built-in cheat of the game by number. It does not check the
+    /// number: only one the config let through may be passed.
+    GameCheat,
 }
 
 /// Each native's role name, in the order of [`N`].
-const ROLES: [(N, &str); 50] = [
+const ROLES: [(N, &str); 52] = [
     (N::Wait, "script_wait"),
     (N::GameTimer, "script_game_timer"),
     (N::AddMoney, "script_add_money"),
@@ -158,6 +167,8 @@ const ROLES: [(N, &str); 50] = [
     (N::TimeScale, "script_time_scale"),
     (N::GravityOff, "script_gravity_off"),
     (N::TextShadow, "script_text_shadow"),
+    (N::Pack, "script_addon_pack"),
+    (N::GameCheat, "script_game_cheat"),
 ];
 
 /// Text lines: the title, the largest tab's rows, the status line and the
@@ -250,36 +261,24 @@ static SWALLOWED: AtomicU16 = AtomicU16::new(0);
 /// after the kernel is installed and before [`Runtime::share`].
 pub fn install(rt: &mut Runtime, sha256: &str, home: &Path, net: NetMode) {
     let dir = home.join(MODS_DIR).join(MOD_DIR);
-    let say = |s: &str| crate::log(&format!("cheat menu: {s}"));
     match wanted(&dir, net) {
         Wanted::NoMod => return,
-        Wanted::Off(why) => return say(why),
+        Wanted::Off(why) => return log(why),
         Wanted::On => {}
     }
-    let mut warn = Vec::new();
-    let config = match std::fs::read_to_string(dir.join(CONFIG_FILE)) {
-        Ok(t) => config::parse(&t, &mut warn),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Config::default(),
-        Err(e) => {
-            warn.push(format!("{CONFIG_FILE}: {e}"));
-            Config::default()
-        }
-    };
-    for w in &warn {
-        say(w);
-    }
+    let config = read_config(&dir, CONFIG_FILE);
     if config.text_key.is_empty() {
-        return say("off: cheats.toml needs text_key, the game's text key for a literal string");
+        return log("off: cheats.toml needs text_key, the game's text key for a literal string");
     }
     let names = ROLES.map(|r| r.1);
     let Some(natives) = crate::hook_roles::roles(sha256, names) else {
-        return say("off: this game's hook file does not name the natives it needs");
+        return log("off: this game's hook file does not name the natives it needs");
     };
     if let Some(i) = natives.iter().position(|&a| rt.function(a).is_none()) {
-        return say(&format!("off: this build lacks the native {}", names[i]));
+        return log(&format!("off: this build lacks the native {}", names[i]));
     }
     let block = crate::kernel::k().pool_alloc(rt, BLOCK_BYTES);
-    *STATE.lock().unwrap() = Some(Cheats::new(rt, natives, block, config));
+    *STATE.lock().unwrap() = Some(Cheats::new(rt, natives, block, config, dir));
     crate::hook_roles::wrap(
         rt,
         [natives[N::Wait as usize], natives[N::HashKey as usize]],
@@ -287,7 +286,35 @@ pub fn install(rt: &mut Runtime, sha256: &str, home: &Path, net: NetMode) {
         "cheat menu",
     );
     ACTIVE.store(true, Ordering::Relaxed);
-    say("on: click both sticks (C and X on the keyboard) to open it");
+    log("on: click both sticks (C and X on the keyboard) to open it");
+}
+
+/// A line in the game's log, under the mod's name.
+fn log(text: &str) {
+    crate::log(&format!("cheat menu: {text}"));
+}
+
+/// The file of add-on pack `pack`'s own rows, beside [`CONFIG_FILE`].
+fn pack_file(pack: u32) -> String {
+    format!("cheats-pack{pack}.toml")
+}
+
+/// The mod's file `name` in `dir`, parsed. A missing file is an empty
+/// config; every problem is logged under the file's name.
+fn read_config(dir: &Path, name: &str) -> Config {
+    let mut warn = Vec::new();
+    let config = match std::fs::read_to_string(dir.join(name)) {
+        Ok(text) => config::parse(&text, &mut warn),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Config::default(),
+        Err(e) => {
+            warn.push(e.to_string());
+            Config::default()
+        }
+    };
+    for w in warn {
+        log(&format!("{name}: {w}"));
+    }
+    config
 }
 
 /// Whether the mod in `dir` should run in a game in network mode `net`.
@@ -431,6 +458,13 @@ struct Cheats {
     natives: [u32; ROLES.len()],
     caller: Caller,
     block: u32,
+    /// The mod's folder, for the add-on packs' files.
+    dir: PathBuf,
+    /// The main file, as read.
+    main: Config,
+    /// The add-on pack `config` is for; 0: the base game.
+    pack: u32,
+    /// What the menu offers now: the main file, then the pack's file.
     config: Config,
     /// Model hash of each vehicle in the config.
     models: Vec<u32>,
@@ -445,30 +479,86 @@ struct Cheats {
 }
 
 impl Cheats {
-    /// The menu for `config`, calling `natives` (in the order of [`N`]),
-    /// with its guest block of [`BLOCK_BYTES`] at `block`.
-    fn new(rt: &Runtime, natives: [u32; ROLES.len()], block: u32, config: Config) -> Cheats {
+    /// The menu for `config`, the main file of the mod folder `dir`,
+    /// calling `natives` (in the order of [`N`]), with its guest block of
+    /// [`BLOCK_BYTES`] at `block`.
+    fn new(
+        rt: &Runtime,
+        natives: [u32; ROLES.len()],
+        block: u32,
+        config: Config,
+        dir: PathBuf,
+    ) -> Cheats {
         write_text(rt, block + TEXT_AT, &config.text_key);
-        Cheats {
+        let mut cheats = Cheats {
             natives,
             caller: Caller::new(block),
             block,
-            models: config
-                .vehicles
-                .iter()
-                .map(|v| config::model_hash(&v.model))
-                .collect(),
-            menu: Menu::new(
-                config.weapons.len(),
-                config.vehicles.len(),
-                !config.colours.is_empty(),
-                config.helmets as usize,
-            ),
-            config,
+            dir,
+            main: config,
+            pack: 0,
+            config: Config::default(),
+            models: Vec::new(),
+            menu: Menu::new(0, 0, false, 0),
             frame: None,
             refresh_at: 0,
             spawn: None,
             status: None,
+        };
+        cheats.use_pack(rt, 0);
+        cheats
+    }
+
+    /// Makes the rows those of the add-on pack the game runs now (0: the
+    /// base game): the main file's, then the pack's own file's. The menu
+    /// starts over, closed and with its toggles off.
+    // shortcut: a toggle left on in the game stays on there, unseen; carry the toggles over if a pack change turns out to keep the player's state.
+    fn use_pack(&mut self, rt: &Runtime, pack: u32) {
+        self.pack = pack;
+        self.config = self.main.clone();
+        if pack != 0 {
+            let name = pack_file(pack);
+            let extra = read_config(&self.dir, &name);
+            if extra.has_other_keys() {
+                log(&format!(
+                    "{name}: only vehicles, weapons and game_cheats are read from a pack's file"
+                ));
+            }
+            let left_out = self.config.add(extra);
+            if left_out > 0 {
+                let most = config::MAX_GAME_CHEATS;
+                log(&format!(
+                    "{name}: {left_out} game cheats left out, the menu has rows for {most}"
+                ));
+            }
+        }
+        for cheat in &mut self.config.game_cheats {
+            if cheat.flag.is_some_and(|at| at as usize >= rt.mem.len()) {
+                let name = &cheat.name;
+                log(&format!(
+                    "game cheat {name:?}: its flag is outside the game's memory, so its row shows no state"
+                ));
+                cheat.flag = None;
+            }
+        }
+        let c = &self.config;
+        self.models = (c.vehicles.iter())
+            .map(|v| config::model_hash(&v.model))
+            .collect();
+        self.menu = Menu::new(
+            c.weapons.len(),
+            c.vehicles.len(),
+            !c.colours.is_empty(),
+            c.helmets as usize,
+        )
+        .with_game_cheats(c.game_cheats.len());
+        // A pending spawn names its vehicle by its place in the old list.
+        self.spawn = None;
+        if pack != 0 {
+            let (v, w, g) = (c.vehicles.len(), c.weapons.len(), c.game_cheats.len());
+            log(&format!(
+                "add-on pack {pack}: {v} vehicles, {w} weapon sets, {g} game cheats"
+            ));
         }
     }
 
@@ -503,6 +593,12 @@ impl Cheats {
         }
         if reached(now, self.refresh_at) {
             self.refresh_at = now.wrapping_add(REFRESH_MS);
+            // Asked again each time: the game can change pack without
+            // restarting (another pack's save, a new game from its menu).
+            let pack = self.call(rt, c, N::Pack, []).result;
+            if pack != self.pack {
+                self.use_pack(rt, pack);
+            }
             for t in REFRESHED {
                 if self.menu.is_on(t) {
                     self.switch(rt, c, me, t, true);
@@ -554,10 +650,7 @@ impl Cheats {
                 if on && t == Toggle::God {
                     self.heal(rt, c, me);
                 }
-                self.say(
-                    format!("{} {}", t.name(), if on { "on" } else { "off" }),
-                    now,
-                );
+                self.say(format!("{} {}", t.name(), on_or_off(on)), now);
             }
             Action::Heal => {
                 self.heal(rt, c, me);
@@ -631,6 +724,17 @@ impl Cheats {
                 };
                 self.call(rt, c, N::ForceWeather, [int(kind)]);
                 self.say(format!("Weather: {name}"), now);
+            }
+            Action::GameCheat(i) => {
+                let cheat = &self.config.game_cheats[i];
+                self.call(rt, c, N::GameCheat, [int(cheat.number)]);
+                let name = &cheat.name;
+                // The game's own flag after the cheat ran: the truth.
+                let text = match flag_on(rt, cheat) {
+                    Some(on) => format!("{name} {}", on_or_off(on)),
+                    None => name.clone(),
+                };
+                self.say(text, now);
             }
         }
     }
@@ -855,7 +959,11 @@ impl Cheats {
             .iter()
             .map(|c| c.name.as_str())
             .collect();
-        lines.extend(self.menu.texts(&weapons, &vehicles, &colour_names, colours));
+        let game_cheats: Vec<(&str, Option<bool>)> = (self.config.game_cheats.iter())
+            .map(|g| (g.name.as_str(), flag_on(rt, g)))
+            .collect();
+        let rows = (self.menu).texts(&weapons, &vehicles, &colour_names, colours, &game_cheats);
+        lines.extend(rows);
         if self.status.as_ref().is_some_and(|s| reached(now, s.1)) {
             self.status = None;
         }
@@ -945,6 +1053,20 @@ impl Cheats {
     }
 }
 
+/// Whether a game cheat that stays on is on now, by its flag byte in the
+/// game's memory; None for a cheat without one.
+fn flag_on(rt: &Runtime, cheat: &GameCheat) -> Option<bool> {
+    cheat.flag.map(|at| rt.mem.read_u8(at) != 0)
+}
+
+fn on_or_off(on: bool) -> &'static str {
+    if on {
+        "on"
+    } else {
+        "off"
+    }
+}
+
 /// Colour `colour` moved by `step`, wrapping within `count` colours.
 fn step_colour(colour: u32, step: i32, count: u32) -> u32 {
     (colour as i64 + step as i64).rem_euclid(count.max(1) as i64) as u32
@@ -981,6 +1103,8 @@ mod tests {
         /// The held weapon and its clip size.
         weapon: (u32, u32),
         colours: [u32; 2],
+        /// The add-on pack the game says it runs.
+        pack: u32,
         calls: Vec<(usize, Vec<u32>)>,
     }
     static WORLD: Mutex<Option<World>> = Mutex::new(None);
@@ -1011,6 +1135,7 @@ mod tests {
             N::CreateVehicle => out(4, if w.no_car { 0 } else { CAR }),
             N::VehicleOfChar => out(1, CAR),
             N::VehicleColours => (0..2).for_each(|i| out(1 + i, w.colours[i])),
+            N::Pack => rt.mem.write_u32(rt.mem.read_u32(rec), w.pack),
             _ => {}
         }
         w.calls.push((I, args));
@@ -1040,23 +1165,28 @@ mod tests {
 
     /// A menu wired to the stand-ins, and its runtime.
     fn rig() -> (Runtime, Cheats, std::sync::MutexGuard<'static, ()>) {
+        rig_in(PathBuf::from("no such mod folder"))
+    }
+
+    /// [`rig`] with the mod folder `dir`, where the add-on packs' files are.
+    fn rig_in(dir: PathBuf) -> (Runtime, Cheats, std::sync::MutexGuard<'static, ()>) {
         static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
         let lock = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         *world_lock() = Some(World::default());
         let mut rt = Runtime::new(xenon_rt::GuestMemory::new(1 << 16));
-        let fns = fakes!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49);
+        let fns = fakes!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51);
         let mut natives = [0; ROLES.len()];
         for (i, f) in fns.into_iter().enumerate() {
             natives[i] = FAKE + 4 * i as u32;
             rt.register(natives[i], f);
         }
         let config = config::parse(CONFIG, &mut Vec::new());
-        let cheats = Cheats::new(&rt, natives, BLOCK, config);
+        let cheats = Cheats::new(&rt, natives, BLOCK, config, dir);
         (rt, cheats, lock)
     }
 
     /// One game frame (16 ms) later with `buttons` held; returns the natives
-    /// called, the timer aside.
+    /// called, the tick's own questions (timer, character, pack) aside.
     fn frame(rt: &Runtime, s: &mut Cheats, buttons: u16) -> Vec<(N, Vec<u32>)> {
         {
             let mut g = world_lock();
@@ -1072,7 +1202,7 @@ mod tests {
         calls
             .into_iter()
             .map(|(i, a)| (ROLES[i].0, a))
-            .filter(|c| c.0 != N::GameTimer && c.0 != N::PlayerChar)
+            .filter(|c| ![N::GameTimer, N::PlayerChar, N::Pack].contains(&c.0))
             .collect()
     }
 
@@ -1110,6 +1240,58 @@ mod tests {
             .filter(|c| c.0 == n)
             .map(|c| c.1.as_slice())
             .collect()
+    }
+
+    /// The texts `calls` drew, in order.
+    fn drawn(rt: &Runtime, calls: &[(N, Vec<u32>)]) -> Vec<String> {
+        (only(calls, N::TextLiteral).iter())
+            .map(|t| read_text(rt, t[3]))
+            .collect()
+    }
+
+    /// A mod folder of its own for one test, holding `files`.
+    fn mod_dir(test: &str, files: &[(&str, &str)]) -> PathBuf {
+        let name = format!("xenon-cheats-{test}-{}", std::process::id());
+        let dir = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (file, text) in files {
+            std::fs::write(dir.join(file), text).unwrap();
+        }
+        dir
+    }
+
+    /// A byte of the stand-in game's memory, clear of the menu's block.
+    const FLAG: u32 = 0xf000;
+    /// An add-on pack's own file: a vehicle, a weapon set, a game cheat
+    /// that stays on (its flag is [`FLAG`]) and one that only runs.
+    const PACK_FILE: &str = r#"
+        [[vehicles]]
+        name = "Pack bike"
+        model = "packbike"
+        [[weapons]]
+        name = "Pack set"
+        give = [{ weapon = 21, ammo = 20 }]
+        [[game_cheats]]
+        name = "Stays on"
+        number = 30
+        flag = 0xf000
+        [[game_cheats]]
+        name = "Runs once"
+        number = 7
+    "#;
+
+    /// The stand-in game now runs add-on pack `pack`; a second passes, so
+    /// the menu has asked.
+    fn run_pack(rt: &Runtime, s: &mut Cheats, pack: u32) {
+        world(|w| w.pack = pack);
+        until_refresh(rt, s, N::Pack);
+    }
+
+    /// How many vehicles, weapon sets and game cheats the menu offers.
+    fn offered(s: &Cheats) -> [usize; 3] {
+        let c = &s.config;
+        [c.vehicles.len(), c.weapons.len(), c.game_cheats.len()]
     }
 
     const A: u16 = 0x1000;
@@ -1341,9 +1523,7 @@ mod tests {
         // The row shows the colour's name from the config.
         world(|w| w.colours = [0, 4]);
         let calls = frame(&rt, &mut s, 0);
-        let shown: Vec<String> = (only(&calls, N::TextLiteral).iter())
-            .map(|t| read_text(&rt, t[3]))
-            .collect();
+        let shown = drawn(&rt, &calls);
         let at = shown.iter().position(|t| t == "Colour 1").unwrap();
         assert_eq!(shown[at + 1], "< 0 c0 >");
         // And a swatch of each of the vehicle's two colours.
@@ -1391,9 +1571,7 @@ mod tests {
         let now = world_lock().as_ref().unwrap().time;
         s.say("Spawned a  b".into(), now);
         let calls = frame(&rt, &mut s, 0);
-        let shown: Vec<String> = (only(&calls, N::TextLiteral).iter())
-            .map(|t| read_text(&rt, t[3]))
-            .collect();
+        let shown = drawn(&rt, &calls);
         // Then the tab names, whole, last; without a status line too.
         let (status, names) = shown.split_at(shown.len() - tabs.len());
         assert_eq!(status.last().unwrap(), "Spawned a  b");
@@ -1407,18 +1585,100 @@ mod tests {
     }
 
     #[test]
+    fn a_packs_rows_come_and_go_with_the_pack() {
+        let dir = mod_dir("pack", &[("cheats-pack2.toml", PACK_FILE)]);
+        let (rt, mut s, _l) = rig_in(dir.clone());
+        run_pack(&rt, &mut s, 0);
+        assert_eq!((s.pack, offered(&s)), (0, [1, 1, 0]), "the base game");
+        // The game starts pack 2: its file's rows follow the main file's.
+        run_pack(&rt, &mut s, 2);
+        assert_eq!((s.pack, offered(&s)), (2, [2, 2, 2]));
+        open_at(&rt, &mut s, menu::Row::Spawn);
+        frame(&rt, &mut s, 0x0008);
+        frame(&rt, &mut s, 0);
+        let calls = frame(&rt, &mut s, A);
+        let bike = config::model_hash("packbike");
+        assert_eq!(only(&calls, N::RequestModel), [&[bike][..]]);
+        assert!(s.spawn.is_some(), "still loading");
+        // Pack 1 has no file: the main file's rows alone. The menu starts
+        // over, and the spawn that named a vehicle by its place is dropped.
+        run_pack(&rt, &mut s, 1);
+        assert_eq!((s.pack, offered(&s)), (1, [1, 1, 0]));
+        assert!(s.spawn.is_none() && !s.menu.is_open());
+        // Back to pack 2, then to the base game: the file is read again,
+        // and nothing of it stays behind.
+        run_pack(&rt, &mut s, 2);
+        assert_eq!(offered(&s), [2, 2, 2]);
+        run_pack(&rt, &mut s, 0);
+        assert_eq!((s.pack, offered(&s)), (0, [1, 1, 0]));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn game_cheat_rows_run_the_cheat_and_show_the_games_flag() {
+        let dir = mod_dir("gamecheat", &[("cheats-pack2.toml", PACK_FILE)]);
+        let (rt, mut s, _l) = rig_in(dir.clone());
+        run_pack(&rt, &mut s, 2);
+        // What the menu shows right of the row named "Stays on".
+        let state = |s: &mut Cheats| {
+            let texts = drawn(&rt, &frame(&rt, s, 0));
+            texts[texts.iter().position(|t| t == "Stays on").unwrap() + 1].clone()
+        };
+        open_at(&rt, &mut s, menu::Row::GameCheat(0));
+        assert_eq!(state(&mut s), "Off");
+        // A runs the game's cheat by its number. The row and the message
+        // show the game's own flag, not what the menu last asked for.
+        let calls = frame(&rt, &mut s, A);
+        assert_eq!(only(&calls, N::GameCheat), [&[30][..]]);
+        assert_eq!(s.status.as_ref().unwrap().0, "Stays on off");
+        rt.mem.write_u8(FLAG, 1);
+        assert_eq!(state(&mut s), "On");
+        rt.mem.write_u8(FLAG, 0);
+        assert_eq!(state(&mut s), "Off");
+        // One without a flag only runs, and says its name.
+        open_at(&rt, &mut s, menu::Row::GameCheat(1));
+        let calls = frame(&rt, &mut s, A);
+        assert_eq!(only(&calls, N::GameCheat), [&[7][..]]);
+        assert_eq!(s.status.as_ref().unwrap().0, "Runs once");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_flag_outside_the_games_memory_is_dropped() {
+        let cheat = |name: &str, flag: usize| {
+            format!("[[game_cheats]]\nname = \"{name}\"\nnumber = 1\nflag = {flag}\n")
+        };
+        let (rt, s, lock) = rig();
+        let last = rt.mem.len() - 1;
+        drop((s, lock));
+        let text = cheat("Last byte", last) + &cheat("Past the end", last + 1);
+        let dir = mod_dir("farflag", &[("cheats-pack1.toml", text.as_str())]);
+        let (rt, mut s, _l) = rig_in(dir.clone());
+        run_pack(&rt, &mut s, 1);
+        let flags: Vec<Option<u32>> = s.config.game_cheats.iter().map(|g| g.flag).collect();
+        assert_eq!(flags, [Some(last as u32), None]);
+        // Its row still runs the cheat, and shows no state.
+        open_at(&rt, &mut s, menu::Row::GameCheat(1));
+        let calls = frame(&rt, &mut s, A);
+        assert_eq!(only(&calls, N::GameCheat), [&[1][..]]);
+        assert_eq!(s.status.as_ref().unwrap().0, "Past the end");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn roles_follow_the_native_order() {
         for (i, (n, _)) in ROLES.iter().enumerate() {
             assert_eq!(*n as usize, i, "{n:?}");
         }
-        let (_rt, mut s, _l) = rig();
-        s.menu.open();
-        let tabs = s.menu.tabs().len();
+        // The fullest menu: every optional row and every game cheat row.
+        let mut m = Menu::new(1, 1, true, 1).with_game_cheats(config::MAX_GAME_CHEATS);
+        m.open();
+        let tabs = m.tabs().len();
         let mut most_rows = 0;
         for _ in 0..tabs {
-            most_rows = most_rows.max(s.menu.rows().len());
-            s.menu.update(RIGHT_SHOULDER, 0);
-            s.menu.update(0, 0);
+            most_rows = most_rows.max(m.rows().len());
+            m.update(RIGHT_SHOULDER, 0);
+            m.update(0, 0);
         }
         assert!(
             MAX_LINES as usize >= 1 + most_rows + 1 + tabs,
