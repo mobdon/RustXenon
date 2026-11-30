@@ -17,6 +17,16 @@ fn ffmpeg() -> Option<&'static Ffmpeg> {
     FF.get_or_init(|| match Ffmpeg::load() {
         Ok(f) => {
             let v = f.version();
+            // Contexts decode through its WMA Pro decoder, which a build
+            // with only the XMA decoders lacks.
+            if let Err(e) = Decoder::xma_frames(&f, SAMPLE_RATE, 1) {
+                crate::log(&format!(
+                    "audio: FFmpeg avcodec {}.{}.{}: {e} (build one with \
+                     tools/ffmpeg-lgpl/build.sh); decoder contexts play silence",
+                    v.0, v.1, v.2
+                ));
+                return None;
+            }
             crate::log(&format!(
                 "audio: FFmpeg avcodec {}.{}.{} ({}) decodes XMA",
                 v.0,
@@ -48,27 +58,32 @@ struct Ctx {
     cursor: xma::Cursor,
     /// Sequence number of the next packet fed to `dec`.
     seq: u8,
-    /// The current buffer and read offset this module last wrote; other
-    /// values mean the title moved them (a new sound or a seek).
-    expect: Option<(u32, u32)>,
+    /// The current buffer, read offset and output write offset this module
+    /// last wrote; other values mean the title moved them (a new sound, a
+    /// seek, or a reset output ring).
+    expect: Option<(u32, u32, u32)>,
 }
 
 impl Ctx {
     /// Decodes one frame into 512 samples per channel, interleaved. A new
     /// decoder is first fed a silent frame: FFmpeg drops the output of the
     /// first frame it decodes, and after a clear the console's decoder
-    /// overlaps the first frame with silence. A frame FFmpeg cuts short or
+    /// overlaps the first frame with silence. Trim counts in the frame are
+    /// cleared ([`xma::clear_trims`]); a frame FFmpeg still cuts short or
     /// cannot decode is padded with silence at its start, so later frames
     /// keep their place.
-    fn frame(&mut self, ff: &'static Ffmpeg, a: u32, frame: &xma::Bits) -> Vec<f32> {
+    fn frame(&mut self, ff: &'static Ffmpeg, a: u32, mut frame: xma::Bits) -> Vec<f32> {
         let (rate, channels) = self.format;
+        if xma::clear_trims(&mut frame, channels) && TRIMMED.fetch_add(1, Ordering::Relaxed) == 0 {
+            crate::log("audio: XMA frames carry trim counts; they are ignored, as on the console");
+        }
         if self.dec.is_none() {
             self.dec = Decoder::xma_frames(ff, rate, channels)
                 .map_err(|e| error(a, &e))
                 .ok();
             self.feed(a, &xma::silent_frame(channels));
         }
-        let o = self.feed(a, frame);
+        let o = self.feed(a, &frame);
         let want = xma::FRAME_SAMPLES * channels as usize;
         let mut padded = vec![0.0; want.saturating_sub(o.len())];
         padded.extend_from_slice(&o[..o.len().min(want)]);
@@ -89,7 +104,10 @@ impl Ctx {
         };
         self.seq = self.seq.wrapping_add(1);
         if let Err(e) = d.decode(&p, &mut o) {
+            // FFmpeg can keep a frame it rejected and hand it out with the
+            // next one; a new decoder keeps frames and output in step.
             error(a, &e);
+            self.dec = None;
         }
         DECODED.fetch_add(o.len() as u64, Ordering::Relaxed);
         o
@@ -99,6 +117,8 @@ impl Ctx {
 static CTXS: Mutex<Option<HashMap<u32, Ctx>>> = Mutex::new(None);
 static ERRORS: AtomicU32 = AtomicU32::new(0);
 static DECODED: AtomicU64 = AtomicU64::new(0);
+/// Frames whose trim counts were cleared.
+static TRIMMED: AtomicU64 = AtomicU64::new(0);
 
 /// Forgets a context's decoder (created or released).
 pub fn forget(ctx: u32) {
@@ -133,7 +153,7 @@ pub fn decode(rt: &Runtime, a: u32) -> bool {
         };
     }
     let mut skip_used = false;
-    if s.expect != Some((c.current(), c.read_offset())) {
+    if s.expect != Some((c.current(), c.read_offset(), c.write_offset())) {
         // The console's decoder keeps its state across a new start; what it
         // decoded for the old position is not written.
         s.cursor = xma::Cursor::new(c.current(), c.read_offset(), c.start_skip());
@@ -168,7 +188,7 @@ pub fn decode(rt: &Runtime, a: u32) -> bool {
         let Some(n) = next else {
             break;
         };
-        let pcm = s.frame(ff, a, &n.frame);
+        let pcm = s.frame(ff, a, n.frame);
         s.stream.push(&pcm[n.keep.start * ch..n.keep.end * ch]);
     }
     // A buffer's valid bit clears once all its output is in the ring.
@@ -177,10 +197,10 @@ pub fn decode(rt: &Runtime, a: u32) -> bool {
     // Write back only the fields this round changed: the title sets the
     // other buffer's valid bit and pointer while the decoder runs.
     let (cur, off) = (s.cursor.buf, s.cursor.off);
-    s.expect = Some((cur, off));
+    s.expect = Some((cur, off, wr));
     if off != c.read_offset() {
         let w2 = rt.mem.read_u32(a + 8);
-        rt.mem.write_u32(a + 8, w2 & !0x03FF_FFFF | off);
+        rt.mem.write_u32(a + 8, w2 & !xma::OFFSET_MASK | off);
     }
     if cur != c.current() {
         let w4 = rt.mem.read_u32(a + 16);
@@ -192,8 +212,9 @@ pub fn decode(rt: &Runtime, a: u32) -> bool {
     }
     if done != 0 || wr != c.write_offset() || loops != c.loop_count() {
         let w0 = rt.mem.read_u32(a);
-        let kept = w0 & !(done << 20) & !(31 << 27) & !(0xff << 12);
-        rt.mem.write_u32(a, kept | wr << 27 | loops << 12);
+        let kept = w0 & !(done << 20) & !(31 << 27) & !xma::LOOP_COUNT_MASK;
+        rt.mem
+            .write_u32(a, kept | wr << 27 | loops << xma::LOOP_COUNT_SHIFT);
     }
     true
 }

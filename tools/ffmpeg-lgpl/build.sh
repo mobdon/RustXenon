@@ -15,7 +15,7 @@ cd "$WORK/src"
   --disable-avdevice --disable-avformat --disable-swscale \
   --disable-swresample --disable-avfilter --disable-network \
   --disable-autodetect --disable-x86asm \
-  --enable-decoder=xma1,xma2,wmapro,pcm_s16be
+  --enable-decoder=wmapro,pcm_s16be
 grep -q 'define CONFIG_GPL 0' config.h  # refuse a GPL build before installing
 make -j"$(nproc)" install
 rm -rf "$WORK"

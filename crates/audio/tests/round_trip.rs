@@ -108,32 +108,6 @@ fn ffmpeg_pcm_stream_through_mixer_to_wav() {
 }
 
 #[test]
-fn ffmpeg_xma2_hand_built_silence() {
-    let Some(ff) = ffmpeg() else { return };
-    let mut d = Decoder::xma2(&ff, SAMPLE_RATE, 1).unwrap();
-    let mut pcm = Vec::new();
-    for _ in 0..8 {
-        d.decode(&xma::silent_packet(), &mut pcm).unwrap();
-    }
-    d.finish(&mut pcm).unwrap();
-    // 8 frames of 512, less the decoder's 64-sample start delay, plus at
-    // most one frame flushed at the end.
-    eprintln!("xma2 silence: {} samples", pcm.len());
-    assert!(
-        pcm.len() >= 7 * 512 && pcm.len() <= 9 * 512,
-        "{} samples",
-        pcm.len()
-    );
-    assert!(pcm.iter().all(|&v| v == 0.0));
-    // Junk must give an error or nothing, never a crash.
-    let mut d = Decoder::xma2(&ff, SAMPLE_RATE, 2).unwrap();
-    let junk: Vec<u8> = (0..xma::PACKET_BYTES as u32)
-        .map(|i| (i.wrapping_mul(2654435761) >> 13) as u8)
-        .collect();
-    let _ = d.decode(&junk, &mut Vec::new());
-}
-
-#[test]
 fn ffmpeg_wmapro_decodes_xma_frames_one_at_a_time() {
     let Some(ff) = ffmpeg() else { return };
     for ch in [1u16, 2] {
@@ -154,6 +128,46 @@ fn ffmpeg_wmapro_decodes_xma_frames_one_at_a_time() {
             assert!(pcm.iter().all(|&v| v == 0.0));
         }
     }
+    // Junk must give an error or nothing, never a crash.
+    let mut d = Decoder::xma_frames(&ff, SAMPLE_RATE, 2).unwrap();
+    let junk: Vec<u8> = (0..xma::PACKET_BYTES as u32)
+        .map(|i| (i.wrapping_mul(2654435761) >> 13) as u8)
+        .collect();
+    let _ = d.decode(&junk, &mut Vec::new());
+}
+
+#[test]
+fn ffmpeg_wmapro_plays_whole_frames_once_trims_are_cleared() {
+    let Some(ff) = ffmpeg() else { return };
+    // A mono silent frame that asks to drop 300 samples at its start and
+    // 100 at its end.
+    let mut f = xma::Bits::default();
+    f.put(53, xma::FRAME_LEN_BITS);
+    f.put(0b10, 2); // same tiling for all channels; one full subframe
+    f.put(0, 8); // range compression gain
+    f.put(0b11, 2); // trim counts follow; one at the start
+    f.put(300, 10);
+    f.put(1, 1); // one at the end
+    f.put(100, 10);
+    f.put(0, 5); // no extended header, reserved, no coefficients, pad, last
+    let decoded = |f: &xma::Bits| {
+        let mut d = Decoder::xma_frames(&ff, SAMPLE_RATE, 1).unwrap();
+        let mut pcm = Vec::new();
+        for seq in 0..3 {
+            d.decode(&xma::frame_packet(f, seq).unwrap(), &mut pcm)
+                .unwrap();
+        }
+        pcm.len()
+    };
+    let cut = decoded(&f);
+    assert!(xma::clear_trims(&mut f, 1));
+    // The first frame's output is dropped, the other two play whole.
+    let whole = decoded(&f);
+    assert_eq!(
+        whole,
+        2 * xma::FRAME_SAMPLES,
+        "{cut} samples with the trims"
+    );
 }
 
 #[test]
@@ -161,12 +175,13 @@ fn ffmpeg_channel_mismatch_is_an_error() {
     let Some(ff) = ffmpeg() else { return };
     // Mono stream data, opened as stereo: FFmpeg decodes one channel, and
     // reading a second plane would run off the frame.
-    let mono = xenon_audio::xma::xma2_extradata(1);
-    let mut d = Decoder::open(&ff, "xma2", SAMPLE_RATE, 2, &mono).unwrap();
+    let mono = xma::wmapro_extradata(1);
+    let block = [("block_align", xma::PACKET_BYTES as i64)];
+    let mut d = Decoder::open_with(&ff, "wmapro", SAMPLE_RATE, 2, &mono, &block).unwrap();
+    let silence = xma::silent_frame(1);
     let mut pcm = Vec::new();
-    let r = (0..8)
-        .try_for_each(|_| d.decode(&xma::silent_packet(), &mut pcm))
-        .and_then(|_| d.finish(&mut pcm));
+    let r =
+        (0..8u8).try_for_each(|seq| d.decode(&xma::frame_packet(&silence, seq).unwrap(), &mut pcm));
     assert!(r.is_err() && pcm.is_empty(), "{r:?} {}", pcm.len());
     assert!(Decoder::open(&ff, "pcm_s16be", SAMPLE_RATE, 9, &[]).is_err());
 }

@@ -38,9 +38,16 @@ pub const RATES: [u32; 4] = [24_000, 32_000, 44_100, 48_000];
 pub const LOOP_FOREVER: u32 = 255;
 /// Word 1 bits 24..26: subframes to skip at the read offset.
 pub const START_SKIP_MASK: u32 = 7 << 24;
+/// Word 0 bits 12..19: the loop count.
+pub const LOOP_COUNT_SHIFT: u32 = 12;
+pub const LOOP_COUNT_MASK: u32 = 0xff << LOOP_COUNT_SHIFT;
 /// Bit offsets into an input buffer (read offset, loop start and end) fill
 /// the low 26 bits of their words.
-const OFFSET_MASK: u32 = 0x03ff_ffff;
+pub const OFFSET_MASK: u32 = 0x03ff_ffff;
+/// Largest skip count a packet header holds.
+const MAX_SKIP: u32 = 0xff;
+/// Bits of each trim count in a frame header: log2 of twice the frame.
+const TRIM_BITS: u32 = (FRAME_SAMPLES * 2).trailing_zeros();
 /// The XMA stream's decode flags as FFmpeg's XMA decoders set them: length
 /// prefixed frames, at most 4 subframes, range compression.
 const DECODE_FLAGS: u16 = 0x10d6;
@@ -78,36 +85,19 @@ impl PacketHeader {
     }
 }
 
-/// Speaker mask of one stream: centre, or front left and right.
-fn speaker_mask(channels: u16) -> u32 {
+/// The 18-byte extradata FFmpeg's `wmapro` decoder takes for one XMA
+/// stream of `channels` (1 or 2): 16 bits per sample, the speaker mask
+/// (centre, or front left and right; it gives the channel count) and the
+/// XMA decode flags.
+pub fn wmapro_extradata(channels: u16) -> [u8; 18] {
     assert!(
         channels == 1 || channels == 2,
         "one XMA stream holds 1 or 2 channels"
     );
-    if channels == 1 {
-        0x4
-    } else {
-        0x3
-    }
-}
-
-/// The 34-byte XMA2WAVEFORMATEX that FFmpeg's `xma2` decoder takes as
-/// extradata for one stream of `channels` (1 or 2). FFmpeg reads only the
-/// stream count and the speaker mask; the rest stays zero.
-pub fn xma2_extradata(channels: u16) -> [u8; 34] {
-    let mut e = [0u8; 34];
-    e[0..2].copy_from_slice(&1u16.to_le_bytes());
-    e[2..6].copy_from_slice(&speaker_mask(channels).to_le_bytes());
-    e
-}
-
-/// The 18-byte extradata FFmpeg's `wmapro` decoder takes for one XMA
-/// stream: 16 bits per sample, the speaker mask (which gives the channel
-/// count) and the XMA decode flags.
-pub fn wmapro_extradata(channels: u16) -> [u8; 18] {
+    let mask: u32 = if channels == 1 { 0x4 } else { 0x3 };
     let mut e = [0u8; 18];
     e[0..2].copy_from_slice(&16u16.to_le_bytes());
-    e[2..6].copy_from_slice(&speaker_mask(channels).to_le_bytes());
+    e[2..6].copy_from_slice(&mask.to_le_bytes());
     e[14..16].copy_from_slice(&DECODE_FLAGS.to_le_bytes());
     e
 }
@@ -148,7 +138,7 @@ impl Context {
     /// Passes still to make over the loop: 0 plays on, [`LOOP_FOREVER`]
     /// loops for ever.
     pub fn loop_count(&self) -> u32 {
-        self.0[0] >> 12 & 0xff
+        (self.0[0] & LOOP_COUNT_MASK) >> LOOP_COUNT_SHIFT
     }
     /// Bit offset of the frame a loop goes back to.
     pub fn loop_start(&self) -> u32 {
@@ -226,6 +216,13 @@ impl Bits {
         }
     }
 
+    /// Clears `n` bits from bit `at`.
+    pub fn clear(&mut self, at: u32, n: u32) {
+        for b in at..(at + n).min(self.len) {
+            self.bytes[b as usize / 8] &= !(0x80 >> (b % 8));
+        }
+    }
+
     fn push(&mut self, b: bool) {
         if self.len % 8 == 0 {
             self.bytes.push(0);
@@ -236,10 +233,12 @@ impl Bits {
         self.len += 1;
     }
 
+    /// Bits stored.
     pub fn len(&self) -> u32 {
         self.len
     }
 
+    /// No bits stored.
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
@@ -285,6 +284,92 @@ pub fn silent_frame(channels: u16) -> Bits {
     b.put(0, 1); // no more frames in this packet
     debug_assert_eq!(b.len, len);
     b
+}
+
+/// Zeroes the trim counts in a frame's header and keeps its length. FFmpeg's
+/// WMA Pro decoder (from 5.1) shortens a frame's output by them; the
+/// console's positions count every frame as 512 samples, and FFmpeg's XMA
+/// decoders do not trim frames either. Returns whether a count was not
+/// zero. A header it cannot follow is left as it is. Bits per FFmpeg's
+/// wmaprodec.c (`decode_frame`, `decode_tilehdr`) with [`DECODE_FLAGS`]: at
+/// most 4 subframes, so a subframe length is 1 bit (the whole frame) or 2
+/// bits (a half or a quarter).
+pub fn clear_trims(frame: &mut Bits, channels: u16) -> bool {
+    let mut trims = vec![];
+    if trim_counts(frame, channels.clamp(1, 2) as usize, &mut trims) != Some(true) {
+        return false;
+    }
+    for t in trims {
+        frame.clear(t, TRIM_BITS);
+    }
+    true
+}
+
+/// Finds the bit of each trim count in `frame`; Some(true) when one is not
+/// zero, None when the header does not parse.
+fn trim_counts(frame: &Bits, ch: usize, trims: &mut Vec<u32>) -> Option<bool> {
+    let mut at = FRAME_LEN_BITS;
+    let mut get = |n: u32| -> Option<(u32, u32)> {
+        let v = (at + n <= frame.len()).then(|| (read_bits(frame.bytes(), at, n), at));
+        at += n;
+        v
+    };
+    let fixed = get(1)?.0 == 1;
+    let full = FRAME_SAMPLES as u32;
+    let last = (FRAME_SAMPLES - SUBFRAME_SAMPLES) as u32;
+    let (mut done, mut min, mut sharing) = ([0u32; 2], 0u32, ch);
+    // Each pass reads one subframe: which channels hold it, then its
+    // length; a channel holds at most 4.
+    for _ in 0..2 * SUBFRAMES {
+        if min >= full {
+            break;
+        }
+        let mut holds = [false; 2];
+        for c in 0..ch {
+            if done[c] == min {
+                holds[c] = fixed || sharing == 1 || min == last || get(1)?.0 == 1;
+            }
+        }
+        let len = if min == last {
+            SUBFRAME_SAMPLES as u32
+        } else if get(1)?.0 == 1 {
+            full >> (1 + get(1)?.0)
+        } else {
+            full
+        };
+        min += len;
+        for c in 0..ch {
+            if holds[c] {
+                done[c] += len;
+            } else if done[c] <= min {
+                if done[c] < min {
+                    (sharing, min) = (0, done[c]);
+                }
+                sharing += 1;
+            }
+        }
+        if done[..ch].iter().any(|&d| d > full) {
+            return None;
+        }
+    }
+    if min < full {
+        return None;
+    }
+    if ch == 2 && get(1)?.0 == 1 && get(1)?.0 == 1 {
+        get(4 * 4)?; // a post-processing matrix, 4 bits an entry
+    }
+    get(8)?; // range compression gain
+    let mut found = false;
+    if get(1)?.0 == 1 {
+        for _ in 0..2 {
+            if get(1)?.0 == 1 {
+                let (count, at) = get(TRIM_BITS)?;
+                trims.push(at);
+                found |= count != 0;
+            }
+        }
+    }
+    Some(found)
 }
 
 /// One mono XMA2 packet holding one silent frame ([`silent_frame`]). For
@@ -342,15 +427,17 @@ fn next_packet(p: u32, h: &PacketHeader) -> u32 {
         }
 }
 
-/// Adds the `need` bits that open `packet` to a frame cut at the end of
-/// the packet before. False when the packet does not say it starts with
-/// that many (the data does not continue there).
-fn finish_frame(frame: &mut Bits, need: u32, packet: &[u8]) -> bool {
-    let fits = PacketHeader::parse(packet).is_some_and(|h| h.frame_offset_bits as u32 == need);
-    if fits {
-        frame.copy(packet, HEADER_BITS, need);
-    }
-    fits
+/// Adds the bits that open `packet` (its header counts them) to a frame
+/// cut at the end of the packet before; the cut may fall inside the
+/// frame's length. False when the joined frame is not as long as its own
+/// length says: the data does not go on there.
+fn finish_frame(frame: &mut Bits, packet: &[u8]) -> bool {
+    let Some(h) = PacketHeader::parse(packet) else {
+        return false;
+    };
+    frame.copy(packet, HEADER_BITS, h.frame_offset_bits as u32);
+    let len = read_bits(frame.bytes(), 0, FRAME_LEN_BITS);
+    len == frame.len() && len > FRAME_LEN_BITS && len != NO_MORE_FRAMES
 }
 
 /// What reading one buffer from a position gave.
@@ -359,16 +446,12 @@ enum Read {
     /// A whole frame starting at bit `start`; reading goes on at `next`
     /// (a frame start, or the start of a packet: its first frame).
     Frame { frame: Bits, start: u32, next: u32 },
-    /// A frame that runs past the buffer's last packet: `need` more bits
-    /// open packet `next_packet` of the next buffer.
-    Part {
-        frame: Bits,
-        need: u32,
-        next_packet: u32,
-    },
+    /// A frame that runs past the buffer's last packet; the rest opens
+    /// packet `carry` of the next buffer.
+    Part { frame: Bits, carry: u32 },
     /// No frame starts at or after the position; this stream goes on at
-    /// packet `next_packet` of the next buffer.
-    End { next_packet: u32 },
+    /// packet `carry` of the next buffer.
+    End { carry: u32 },
 }
 
 /// Reads the first frame that starts at or after bit `off` of a buffer of
@@ -381,20 +464,21 @@ fn read_frame(off: u32, packets: u32, mut packet: impl FnMut(u32) -> [u8; PACKET
         let after = next_packet(p, &h);
         let mut at = HEADER_BITS + h.frame_offset_bits as u32;
         for i in 0..h.frame_count {
-            if at + FRAME_LEN_BITS > PACKET_BITS {
+            if at >= PACKET_BITS {
                 break;
             }
-            let len = read_bits(&pk, at, FRAME_LEN_BITS);
-            if len <= FRAME_LEN_BITS || len == NO_MORE_FRAMES {
+            // A frame's length may itself run into the next packet.
+            let len =
+                (at + FRAME_LEN_BITS <= PACKET_BITS).then(|| read_bits(&pk, at, FRAME_LEN_BITS));
+            if len.is_some_and(|l| l <= FRAME_LEN_BITS || l == NO_MORE_FRAMES) {
                 break; // padding, or a broken frame
             }
             if at >= from {
                 let start = p * PACKET_BITS + at;
-                let here = len.min(PACKET_BITS - at);
                 let mut frame = Bits::default();
-                frame.copy(&pk, at, here);
-                if here == len {
-                    let last = i + 1 == h.frame_count || at + len >= PACKET_BITS;
+                if let Some(len) = len.filter(|&l| at + l <= PACKET_BITS) {
+                    frame.copy(&pk, at, len);
+                    let last = i + 1 == h.frame_count || at + len == PACKET_BITS;
                     let next = if last {
                         after * PACKET_BITS
                     } else {
@@ -402,31 +486,29 @@ fn read_frame(off: u32, packets: u32, mut packet: impl FnMut(u32) -> [u8; PACKET
                     };
                     return Read::Frame { frame, start, next };
                 }
+                frame.copy(&pk, at, PACKET_BITS - at);
                 if after >= packets {
-                    return Read::Part {
-                        frame,
-                        need: len - here,
-                        next_packet: after - packets,
-                    };
+                    let carry = after - packets;
+                    return Read::Part { frame, carry };
                 }
-                if finish_frame(&mut frame, len - here, &packet(after)) {
+                if finish_frame(&mut frame, &packet(after)) {
                     let next = after * PACKET_BITS;
                     return Read::Frame { frame, start, next };
                 }
                 break; // the next packet does not go on with this frame
             }
+            let Some(len) = len else { break };
             at += len;
         }
         (p, from) = (after, 0);
     }
-    Read::End {
-        next_packet: p - packets,
-    }
+    Read::End { carry: p - packets }
 }
 
 /// The next frame to decode and the samples of it to keep.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Next {
+    /// The frame, length prefix included.
     pub frame: Bits,
     /// Samples per channel of the frame's 512 that play.
     pub keep: Range<usize>,
@@ -444,9 +526,8 @@ pub struct Cursor {
     pub off: u32,
     /// Subframes to drop from the next frame.
     skip: u32,
-    /// A frame cut by the end of its buffer, and the bits it still needs
-    /// from the start of the next one.
-    part: Option<(Bits, u32)>,
+    /// A frame cut by the end of its buffer, waiting for the next one.
+    part: Option<Bits>,
     /// Buffers (a bit each) read to their end and not yet released.
     read: u32,
     /// Buffers (a bit each) the last [`Cursor::next`] read to their end.
@@ -493,10 +574,10 @@ impl Cursor {
                 (self.buf, self.off, self.skip, self.part) = (self.buf ^ 1, 0, 0, None);
             }
             let (buf, packets) = (self.buf, c.packets(self.buf));
-            let read = match self.part.take() {
-                Some((mut frame, need)) => {
+            let got = match self.part.take() {
+                Some(mut frame) => {
                     let p = self.off / PACKET_BITS;
-                    if p < packets && finish_frame(&mut frame, need, &packet(buf, p)) {
+                    if p < packets && finish_frame(&mut frame, &packet(buf, p)) {
                         // Started in the other buffer: never a loop end here.
                         let next = p * PACKET_BITS;
                         Read::Frame {
@@ -510,7 +591,7 @@ impl Cursor {
                 }
                 None => read_frame(self.off, packets, |i| packet(buf, i)),
             };
-            match read {
+            match got {
                 Read::Frame { frame, start, next } => {
                     let from = self.skip.min(SUBFRAMES) as usize * SUBFRAME_SAMPLES;
                     let mut to = FRAME_SAMPLES;
@@ -527,27 +608,24 @@ impl Cursor {
                         keep: from..to.max(from),
                     });
                 }
-                Read::Part {
-                    frame,
-                    need,
-                    next_packet,
-                } => {
-                    self.part = Some((frame, need));
-                    self.end_buffer(next_packet);
+                Read::Part { frame, carry } => {
+                    self.part = Some(frame);
+                    self.end_buffer(carry);
                 }
-                Read::End { next_packet } => self.end_buffer(next_packet),
+                Read::End { carry } => self.end_buffer(carry),
             }
         }
         None
     }
 
-    /// The current buffer is read to its end: go on in the other one.
-    fn end_buffer(&mut self, next_packet: u32) {
+    /// The current buffer is read to its end: go on in the other one, at
+    /// packet `carry` (where the last skip count leads).
+    fn end_buffer(&mut self, carry: u32) {
         self.read |= 1 << self.buf;
         self.ended |= 1 << self.buf;
-        // A skip count past the other buffer's start belongs to data the
-        // title did not continue there.
-        let p = if next_packet <= 0xff { next_packet } else { 0 };
+        // More than one skip count past the other buffer's start is not
+        // data the title continued there.
+        let p = if carry <= MAX_SKIP { carry } else { 0 };
         (self.buf, self.off, self.skip) = (self.buf ^ 1, p * PACKET_BITS, 0);
     }
 }
@@ -647,6 +725,39 @@ mod tests {
         let n = b.bytes().len().min(PACKET_BYTES);
         p[..n].copy_from_slice(&b.bytes()[..n]);
         p
+    }
+
+    /// Packets holding frames of the given lengths back to back, each a run
+    /// of ones after its length, cut at packet ends as an encoder does (a
+    /// cut may fall inside a frame's length).
+    fn stream(lens: &[u32]) -> Vec<[u8; PACKET_BYTES]> {
+        let mut all = Bits::default();
+        let mut starts = vec![];
+        for &len in lens {
+            starts.push(all.len());
+            all.put(len, FRAME_LEN_BITS);
+            all.copy(&[0xff; PACKET_BYTES], 0, len - FRAME_LEN_BITS);
+        }
+        let payload = PACKET_BITS - HEADER_BITS;
+        (0..all.len().div_ceil(payload))
+            .map(|i| {
+                let (lo, hi) = (i * payload, ((i + 1) * payload).min(all.len()));
+                let here = starts.iter().filter(|&&s| (lo..hi).contains(&s));
+                let first = here.clone().next().copied().unwrap_or(hi);
+                let header = PacketHeader {
+                    frame_count: here.count() as u8,
+                    frame_offset_bits: (first - lo) as u16,
+                    metadata: 0,
+                    skip_count: 0,
+                };
+                let mut b = Bits::default();
+                b.copy(&header.to_bytes(), 0, HEADER_BITS);
+                b.copy(all.bytes(), lo, hi - lo);
+                let mut p = [0u8; PACKET_BYTES];
+                p[..b.bytes().len()].copy_from_slice(b.bytes());
+                p
+            })
+            .collect()
     }
 
     fn frame_len(f: &Bits) -> u32 {
@@ -762,6 +873,71 @@ mod tests {
         cur.release(3);
         let n = cur.next(&Context(w), &mut 0, read);
         assert_eq!(n.map(|n| frame_len(&n.frame)), Some(last + 40));
+    }
+
+    #[test]
+    fn cursor_joins_a_frame_whose_length_is_cut() {
+        // The second frame starts 10 bits before packet 0 ends, so 5 bits of
+        // its length are in packet 1.
+        let lens = [PACKET_BITS - HEADER_BITS - 10, 40, 50];
+        let packets = stream(&lens);
+        assert_eq!(packets.len(), 2);
+        let mut cur = Cursor::new(0, HEADER_BITS, 0);
+        let c = ctx(2);
+        let got: Vec<u32> = std::iter::from_fn(|| cur.next(&c, &mut 0, |_, i| packets[i as usize]))
+            .map(|n| frame_len(&n.frame))
+            .collect();
+        assert_eq!(got, lens);
+        // The same with the cut at the end of buffer 0, buffer 1 holding
+        // packet 1.
+        let mut w = ctx(1).0;
+        w[0] |= 1 << 21;
+        w[1] |= 1;
+        let mut cur = Cursor::new(0, HEADER_BITS, 0);
+        let got: Vec<u32> =
+            std::iter::from_fn(|| cur.next(&Context(w), &mut 0, |b, _| packets[b as usize]))
+                .map(|n| frame_len(&n.frame))
+                .collect();
+        assert_eq!(got, lens);
+    }
+
+    #[test]
+    fn clear_trims_zeroes_the_counts_and_keeps_the_frame() {
+        for ch in [1, 2] {
+            let mut f = silent_frame(ch);
+            let before = f.clone();
+            assert!(!clear_trims(&mut f, ch));
+            assert_eq!(f, before);
+        }
+        // Mono, one full subframe, trims of 300 at the start and 100 at the
+        // end (bits 27..37 and 38..48).
+        let mut f = Bits::default();
+        f.put(53, FRAME_LEN_BITS);
+        f.put(0b10, 2);
+        f.put(0, 8);
+        f.put(0b11, 2);
+        f.put(300, TRIM_BITS);
+        f.put(1, 1);
+        f.put(100, TRIM_BITS);
+        f.put(0, 5);
+        assert!(clear_trims(&mut f, 1));
+        assert_eq!(f.len(), 53);
+        assert_eq!(read_bits(f.bytes(), 27, TRIM_BITS), 0);
+        assert_eq!(read_bits(f.bytes(), 38, TRIM_BITS), 0);
+        assert_eq!(read_bits(f.bytes(), 37, 1), 1);
+        assert!(!clear_trims(&mut f, 1));
+        // Stereo, each channel told apart, two half subframes each: the
+        // start trim sits after 9 tiling bits, the post-processing bit and
+        // the gain.
+        let mut f = Bits::default();
+        f.put(60, FRAME_LEN_BITS);
+        f.put(0b0_11_10_11_10, 9);
+        f.put(0, 1 + 8);
+        f.put(0b11, 2); // trim counts follow; one at the start
+        f.put(5, TRIM_BITS);
+        f.put(0, 60 - 45);
+        assert!(clear_trims(&mut f, 2));
+        assert_eq!(read_bits(f.bytes(), 35, TRIM_BITS), 0);
     }
 
     #[test]

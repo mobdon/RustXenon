@@ -49,12 +49,13 @@ static CLIENTS: AtomicU32 = AtomicU32::new(0);
 static TICKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Held while a render client's callback runs and while one decoder context
-/// is drained. Inside the callback the title locks each context it updates
-/// (through the decoder's lock register, which here is plain memory),
-/// copies the context out, edits the copy and writes all of it back. A
-/// decoder round in between would be undone by that write-back (the old read
-/// offset comes back and the same sound is decoded twice), so decoding waits
-/// for the callback, as the hardware does for a locked context.
+/// is drained. While the callback runs (itself, or a guest thread it waits
+/// for) the title locks each context it updates through the decoder's lock
+/// register, which here is plain memory, copies the context out, edits the
+/// copy and writes all of it back. A decoder round in between would be
+/// undone by that write-back (the old read offset comes back and the same
+/// sound is decoded twice), so decoding waits for the callback, as the
+/// hardware does for a locked context.
 static APU: Mutex<()> = Mutex::new(());
 
 pub fn x_audio_unregister_render_driver_client(_: &Runtime, c: &mut Context) {
