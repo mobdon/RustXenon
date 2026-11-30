@@ -537,7 +537,11 @@ impl Cheats {
             }
         }
         for cheat in &mut self.config.game_cheats {
-            if cheat.flag.is_some_and(|at| at as usize >= rt.mem.len()) {
+            // With guarded memory, reading a page the game never got would
+            // stop the run as a wild pointer of the game's.
+            let outside =
+                |at: u32| at as usize >= rt.mem.len() || !xenon_rt::guard::readable(at, 1);
+            if cheat.flag.is_some_and(outside) {
                 let name = &cheat.name;
                 log(&format!(
                     "game cheat {name:?}: its flag is outside the game's memory, so its row shows no state"
@@ -592,17 +596,20 @@ impl Cheats {
             return;
         }
         let me = Me { player, char };
+        // Asked every frame, first: the game can change pack without
+        // restarting (another pack's save, a new game from its menu), and
+        // nothing of the old pack may be asked for after that. Not with the
+        // refresh below: a save load sets the game's clock to the save's,
+        // which can put the next refresh hours off.
+        let pack = self.call(rt, c, N::Pack, []).result;
+        if pack != self.pack {
+            self.use_pack(rt, pack);
+        }
         if DIALLED.swap(false, Ordering::Relaxed) {
             self.menu.open();
         }
         if reached(now, self.refresh_at) {
             self.refresh_at = now.wrapping_add(REFRESH_MS);
-            // Asked again each time: the game can change pack without
-            // restarting (another pack's save, a new game from its menu).
-            let pack = self.call(rt, c, N::Pack, []).result;
-            if pack != self.pack {
-                self.use_pack(rt, pack);
-            }
             for t in REFRESHED {
                 if self.menu.is_on(t) {
                     self.switch(rt, c, me, t, true);
@@ -1148,6 +1155,10 @@ mod tests {
             N::VehicleColours => (0..2).for_each(|i| out(1 + i, w.colours[i])),
             N::Pack => rt.mem.write_u32(rt.mem.read_u32(rec), w.pack),
             N::ModelExists => answer(!w.no_model),
+            // As the game's own cheat that stays on does: it flips its flag.
+            N::GameCheat if args[0] == FLAG_CHEAT => {
+                rt.mem.write_u8(FLAG, (rt.mem.read_u8(FLAG) == 0) as u8)
+            }
             _ => {}
         }
         w.calls.push((I, args));
@@ -1275,6 +1286,8 @@ mod tests {
 
     /// A byte of the stand-in game's memory, clear of the menu's block.
     const FLAG: u32 = 0xf000;
+    /// The number of the stand-in game's cheat that flips [`FLAG`].
+    const FLAG_CHEAT: u32 = 30;
     /// An add-on pack's own file: a vehicle, a weapon set, a game cheat
     /// that stays on (its flag is [`FLAG`]) and one that only runs.
     const PACK_FILE: &str = r#"
@@ -1293,11 +1306,11 @@ mod tests {
         number = 7
     "#;
 
-    /// The stand-in game now runs add-on pack `pack`; a second passes, so
-    /// the menu has asked.
+    /// The stand-in game now runs add-on pack `pack`; a frame passes, so the
+    /// menu has asked.
     fn run_pack(rt: &Runtime, s: &mut Cheats, pack: u32) {
         world(|w| w.pack = pack);
-        until_refresh(rt, s, N::Pack);
+        frame(rt, s, 0);
     }
 
     /// How many vehicles, weapon sets and game cheats the menu offers.
@@ -1627,9 +1640,15 @@ mod tests {
         let bike = config::model_hash("packbike");
         assert_eq!(only(&calls, N::RequestModel), [&[bike][..]]);
         assert!(s.spawn.is_some(), "still loading");
-        // Pack 1 has no file: the main file's rows alone. The menu starts
-        // over, and the spawn that named a vehicle by its place is dropped.
-        run_pack(&rt, &mut s, 1);
+        // The game changes pack with that spawn pending. On the very next
+        // frame the old pack's model is asked for no more: the natives that
+        // load one read through a model the game does not have.
+        world(|w| w.pack = 1);
+        let calls = frame(&rt, &mut s, 0);
+        let loads = [N::RequestModel, N::ModelLoaded, N::ModelUnneeded];
+        assert!(calls.iter().all(|c| !loads.contains(&c.0)), "{calls:?}");
+        // Pack 1 has no file: the main file's rows alone, and the menu
+        // starts over.
         assert_eq!((s.pack, offered(&s)), (1, [1, 1, 0]));
         assert!(s.spawn.is_none() && !s.menu.is_open());
         // Back to pack 2, then to the base game: the file is read again,
@@ -1638,6 +1657,20 @@ mod tests {
         assert_eq!(offered(&s), [2, 2, 2]);
         run_pack(&rt, &mut s, 0);
         assert_eq!((s.pack, offered(&s)), (0, [1, 1, 0]));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_pack_change_shows_though_a_save_load_set_the_clock_back() {
+        let dir = mod_dir("clock-back", &[("cheats-pack1.toml", PACK_FILE)]);
+        let (rt, mut s, _l) = rig_in(dir.clone());
+        world(|w| w.time = 10 * REFRESH_MS);
+        frame(&rt, &mut s, 0);
+        // Another pack's save, made earlier in its game: the game's clock
+        // is now the save's, far before the menu's next refresh.
+        world(|w| w.time = 0);
+        run_pack(&rt, &mut s, 1);
+        assert_eq!((s.pack, offered(&s)), (1, [2, 2, 2]));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1653,15 +1686,19 @@ mod tests {
         };
         open_at(&rt, &mut s, menu::Row::GameCheat(0));
         assert_eq!(state(&mut s), "Off");
-        // A runs the game's cheat by its number. The row and the message
-        // show the game's own flag, not what the menu last asked for.
+        // A runs the game's cheat by its number, and the game flips its
+        // flag: the message and the row show the flag as it is afterwards.
         let calls = frame(&rt, &mut s, A);
-        assert_eq!(only(&calls, N::GameCheat), [&[30][..]]);
+        assert_eq!(only(&calls, N::GameCheat), [&[FLAG_CHEAT][..]]);
+        assert_eq!(s.status.as_ref().unwrap().0, "Stays on on");
+        assert_eq!(state(&mut s), "On");
+        frame(&rt, &mut s, A);
         assert_eq!(s.status.as_ref().unwrap().0, "Stays on off");
+        assert_eq!(state(&mut s), "Off");
+        // The game clears or sets the flag itself at times (a death, a save
+        // load, its phone): the row follows the game, not the menu's presses.
         rt.mem.write_u8(FLAG, 1);
         assert_eq!(state(&mut s), "On");
-        rt.mem.write_u8(FLAG, 0);
-        assert_eq!(state(&mut s), "Off");
         // One without a flag only runs, and says its name.
         open_at(&rt, &mut s, menu::Row::GameCheat(1));
         let calls = frame(&rt, &mut s, A);

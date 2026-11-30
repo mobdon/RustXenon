@@ -30,6 +30,11 @@
 //! `cheats-pack<n>.toml` for pack number `n`, in the same form. While the game runs that pack the
 //! menu adds the file's vehicles, weapon sets and game cheats to the main
 //! file's; nothing else is read from it.
+//!
+//! A build from before `game_cheats` refuses a `cheats.toml` that lists
+//! them, as it does any key it does not know, and runs without the menu.
+//! Where such a build shares the mod folder, list them in the packs' files
+//! only: it never reads those.
 
 use serde::Deserialize;
 
@@ -54,6 +59,9 @@ const GAME_CHEATS: u32 = 32;
 /// Most game cheat rows: with them the Weapons tab is as long as the
 /// Player tab, the longest the menu's text block was sized for.
 pub const MAX_GAME_CHEATS: usize = 6;
+/// Longest game cheat name. It is drawn as its row's name, and has to end
+/// before the column the row's On or Off starts in.
+const MAX_ROW_NAME: usize = 20;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Config {
@@ -220,7 +228,11 @@ pub fn parse(text: &str, warn: &mut Vec<String>) -> Config {
     }
     for g in file.game_cheats {
         let checked = shown_name(&g.name).and_then(|_| {
-            if g.name.contains("  ") {
+            if g.name.len() > MAX_ROW_NAME {
+                Err(format!(
+                    "name must be at most {MAX_ROW_NAME} characters, to end before On or Off"
+                ))
+            } else if g.name.contains("  ") {
                 // The menu splits a row at two spaces: name, then choice.
                 Err("name must not have two spaces together".into())
             } else if g.number >= GAME_CHEATS {
@@ -379,6 +391,14 @@ mod tests {
         assert_eq!(c.game_cheats.len(), MAX_GAME_CHEATS);
         assert_eq!(c.game_cheats.last().unwrap().name, "c5");
         assert_eq!(warn.len(), 1, "{warn:?}");
+        // A name as long as its column, and one character longer.
+        let (fits, long) = ("n".repeat(MAX_ROW_NAME), "n".repeat(MAX_ROW_NAME + 1));
+        let (c, warn) = parsed(&(cheat_entry(&fits, 0) + &cheat_entry(&long, 0)));
+        assert_eq!(c.game_cheats.len(), 1);
+        assert!(
+            warn.len() == 1 && warn[0].contains("at most 20"),
+            "{warn:?}"
+        );
         // A number that is not one, or a flag that is no address.
         assert_eq!(parsed(&cheat_entry("c", 0).replace("0", "-1")).1.len(), 1);
         assert_eq!(parsed(&(cheat_entry("c", 0) + "flag = -1")).1.len(), 1);
@@ -420,6 +440,11 @@ mod tests {
             assert!(parsed(other).0.has_other_keys(), "{other}");
         }
         assert!(!Config::default().has_other_keys());
+        // Nor do they change the menu: only the three lists are taken.
+        let others = format!("helmets = 9\ntext_key = \"P\"\n{accent}\n{colours}");
+        let (mut main, before) = (parsed(main_text).0, parsed(main_text).0);
+        assert_eq!(main.add(parsed(&others).0), 0);
+        assert_eq!(main, before);
         // Both files' game cheats together keep to the menu's rows, the
         // main file's first.
         let full: String = (0..MAX_GAME_CHEATS)
@@ -434,8 +459,8 @@ mod tests {
     #[test]
     fn limits_hold_at_the_edge_and_one_past_it() {
         let n = |text: &str| {
-            let mut warn = Vec::new();
-            (parse(text, &mut warn), warn.len())
+            let (config, warn) = parsed(text);
+            (config, warn.len())
         };
         assert_eq!(n("helmets = 32").0.helmets, 32);
         assert_eq!(n("text_key = \"ABCDEFGHIJKLMNO\"").1, 0);
