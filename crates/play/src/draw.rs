@@ -770,7 +770,7 @@ impl Cv<'_> {
             let p = &img.rgba[(j * img.w + i) * 4..][..4];
             [p[0] as f32, p[1] as f32, p[2] as f32, p[3] as f32 / 255.0]
         };
-        self.shape((x, y, w, h), r, |u, v, ..| {
+        self.shape((x, y, w, h), r, |u, v, _, _, _| {
             // Pixel centres, clamped at the edges.
             let fx = (u / w * img.w as f32 - 0.5).clamp(0.0, (img.w - 1) as f32);
             let fy = (v / h * img.h as f32 - 0.5).clamp(0.0, (img.h - 1) as f32);
