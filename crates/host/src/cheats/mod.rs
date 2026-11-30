@@ -577,7 +577,17 @@ impl Cheats {
     /// The game time, when this is the first call of a new game frame.
     fn new_frame(&mut self, rt: &Runtime, c: &mut Context) -> Option<u32> {
         let now = self.call(rt, c, N::GameTimer, [Arg::Slot(0)]).slot(0);
-        (self.frame.replace(now) != Some(now)).then_some(now)
+        let before = self.frame.replace(now);
+        if before.is_some_and(|b| !reached(now, b)) {
+            // A save load set the game's clock back to the save's. What was
+            // timed on the old clock would wait for it to catch up, for
+            // hours: the refresh is due now, and the message and the
+            // vehicle being loaded belong to the game that was left.
+            self.refresh_at = now;
+            self.status = None;
+            self.spawn = None;
+        }
+        (before != Some(now)).then_some(now)
     }
 
     /// Once a game frame, at game time `now`, for the player `player`
@@ -1355,6 +1365,31 @@ mod tests {
         world(|w| assert_eq!(w.calls.len(), 1, "only the timer"));
         // Next frame: drawn again.
         assert!(!only(&frame(&rt, &mut s, 0), N::DrawRect).is_empty());
+    }
+
+    #[test]
+    fn the_games_clock_going_back_starts_the_menus_timers_over() {
+        let (rt, mut s, _l) = rig();
+        world(|w| w.time = 100 * REFRESH_MS);
+        press(&rt, &mut s, Toggle::God);
+        open_at(&rt, &mut s, menu::Row::Spawn);
+        frame(&rt, &mut s, A);
+        assert!(s.status.is_some() && s.spawn.is_some());
+        // A save load puts the game's clock back to the save's. God mode is
+        // set again within a second on the new clock, not once it has caught
+        // up with the old one; the old game's message and spawn are gone.
+        world(|w| w.time = 0);
+        let set_again = until_refresh(&rt, &mut s, N::PlayerInvincible);
+        assert_eq!(set_again, [[PLAYER, 1]]);
+        assert!(s.status.is_none() && s.spawn.is_none());
+        // The clock wrapping round is not it going back: a message from
+        // just before the wrap is still there just after it.
+        world(|w| w.time = u32::MAX - FRAME_MS);
+        frame(&rt, &mut s, 0);
+        s.say("still here".into(), u32::MAX);
+        world(|w| w.time = 0);
+        frame(&rt, &mut s, 0);
+        assert!(s.status.is_some());
     }
 
     #[test]
