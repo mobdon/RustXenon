@@ -1,6 +1,7 @@
 //! A single-player cheat menu inside the game: money, god mode, health and
 //! armour, infinite ammunition, weapon levels, clearing the wanted level,
-//! spawning a vehicle, vehicle colours and repair.
+//! spawning a vehicle, vehicle colours, repair and a fixed motorbike
+//! helmet.
 //!
 //! It is a mod: it runs when the folder `<home>\mods\cheat-menu\` exists,
 //! the launcher has not switched it off (a `disabled` file in that folder),
@@ -14,6 +15,10 @@
 //! `hooks.toml`, see [`crate::natives`]), and draws the menu with the
 //! game's box and text natives, so it uses the game's font. While the menu
 //! is open the game does not see the buttons it uses ([`game_pad`]).
+//!
+//! The menu opens with both stick clicks, or from the game's phone: the
+//! phone's script hashes each number dialled with the native in the role
+//! `script_hash_key`, which the host wraps to see [`MENU_NUMBER`].
 
 mod config;
 mod layout;
@@ -55,7 +60,6 @@ enum N {
     MaxClip,
     SetClip,
     SetAmmo,
-    ModelExists,
     RequestModel,
     ModelLoaded,
     ModelUnneeded,
@@ -74,10 +78,13 @@ enum N {
     TextScale,
     TextColour,
     TextLiteral,
+    /// Hashes a string; the phone's script hashes each number dialled.
+    HashKey,
+    HelmetLook,
 }
 
 /// Each native's role name, in the order of [`N`].
-const ROLES: [(N, &str); 31] = [
+const ROLES: [(N, &str); 32] = [
     (N::Wait, "script_wait"),
     (N::GameTimer, "script_game_timer"),
     (N::AddMoney, "script_add_money"),
@@ -90,7 +97,6 @@ const ROLES: [(N, &str); 31] = [
     (N::MaxClip, "script_max_clip"),
     (N::SetClip, "script_set_clip"),
     (N::SetAmmo, "script_set_ammo"),
-    (N::ModelExists, "script_model_exists"),
     (N::RequestModel, "script_request_model"),
     (N::ModelLoaded, "script_model_loaded"),
     (N::ModelUnneeded, "script_model_unneeded"),
@@ -109,6 +115,8 @@ const ROLES: [(N, &str); 31] = [
     (N::TextScale, "script_text_scale"),
     (N::TextColour, "script_text_colour"),
     (N::TextLiteral, "script_text_literal"),
+    (N::HashKey, "script_hash_key"),
+    (N::HelmetLook, "script_helmet_look"),
 ];
 
 /// The game's text key whose text is one literal string, for the text
@@ -131,9 +139,14 @@ const FULL_ARMOUR: u32 = 100;
 /// Ammunition kept in the held weapon while infinite ammunition is on; the
 /// game caps it at the weapon's own maximum.
 const FULL_AMMO: u32 = 9999;
-/// God mode is set again this often, in case the game resets it (after a
-/// death, arrest or mission start).
-const GOD_REFRESH_MS: u32 = 1000;
+/// God mode and the helmet look are set again this often, in case the game
+/// resets them (after a death, arrest or mission start).
+const REFRESH_MS: u32 = 1000;
+/// Dialling this on the game's phone opens the menu. Short, so it is none
+/// of the game's own numbers.
+const MENU_NUMBER: &str = "1337";
+/// The helmet look that leaves the pick to the game.
+const RANDOM_HELMET: u32 = u32::MAX;
 /// How long a vehicle model may take to load before the spawn gives up.
 const SPAWN_TIMEOUT_MS: u32 = 5000;
 /// How long a status message stays.
@@ -141,6 +154,9 @@ const STATUS_MS: u32 = 3000;
 
 static STATE: Mutex<Option<Cheats>> = Mutex::new(None);
 static WAIT: OnceLock<GuestFn> = OnceLock::new();
+static HASH_KEY: OnceLock<GuestFn> = OnceLock::new();
+/// The menu's number was dialled; the next tick opens the menu.
+static DIALLED: AtomicBool = AtomicBool::new(false);
 /// Whether the menu is installed and whether it is open, for [`game_pad`].
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static OPEN: AtomicBool = AtomicBool::new(false);
@@ -185,8 +201,8 @@ pub fn install(rt: &mut Runtime, sha256: &str, home: &Path, net: NetMode) {
     *STATE.lock().unwrap() = Some(Cheats::new(rt, natives, block, config));
     crate::hook_roles::wrap(
         rt,
-        [natives[N::Wait as usize]],
-        [(&WAIT, wait)],
+        [natives[N::Wait as usize], natives[N::HashKey as usize]],
+        [(&WAIT, wait), (&HASH_KEY, hash_key)],
         "cheat menu",
     );
     ACTIVE.store(true, Ordering::Relaxed);
@@ -204,6 +220,30 @@ fn wait(rt: &Runtime, c: &mut Context) {
         }
     }
     (WAIT.get().unwrap())(rt, c);
+}
+
+/// The wrapped string hash: notes when the string is the menu's number,
+/// then hashes as the game does. Other scripts hash other strings.
+fn hash_key(rt: &Runtime, c: &mut Context) {
+    // Before the original: its result overwrites the argument.
+    let text = crate::natives::arg(rt, c.r[3] as u32, 0);
+    if is_menu_number(rt, text) {
+        DIALLED.store(true, Ordering::Relaxed);
+    }
+    (HASH_KEY.get().unwrap())(rt, c);
+}
+
+/// Whether the zero-ended string at `text` is exactly [`MENU_NUMBER`].
+fn is_menu_number(rt: &Runtime, text: u32) -> bool {
+    let want = MENU_NUMBER.as_bytes();
+    let end = text.checked_add(want.len() as u32);
+    // A string outside guest memory is not ours to read.
+    if text == 0 || end.map_or(true, |e| e as usize >= rt.mem.len()) {
+        return false;
+    }
+    let mut got = [0u8; MENU_NUMBER.len() + 1];
+    rt.mem.read_bytes(text, &mut got);
+    got[..want.len()] == *want && got[want.len()] == 0
 }
 
 /// The pad the game sees: without the menu's buttons while it is open, and
@@ -269,8 +309,8 @@ struct Cheats {
     menu: Menu,
     /// Game time of the last frame handled.
     frame: Option<u32>,
-    /// When god mode is set again.
-    god_at: u32,
+    /// When god mode and the helmet look are set again.
+    refresh_at: u32,
     spawn: Option<Spawn>,
     /// A message under the rows, and the game time it goes.
     status: Option<(String, u32)>,
@@ -294,10 +334,11 @@ impl Cheats {
                 config.weapons.len(),
                 config.vehicles.len(),
                 !config.colours.is_empty(),
+                config.helmets as usize,
             ),
             config,
             frame: None,
-            god_at: 0,
+            refresh_at: 0,
             spawn: None,
             status: None,
         }
@@ -319,8 +360,17 @@ impl Cheats {
         let Some(me) = me else {
             return;
         };
-        if self.menu.god() && reached(now, self.god_at) {
-            self.god_mode(rt, c, me, true, now);
+        if DIALLED.swap(false, Ordering::Relaxed) {
+            self.menu.open();
+        }
+        if reached(now, self.refresh_at) {
+            self.refresh_at = now.wrapping_add(REFRESH_MS);
+            if self.menu.god() {
+                self.god_mode(rt, c, me, true);
+            }
+            if let Some(look) = self.menu.helmet() {
+                self.call(rt, c, N::HelmetLook, [Arg::Int(me.char), Arg::Int(look)]);
+            }
         }
         if self.menu.ammo() {
             self.fill_weapon(rt, c, me);
@@ -347,8 +397,14 @@ impl Cheats {
                 self.call(rt, c, N::AddMoney, [int(me.player), int(n)]);
                 self.say(format!("Added {}", menu::dollars(n)), now);
             }
+            Action::Helmet(look) => {
+                let index = look.unwrap_or(RANDOM_HELMET);
+                self.call(rt, c, N::HelmetLook, [int(me.char), int(index)]);
+                let shown = look.map_or("random".into(), |n| (n + 1).to_string());
+                self.say(format!("Bike helmet: {shown}"), now);
+            }
             Action::GodMode(on) => {
-                self.god_mode(rt, c, me, on, now);
+                self.god_mode(rt, c, me, on);
                 if on {
                     self.heal(rt, c, me);
                 }
@@ -405,10 +461,9 @@ impl Cheats {
         }
     }
 
-    fn god_mode(&mut self, rt: &Runtime, c: &mut Context, me: Me, on: bool, now: u32) {
+    fn god_mode(&self, rt: &Runtime, c: &mut Context, me: Me, on: bool) {
         let args = [Arg::Int(me.player), Arg::Int(on as u32)];
         self.call(rt, c, N::PlayerInvincible, args);
-        self.god_at = now.wrapping_add(GOD_REFRESH_MS);
     }
 
     fn heal(&self, rt: &Runtime, c: &mut Context, me: Me) {
@@ -476,11 +531,8 @@ impl Cheats {
             return self.say("Still loading the last vehicle".into(), now);
         }
         let v = &self.config.vehicles[vehicle];
-        let (name, model) = (v.name.clone(), v.model.clone());
+        let name = v.name.clone();
         let hash = self.models[vehicle];
-        if self.call(rt, c, N::ModelExists, [Arg::Int(hash)]).result == 0 {
-            return self.say(format!("No vehicle model {model} in this game"), now);
-        }
         self.call(rt, c, N::RequestModel, [Arg::Int(hash)]);
         self.spawn = Some(Spawn {
             vehicle,
@@ -686,7 +738,6 @@ mod tests {
         let answer = |v: bool| rt.mem.write_u32(rt.mem.read_u32(rec), v as u32);
         match ROLES[I].0 {
             N::GameTimer => out(0, w.time),
-            N::ModelExists => answer(true),
             N::CurrentWeapon => out(1, w.weapon.0),
             N::MaxClip => out(2, w.weapon.1),
             N::ModelLoaded => answer(w.loaded),
@@ -708,6 +759,7 @@ mod tests {
     }
 
     const CONFIG: &str = r#"
+        helmets = 3
         colours = [
             { name = "c0", rgb = [200, 0, 0] }, { name = "c1", rgb = [1, 1, 1] },
             { name = "c2", rgb = [2, 2, 2] }, { name = "c3", rgb = [3, 3, 3] },
@@ -729,7 +781,7 @@ mod tests {
         let lock = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         *world_lock() = Some(World::default());
         let mut rt = Runtime::new(xenon_rt::GuestMemory::new(1 << 16));
-        let fns = fakes!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30);
+        let fns = fakes!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31);
         let mut natives = [0; ROLES.len()];
         for (i, f) in fns.into_iter().enumerate() {
             natives[i] = FAKE + 4 * i as u32;
@@ -844,7 +896,7 @@ mod tests {
         assert_eq!(only(&calls, N::PlayerInvincible), [&[PLAYER, 1][..]]);
         assert_eq!(only(&calls, N::SetHealth), [&[CHAR, FULL_HEALTH][..]]);
         let mut again = 0;
-        for _ in 0..(GOD_REFRESH_MS / 16 + 1) {
+        for _ in 0..(REFRESH_MS / 16 + 1) {
             again += only(&frame(&rt, &mut s, 0), N::PlayerInvincible).len();
         }
         assert_eq!(again, 1);
@@ -854,6 +906,45 @@ mod tests {
             only(&calls, N::PlayerInvincible).is_empty(),
             "off stays off"
         );
+    }
+
+    #[test]
+    fn dialling_the_menus_number_opens_it() {
+        let (rt, mut s, _l) = rig();
+        rt.mem.write_bytes(0x200, b"1337\0");
+        rt.mem.write_bytes(0x210, b"13370\0");
+        rt.mem.write_bytes(0x220, b"133\0");
+        assert!(is_menu_number(&rt, 0x200));
+        assert!(!is_menu_number(&rt, 0x210) && !is_menu_number(&rt, 0x220));
+        assert!(!is_menu_number(&rt, 0) && !is_menu_number(&rt, u32::MAX - 2));
+        assert!(
+            !is_menu_number(&rt, (1 << 16) - 2),
+            "the end of guest memory"
+        );
+        DIALLED.store(true, Ordering::Relaxed);
+        frame(&rt, &mut s, 0);
+        assert!(s.menu.is_open());
+        assert!(!DIALLED.load(Ordering::Relaxed), "taken once");
+    }
+
+    #[test]
+    fn helmet_look_is_pinned_and_set_again() {
+        let (rt, mut s, _l) = rig();
+        open_at(&rt, &mut s, menu::Row::Helmet);
+        frame(&rt, &mut s, 0x0008);
+        frame(&rt, &mut s, 0);
+        let calls = frame(&rt, &mut s, A);
+        assert_eq!(only(&calls, N::HelmetLook), [&[CHAR, 0][..]]);
+        let mut again = 0;
+        for _ in 0..(REFRESH_MS / 16 + 1) {
+            again += only(&frame(&rt, &mut s, 0), N::HelmetLook).len();
+        }
+        assert_eq!(again, 1);
+        // Back to random: told once, not pinned again.
+        frame(&rt, &mut s, 0x0004);
+        frame(&rt, &mut s, 0);
+        let calls = frame(&rt, &mut s, A);
+        assert_eq!(only(&calls, N::HelmetLook), [&[CHAR, RANDOM_HELMET][..]]);
     }
 
     #[test]
@@ -981,7 +1072,7 @@ mod tests {
             assert_eq!(*n as usize, i, "{n:?}");
         }
         assert!(
-            MAX_LINES as usize > 1 + 10 + 1,
+            MAX_LINES as usize > 1 + 11 + 1,
             "title, every row and a status line"
         );
     }

@@ -7,6 +7,7 @@
 //! [[colours]]              # in the order of the game's colour numbers
 //! name = "black"
 //! rgb = [0, 0, 0]          # shown as a swatch beside the name
+//! helmets = 4              # motorbike helmet looks the player's model has
 //! [[vehicles]]
 //! name = "Shown in the menu"
 //! model = "model name in the game's vehicle data"
@@ -26,6 +27,8 @@ const MAX_NAME: usize = 24;
 const MAX_MODEL: usize = 32;
 /// Colour numbers are one byte in the game's vehicle data.
 const MAX_COLOURS: usize = 256;
+/// More helmet looks than any model has; a larger number is a typo.
+const MAX_HELMETS: u32 = 32;
 /// Ammunition the game's counters hold comfortably.
 const MAX_AMMO: u32 = 9999;
 /// Weapon type numbers are small; anything larger is a typo.
@@ -35,6 +38,8 @@ const MAX_WEAPON: u32 = 255;
 pub struct Config {
     /// Vehicle colours by number; none: no colour rows.
     pub colours: Vec<Colour>,
+    /// Motorbike helmet looks to choose from; 0: no helmet row.
+    pub helmets: u32,
     pub vehicles: Vec<Vehicle>,
     pub weapons: Vec<WeaponSet>,
 }
@@ -75,6 +80,8 @@ struct File {
     #[serde(default)]
     colours: Vec<Colour>,
     #[serde(default)]
+    helmets: u32,
+    #[serde(default)]
     vehicles: Vec<Vehicle>,
     #[serde(default)]
     weapons: Vec<WeaponSet>,
@@ -102,6 +109,11 @@ pub fn parse(text: &str, warn: &mut Vec<String>) -> Config {
         }
     } else {
         warn.push(format!("cheats.toml: more than {MAX_COLOURS} colours"));
+    }
+    if file.helmets <= MAX_HELMETS {
+        out.helmets = file.helmets;
+    } else {
+        warn.push(format!("cheats.toml: helmets is above {MAX_HELMETS}"));
     }
     for v in file.vehicles {
         match shown_name(&v.name).and_then(|_| model_name(&v.model)) {
@@ -218,6 +230,7 @@ mod tests {
     #[test]
     fn bad_entries_are_left_out_with_a_reason() {
         let text = r#"
+            helmets = 33
             colours = [{ name = "red", rgb = [255, 0, 0] }, { name = "~b~blue", rgb = [0, 0, 255] }]
             [[vehicles]]
             name = "Good"
@@ -249,7 +262,8 @@ mod tests {
         assert_eq!(c.colours[1].rgb, [0, 0, 255]);
         assert_eq!(c.vehicles.len(), 1);
         assert_eq!(c.weapons.len(), 1);
-        assert_eq!(warn.len(), 5, "{warn:?}");
+        assert_eq!(c.helmets, 0);
+        assert_eq!(warn.len(), 6, "{warn:?}");
         assert!(warn.iter().any(|w| w.contains("\"Bad model\"")));
     }
 

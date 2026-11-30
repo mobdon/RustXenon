@@ -41,6 +41,8 @@ pub enum Row {
     /// A vehicle colour: 0 the main one, 1 the second.
     Colour(usize),
     Repair,
+    /// The look of the helmet the player puts on for a motorbike.
+    Helmet,
 }
 
 /// What the player asked for.
@@ -63,6 +65,8 @@ pub enum Action {
         step: i32,
     },
     Repair,
+    /// Pin the motorbike helmet to this look; None leaves it to the game.
+    Helmet(Option<u32>),
 }
 
 /// The menu: whether it is open, the selected row and each row's choice.
@@ -75,6 +79,7 @@ pub struct Menu {
     open: bool,
     god: bool,
     ammo: bool,
+    helmet: Option<u32>,
     /// Buttons held at the last update, to see presses.
     held: u16,
     /// When a held direction fires again (game ms).
@@ -82,10 +87,10 @@ pub struct Menu {
 }
 
 impl Menu {
-    /// A menu with `weapon_sets` weapon choices and `vehicles` vehicles;
-    /// rows with nothing to choose from are left out, and the colour rows
-    /// when the game's colour count is unknown.
-    pub fn new(weapon_sets: usize, vehicles: usize, colours: bool) -> Menu {
+    /// A menu with `weapon_sets` weapon choices, `vehicles` vehicles and
+    /// `helmets` helmet looks; rows with nothing to choose from are left
+    /// out, and the colour rows when the game's colours are unknown.
+    pub fn new(weapon_sets: usize, vehicles: usize, colours: bool, helmets: usize) -> Menu {
         let mut rows = vec![Row::Money, Row::GodMode, Row::Heal, Row::InfiniteAmmo];
         if weapon_sets > 0 {
             rows.push(Row::Weapons);
@@ -98,12 +103,17 @@ impl Menu {
             rows.extend([Row::Colour(0), Row::Colour(1)]);
         }
         rows.push(Row::Repair);
+        if helmets > 0 {
+            rows.push(Row::Helmet);
+        }
         let choices = rows
             .iter()
             .map(|r| match r {
                 Row::Money => MONEY_STEPS.len(),
                 Row::Weapons => weapon_sets,
                 Row::Spawn => vehicles,
+                // The first choice is the game's own random pick.
+                Row::Helmet => helmets + 1,
                 _ => 0,
             })
             .collect();
@@ -115,6 +125,7 @@ impl Menu {
             open: false,
             god: false,
             ammo: false,
+            helmet: None,
             held: 0,
             repeat_at: 0,
         }
@@ -122,6 +133,16 @@ impl Menu {
 
     pub fn is_open(&self) -> bool {
         self.open
+    }
+
+    /// Opens the menu, as dialling its number on the game's phone does.
+    pub fn open(&mut self) {
+        self.open = true;
+    }
+
+    /// The helmet look pinned, if any.
+    pub fn helmet(&self) -> Option<u32> {
+        self.helmet
     }
 
     /// Whether god mode is on.
@@ -221,6 +242,10 @@ impl Menu {
                     None => format!("Colour {}  (in a vehicle)", part + 1),
                 },
                 Row::Repair => "Repair vehicle".into(),
+                Row::Helmet => match pick(i) {
+                    0 => "Bike helmet  < Random >".into(),
+                    n => format!("Bike helmet  < {n} >"),
+                },
             })
             .collect()
     }
@@ -244,6 +269,10 @@ impl Menu {
             Row::Spawn => Action::Spawn(pick),
             Row::Colour(_) => return None,
             Row::Repair => Action::Repair,
+            Row::Helmet => {
+                self.helmet = pick.checked_sub(1).map(|n| n as u32);
+                Action::Helmet(self.helmet)
+            }
         })
     }
 }
@@ -281,7 +310,7 @@ mod tests {
     }
 
     fn opened(weapons: usize, vehicles: usize, colours: bool) -> Menu {
-        let mut m = Menu::new(weapons, vehicles, colours);
+        let mut m = Menu::new(weapons, vehicles, colours, 0);
         tap(&mut m, OPEN_COMBO, 0);
         assert!(m.is_open());
         m
@@ -307,9 +336,9 @@ mod tests {
 
     #[test]
     fn rows_without_choices_are_left_out() {
-        let all = Menu::new(3, 2, true);
+        let all = Menu::new(3, 2, true, 0);
         assert_eq!(all.rows().len(), 10);
-        let bare = Menu::new(0, 0, false);
+        let bare = Menu::new(0, 0, false, 0);
         assert_eq!(
             bare.rows(),
             [
@@ -325,7 +354,7 @@ mod tests {
 
     #[test]
     fn combo_opens_and_closes_and_one_click_does_not() {
-        let mut m = Menu::new(0, 0, false);
+        let mut m = Menu::new(0, 0, false, 0);
         tap(&mut m, LEFT_STICK_CLICK, 0);
         assert!(!m.is_open());
         // One stick held, then the other: the combo completes on the second.
@@ -346,7 +375,7 @@ mod tests {
 
     #[test]
     fn closed_menu_ignores_the_pad() {
-        let mut m = Menu::new(0, 0, false);
+        let mut m = Menu::new(0, 0, false, 0);
         assert_eq!(tap(&mut m, A, 0), None);
         tap(&mut m, DOWN, 10);
         assert_eq!(m.selected(), 0);
@@ -442,6 +471,30 @@ mod tests {
         assert_eq!(t[6], "Spawn  < Bike >");
         assert_eq!(t[7], "Colour 1  < 1 White >");
         assert_eq!(t[8], "Colour 2  < 117 >");
+    }
+
+    #[test]
+    fn helmet_row_pins_a_look_or_leaves_it_random() {
+        let mut m = Menu::new(0, 0, false, 3);
+        m.open();
+        tap(&mut m, UP, 10);
+        assert_eq!(m.rows()[m.selected()], Row::Helmet);
+        assert_eq!(tap(&mut m, A, 20), Some(Action::Helmet(None)));
+        tap(&mut m, RIGHT, 30);
+        tap(&mut m, RIGHT, 40);
+        assert_eq!(tap(&mut m, A, 50), Some(Action::Helmet(Some(1))));
+        assert_eq!(m.helmet(), Some(1));
+        assert_eq!(
+            m.texts(&[], &[], &[], None).last().unwrap(),
+            "Bike helmet  < 2 >"
+        );
+        tap(&mut m, RIGHT, 60);
+        tap(&mut m, RIGHT, 70); // wraps to Random
+        assert_eq!(tap(&mut m, A, 80), Some(Action::Helmet(None)));
+        assert_eq!(
+            m.texts(&[], &[], &[], None).last().unwrap(),
+            "Bike helmet  < Random >"
+        );
     }
 
     #[test]
