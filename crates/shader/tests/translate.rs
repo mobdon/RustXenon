@@ -149,7 +149,7 @@ fn pixel_param_gen() {
         assert_eq!(t.info.interpolators_read, 0b01);
         has(&t, "@builtin(position) xe_frag_coord: vec4<f32>,");
         has(&t, "override xe_scale: f32 = 1.0;");
-        has(&t, "let xy = floor(input.xe_frag_coord.xy / xe_scale);");
+        has(&t, "let xy = floor(input.xe_frag_coord.xy) / xe_scale;");
         assert!(!t.wgsl.contains("r[1] = input.i1;"));
         t
     };

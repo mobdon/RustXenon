@@ -83,8 +83,9 @@
 //!   are written to their register on entry from `@builtin(position)` and
 //!   `@builtin(front_facing)`, after the interpolators are copied. Such a
 //!   module declares `override xe_scale: f32 = 1.0`, the host pixels per
-//!   guest pixel, which divides the host position before it is rounded
-//!   down; the drawer can set it per pipeline.
+//!   guest pixel, which divides the host position after it is rounded
+//!   down, so each host pixel has its own position in guest pixels; the
+//!   drawer can set it per pipeline.
 //!
 //! Instruction code reads these through accessor functions (`xe_fetch`,
 //! `xe_bool`, `xe_loop`, `xe_window_base`, `xe_vertex_base`, `xe_alpha_ref`,
