@@ -1315,7 +1315,11 @@ fn rows(v: &View) -> Vec<Row> {
             .map(|m| Row {
                 title: m.name.clone(),
                 sub: if m.folder { "folder" } else { "file" }.into(),
-                tag: None,
+                tag: match (m.folder, m.on) {
+                    (true, true) => Some(("on", 0x1c4a0c, GREEN_HI)),
+                    (true, false) => Some(("off", 0x3a3a3a, SUB)),
+                    (false, _) => None,
+                },
                 tile: initials(&m.name),
                 seed: seed_of(&m.name),
             })
@@ -1542,8 +1546,8 @@ fn empty(cv: &mut Cv, l: &Lay, page: Page, home: &Path) {
         ("Put each mod in its own folder in:", WHITE),
         (&*path, GREEN_HI),
         ("", WHITE),
-        ("Games do not load mods yet: this is", WHITE),
-        ("where they will come from.", WHITE),
+        ("A game loads the mods it knows, such", WHITE),
+        ("as cheat-menu, while they are on.", WHITE),
         ("", WHITE),
         ("Press A (Enter) to open the folder.", SUB),
         ("Press Y (F5 on a keyboard) to look again.", SUB),
@@ -1626,6 +1630,10 @@ fn details(cv: &mut Cv, l: &Lay, v: &View, pulse: f32) {
                     y += 4.0;
                     let kind = if m.folder { "Folder" } else { "File" };
                     pair(cv, &mut y, kind, &dir.join(&m.name).to_string_lossy());
+                    if m.folder {
+                        let state = if m.on { "On" } else { "Off" };
+                        pair(cv, &mut y, "Left or right switches it", state);
+                    }
                 }
                 None => {
                     preview(cv, "?");
@@ -1777,6 +1785,7 @@ mod tests {
             .map(|i| Mod {
                 name: format!("Mod {i}"),
                 folder: i % 2 == 0,
+                on: i % 4 == 0,
             })
             .collect()
     }

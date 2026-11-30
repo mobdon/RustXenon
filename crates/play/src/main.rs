@@ -426,6 +426,7 @@ impl App {
             Act::Left | Act::Right if self.page == Page::Settings => {
                 self.change(if a == Act::Left { -1 } else { 1 })
             }
+            Act::Left | Act::Right if self.page == Page::Mods => self.switch_mod(),
             Act::Left | Act::Right => {}
             Act::Go => match self.page {
                 Page::Games => self.start(),
@@ -529,6 +530,26 @@ impl App {
             }
         }
         0
+    }
+
+    /// Switches the selected mod folder on or off; a file has no switch.
+    fn switch_mod(&mut self) {
+        let Some(m) = self
+            .mods
+            .get(self.sel[Page::Mods as usize])
+            .filter(|m| m.folder)
+        else {
+            return;
+        };
+        let (name, on) = (m.name.clone(), !m.on);
+        match xenon_play::set_mod_on(&self.home, &name, on) {
+            Ok(()) => self.note = None,
+            Err(e) => {
+                log(&format!("cannot switch mod {name}: {e}"));
+                self.note = Some(format!("Cannot switch {name}: {e}"));
+            }
+        }
+        self.refresh();
     }
 
     /// Opens the mods folder in the file manager, making it if it is missing.
