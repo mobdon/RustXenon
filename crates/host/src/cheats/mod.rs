@@ -1,12 +1,18 @@
-//! A single-player cheat menu inside the game: money, god mode, health and
-//! armour, infinite ammunition, weapon levels, clearing the wanted level,
-//! spawning a vehicle, vehicle colours, repair and a fixed motorbike
-//! helmet.
+//! A single-player cheat menu inside the game, in four tabs the shoulder
+//! buttons switch between. Player: money, god mode, health and armour,
+//! never wanted, setting and clearing the wanted level, fast run and a
+//! fixed motorbike helmet. Weapons: infinite ammunition and weapon levels.
+//! Vehicle: spawning one, its colours, repair and vehicle god mode. World:
+//! the time of day, the weather, slow motion and no gravity.
 //!
 //! It is a mod: it runs when the folder `<home>\mods\cheat-menu\` exists,
 //! the launcher has not switched it off (a `disabled` file in that folder),
 //! and the game is offline. `cheats.toml` there lists the vehicles and
 //! weapon levels (see [`config`]); without it the menu has the other rows.
+//! It may also list built-in cheats of the game itself, which get a row
+//! each on the Weapons tab. While the game runs an add-on pack, the pack's
+//! own file there (`cheats-pack<n>.toml`) adds its vehicles, weapon sets
+//! and game cheats: an add-on has models and weapons the base game lacks.
 //!
 //! The game's script machine calls the native in the role `script_wait`
 //! from every script, every frame. The host wraps it; on the first call of
@@ -26,10 +32,10 @@ mod menu;
 
 use crate::kernel::net::NetMode;
 use crate::natives::{Arg, Caller, Reply, CALL_BYTES};
-use config::Config;
+use config::{Config, GameCheat};
 use layout::Shape;
-use menu::{Action, Menu};
-use std::path::Path;
+use menu::{Action, Menu, Toggle};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use xenon_input::Pad;
@@ -84,10 +90,36 @@ enum N {
     RemoveHelmet,
     GiveHelmet,
     PlayerChar,
+    PoliceIgnorePlayer,
+    SetMaxWanted,
+    /// Lands later unless [`N::ApplyWanted`] follows.
+    SetWanted,
+    ApplyWanted,
+    RunSpeed,
+    VehicleCanBeDamaged,
+    VehicleShowsDamage,
+    VehicleProofs,
+    VehicleTyresCanBurst,
+    SetTime,
+    /// Does not check its weather type: only 0 to 7 may be passed.
+    ForceWeather,
+    ReleaseWeather,
+    TimeScale,
+    GravityOff,
+    /// The shadow of the next text drawn.
+    TextShadow,
+    /// The add-on pack the game runs, as its result; 0 is the base game.
+    Pack,
+    /// Runs a built-in cheat of the game by number. It does not check the
+    /// number: only one the config let through may be passed.
+    GameCheat,
+    /// Whether the game has a model, by its hash. Unlike the natives that
+    /// load one, it is safe to ask about a model the game does not have.
+    ModelExists,
 }
 
 /// Each native's role name, in the order of [`N`].
-const ROLES: [(N, &str); 35] = [
+const ROLES: [(N, &str); 53] = [
     (N::Wait, "script_wait"),
     (N::GameTimer, "script_game_timer"),
     (N::AddMoney, "script_add_money"),
@@ -123,9 +155,28 @@ const ROLES: [(N, &str); 35] = [
     (N::RemoveHelmet, "script_remove_helmet"),
     (N::GiveHelmet, "script_give_helmet"),
     (N::PlayerChar, "script_player_char"),
+    (N::PoliceIgnorePlayer, "script_police_ignore_player"),
+    (N::SetMaxWanted, "script_set_max_wanted"),
+    (N::SetWanted, "script_set_wanted"),
+    (N::ApplyWanted, "script_apply_wanted"),
+    (N::RunSpeed, "script_run_speed"),
+    (N::VehicleCanBeDamaged, "script_vehicle_can_be_damaged"),
+    (N::VehicleShowsDamage, "script_vehicle_shows_damage"),
+    (N::VehicleProofs, "script_vehicle_proofs"),
+    (N::VehicleTyresCanBurst, "script_vehicle_tyres_can_burst"),
+    (N::SetTime, "script_set_time"),
+    (N::ForceWeather, "script_force_weather"),
+    (N::ReleaseWeather, "script_release_weather"),
+    (N::TimeScale, "script_time_scale"),
+    (N::GravityOff, "script_gravity_off"),
+    (N::TextShadow, "script_text_shadow"),
+    (N::Pack, "script_addon_pack"),
+    (N::GameCheat, "script_game_cheat"),
+    (N::ModelExists, "script_model_exists"),
 ];
 
-/// Text lines: the title, the rows, the status line, with room to spare.
+/// Text lines: the title, the largest tab's rows, the status line and the
+/// tab names, with room to spare.
 const MAX_LINES: u32 = 16;
 /// Bytes per line, its closing zero included; longer text is cut.
 const LINE_BYTES: u32 = 64;
@@ -135,8 +186,15 @@ const TEXT_AT: u32 = CALL_BYTES;
 /// Room for the text key: the game copies at most this many bytes of one.
 const KEY_BYTES: u32 = 16;
 const LINES_AT: u32 = TEXT_AT + KEY_BYTES;
-const BLOCK_BYTES: u32 = LINES_AT + MAX_LINES * LINE_BYTES;
+/// Each line has a buffer for its name and one for its choice.
+const BLOCK_BYTES: u32 = LINES_AT + 2 * MAX_LINES * LINE_BYTES;
 
+/// The width of the game's own text for its height: its default scale is
+/// 0.48 across and 1.12 down. Equal scales draw letters too wide.
+const TEXT_WIDTH: f32 = 0.48 / 1.12;
+/// The text-shadow native's arguments for none: amount, then a colour
+/// (red, green, blue, alpha), as the game's scripts pass them.
+const NO_SHADOW: [u32; 5] = [0, 0, 0, 0, 255];
 const TITLE: &str = "Cheats";
 const LEAVE_FIRST: &str = "Leave the vehicle first";
 /// Full health and armour; the game caps them at its own maximum.
@@ -145,9 +203,30 @@ const FULL_ARMOUR: u32 = 100;
 /// Ammunition kept in the held weapon while infinite ammunition is on; the
 /// game caps it at the weapon's own maximum.
 const FULL_AMMO: u32 = 9999;
-/// God mode and the helmet look are set again this often, in case the game
-/// resets them (after a death, arrest or mission start).
+/// The toggles in [`REFRESHED`] and the helmet look are set again this
+/// often, in case the game resets them (after a death, arrest or mission
+/// start, or when it rebuilds the character).
 const REFRESH_MS: u32 = 1000;
+/// The toggles set again every [`REFRESH_MS`] while on. Infinite ammunition
+/// runs every frame instead, and nothing resets gravity.
+const REFRESHED: [Toggle; 5] = [
+    Toggle::God,
+    Toggle::NeverWanted,
+    Toggle::FastRun,
+    Toggle::VehicleGod,
+    Toggle::SlowMotion,
+];
+/// The highest wanted level the player can gain while never wanted is on.
+const NO_WANTED: u32 = 0;
+/// Run speed multipliers; the game's own scripts go no higher than this.
+const FAST_RUN: f32 = 1.45;
+const NORMAL_RUN: f32 = 1.0;
+/// Time scales.
+const SLOW_MOTION: f32 = 0.4;
+const NORMAL_TIME: f32 = 1.0;
+/// The minute the time row sets with its hour.
+const ON_THE_HOUR: u32 = 0;
+const VEHICLE_FIRST: &str = "Get in a vehicle first";
 /// Dialling this on the game's phone opens the menu. Short, so it is none
 /// of the game's own numbers.
 const MENU_NUMBER: &str = "1337";
@@ -186,36 +265,24 @@ static SWALLOWED: AtomicU16 = AtomicU16::new(0);
 /// after the kernel is installed and before [`Runtime::share`].
 pub fn install(rt: &mut Runtime, sha256: &str, home: &Path, net: NetMode) {
     let dir = home.join(MODS_DIR).join(MOD_DIR);
-    let say = |s: &str| crate::log(&format!("cheat menu: {s}"));
     match wanted(&dir, net) {
         Wanted::NoMod => return,
-        Wanted::Off(why) => return say(why),
+        Wanted::Off(why) => return log(why),
         Wanted::On => {}
     }
-    let mut warn = Vec::new();
-    let config = match std::fs::read_to_string(dir.join(CONFIG_FILE)) {
-        Ok(t) => config::parse(&t, &mut warn),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Config::default(),
-        Err(e) => {
-            warn.push(format!("{CONFIG_FILE}: {e}"));
-            Config::default()
-        }
-    };
-    for w in &warn {
-        say(w);
-    }
+    let config = read_config(&dir, CONFIG_FILE);
     if config.text_key.is_empty() {
-        return say("off: cheats.toml needs text_key, the game's text key for a literal string");
+        return log("off: cheats.toml needs text_key, the game's text key for a literal string");
     }
     let names = ROLES.map(|r| r.1);
     let Some(natives) = crate::hook_roles::roles(sha256, names) else {
-        return say("off: this game's hook file does not name the natives it needs");
+        return log("off: this game's hook file does not name the natives it needs");
     };
     if let Some(i) = natives.iter().position(|&a| rt.function(a).is_none()) {
-        return say(&format!("off: this build lacks the native {}", names[i]));
+        return log(&format!("off: this build lacks the native {}", names[i]));
     }
     let block = crate::kernel::k().pool_alloc(rt, BLOCK_BYTES);
-    *STATE.lock().unwrap() = Some(Cheats::new(rt, natives, block, config));
+    *STATE.lock().unwrap() = Some(Cheats::new(rt, natives, block, config, dir));
     crate::hook_roles::wrap(
         rt,
         [natives[N::Wait as usize], natives[N::HashKey as usize]],
@@ -223,7 +290,35 @@ pub fn install(rt: &mut Runtime, sha256: &str, home: &Path, net: NetMode) {
         "cheat menu",
     );
     ACTIVE.store(true, Ordering::Relaxed);
-    say("on: click both sticks (C and X on the keyboard) to open it");
+    log("on: click both sticks (C and X on the keyboard) to open it");
+}
+
+/// A line in the game's log, under the mod's name.
+fn log(text: &str) {
+    crate::log(&format!("cheat menu: {text}"));
+}
+
+/// The file of add-on pack `pack`'s own rows, beside [`CONFIG_FILE`].
+fn pack_file(pack: u32) -> String {
+    format!("cheats-pack{pack}.toml")
+}
+
+/// The mod's file `name` in `dir`, parsed. A missing file is an empty
+/// config; every problem is logged under the file's name.
+fn read_config(dir: &Path, name: &str) -> Config {
+    let mut warn = Vec::new();
+    let config = match std::fs::read_to_string(dir.join(name)) {
+        Ok(text) => config::parse(&text, &mut warn),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Config::default(),
+        Err(e) => {
+            warn.push(e.to_string());
+            Config::default()
+        }
+    };
+    for w in warn {
+        log(&format!("{name}: {w}"));
+    }
+    config
 }
 
 /// Whether the mod in `dir` should run in a game in network mode `net`.
@@ -367,13 +462,20 @@ struct Cheats {
     natives: [u32; ROLES.len()],
     caller: Caller,
     block: u32,
+    /// The mod's folder, for the add-on packs' files.
+    dir: PathBuf,
+    /// The main file, as read.
+    main: Config,
+    /// The add-on pack `config` is for; 0: the base game.
+    pack: u32,
+    /// What the menu offers now: the main file, then the pack's file.
     config: Config,
     /// Model hash of each vehicle in the config.
     models: Vec<u32>,
     menu: Menu,
     /// Game time of the last frame handled.
     frame: Option<u32>,
-    /// When god mode and the helmet look are set again.
+    /// When the toggles in [`REFRESHED`] and the helmet look are set again.
     refresh_at: u32,
     spawn: Option<Spawn>,
     /// A message under the rows, and the game time it goes.
@@ -381,30 +483,90 @@ struct Cheats {
 }
 
 impl Cheats {
-    /// The menu for `config`, calling `natives` (in the order of [`N`]),
-    /// with its guest block of [`BLOCK_BYTES`] at `block`.
-    fn new(rt: &Runtime, natives: [u32; ROLES.len()], block: u32, config: Config) -> Cheats {
+    /// The menu for `config`, the main file of the mod folder `dir`,
+    /// calling `natives` (in the order of [`N`]), with its guest block of
+    /// [`BLOCK_BYTES`] at `block`.
+    fn new(
+        rt: &Runtime,
+        natives: [u32; ROLES.len()],
+        block: u32,
+        config: Config,
+        dir: PathBuf,
+    ) -> Cheats {
         write_text(rt, block + TEXT_AT, &config.text_key);
-        Cheats {
+        let mut cheats = Cheats {
             natives,
             caller: Caller::new(block),
             block,
-            models: config
-                .vehicles
-                .iter()
-                .map(|v| config::model_hash(&v.model))
-                .collect(),
-            menu: Menu::new(
-                config.weapons.len(),
-                config.vehicles.len(),
-                !config.colours.is_empty(),
-                config.helmets as usize,
-            ),
-            config,
+            dir,
+            main: config,
+            pack: 0,
+            config: Config::default(),
+            models: Vec::new(),
+            menu: Menu::new(0, 0, false, 0),
             frame: None,
             refresh_at: 0,
             spawn: None,
             status: None,
+        };
+        cheats.use_pack(rt, 0);
+        cheats
+    }
+
+    /// Makes the rows those of the add-on pack the game runs now (0: the
+    /// base game): the main file's, then the pack's own file's. The menu
+    /// starts over, closed and with its toggles off.
+    // shortcut: a toggle left on in the game stays on there, unseen; carry the toggles over if a pack change turns out to keep the player's state.
+    fn use_pack(&mut self, rt: &Runtime, pack: u32) {
+        self.pack = pack;
+        self.config = self.main.clone();
+        if pack != 0 {
+            let name = pack_file(pack);
+            let extra = read_config(&self.dir, &name);
+            if extra.has_other_keys() {
+                log(&format!(
+                    "{name}: only vehicles, weapons and game_cheats are read from a pack's file"
+                ));
+            }
+            let left_out = self.config.add(extra);
+            if left_out > 0 {
+                let most = config::MAX_GAME_CHEATS;
+                log(&format!(
+                    "{name}: {left_out} game cheats left out, the menu has rows for {most}"
+                ));
+            }
+        }
+        for cheat in &mut self.config.game_cheats {
+            // With guarded memory, reading a page the game never got would
+            // stop the run as a wild pointer of the game's.
+            let outside =
+                |at: u32| at as usize >= rt.mem.len() || !xenon_rt::guard::readable(at, 1);
+            if cheat.flag.is_some_and(outside) {
+                let name = &cheat.name;
+                log(&format!(
+                    "game cheat {name:?}: its flag is outside the game's memory, so its row shows no state"
+                ));
+                cheat.flag = None;
+            }
+        }
+        let c = &self.config;
+        self.models = (c.vehicles.iter())
+            .map(|v| config::model_hash(&v.model))
+            .collect();
+        self.menu = Menu::new(
+            c.weapons.len(),
+            c.vehicles.len(),
+            !c.colours.is_empty(),
+            c.helmets as usize,
+        )
+        .with_game_cheats(c.game_cheats.len());
+        // A pending spawn names its vehicle by its place in the old list.
+        self.spawn = None;
+        if pack != 0 {
+            let (v, w, g) = (c.vehicles.len(), c.weapons.len(), c.game_cheats.len());
+            log(&format!(
+                "add-on pack {pack}: {v} vehicles, {w} weapon sets, {g} game cheats"
+            ));
         }
     }
 
@@ -415,13 +577,22 @@ impl Cheats {
     /// The game time, when this is the first call of a new game frame.
     fn new_frame(&mut self, rt: &Runtime, c: &mut Context) -> Option<u32> {
         let now = self.call(rt, c, N::GameTimer, [Arg::Slot(0)]).slot(0);
-        (self.frame.replace(now) != Some(now)).then_some(now)
+        let before = self.frame.replace(now);
+        if before.is_some_and(|b| !reached(now, b)) {
+            // A save load set the game's clock back to the save's. What was
+            // timed on the old clock would wait for it to catch up, for
+            // hours: the refresh is due now, and the message and the
+            // vehicle being loaded belong to the game that was left.
+            self.refresh_at = now;
+            self.status = None;
+            self.spawn = None;
+        }
+        (before != Some(now)).then_some(now)
     }
 
     /// Once a game frame, at game time `now`, for the player `player`
-    /// (None until a script names them) holding `buttons`: god mode,
-    /// infinite ammunition, a pending spawn, the asked-for action and the
-    /// drawing.
+    /// (None until a script names them) holding `buttons`: the toggles
+    /// that are on, a pending spawn, the asked-for action and the drawing.
     fn tick(&mut self, rt: &Runtime, c: &mut Context, now: u32, player: Option<u32>, buttons: u16) {
         let Some(player) = player else {
             return;
@@ -435,19 +606,30 @@ impl Cheats {
             return;
         }
         let me = Me { player, char };
+        // Asked every frame, first: the game can change pack without
+        // restarting (another pack's save, a new game from its menu), and
+        // nothing of the old pack may be asked for after that. Not with the
+        // refresh below: a save load sets the game's clock to the save's,
+        // which can put the next refresh hours off.
+        let pack = self.call(rt, c, N::Pack, []).result;
+        if pack != self.pack {
+            self.use_pack(rt, pack);
+        }
         if DIALLED.swap(false, Ordering::Relaxed) {
             self.menu.open();
         }
         if reached(now, self.refresh_at) {
             self.refresh_at = now.wrapping_add(REFRESH_MS);
-            if self.menu.god() {
-                self.god_mode(rt, c, me, true);
+            for t in REFRESHED {
+                if self.menu.is_on(t) {
+                    self.switch(rt, c, me, t, true);
+                }
             }
             if let Some(look) = self.menu.helmet() {
                 self.call(rt, c, N::HelmetLook, [Arg::Int(me.char), Arg::Int(look)]);
             }
         }
-        if self.menu.ammo() {
+        if self.menu.is_on(Toggle::InfiniteAmmo) {
             self.fill_weapon(rt, c, me);
         }
         if let Some(s) = self.spawn.take() {
@@ -484,22 +666,26 @@ impl Cheats {
                 let shown = look.map_or("random".into(), |n| (n + 1).to_string());
                 self.say(format!("Bike helmet: {shown}"), now);
             }
-            Action::GodMode(on) => {
-                self.god_mode(rt, c, me, on);
-                if on {
+            Action::Toggle(t, on) => {
+                self.switch(rt, c, me, t, on);
+                if on && t == Toggle::God {
                     self.heal(rt, c, me);
                 }
-                self.say(format!("God mode {}", if on { "on" } else { "off" }), now);
+                self.say(format!("{} {}", t.name(), on_or_off(on)), now);
             }
             Action::Heal => {
                 self.heal(rt, c, me);
                 self.say("Health and armour full".into(), now);
             }
-            Action::InfiniteAmmo(on) => {
-                self.say(
-                    format!("Infinite ammo {}", if on { "on" } else { "off" }),
-                    now,
-                );
+            Action::Wanted(level) => {
+                if self.menu.is_on(Toggle::NeverWanted) {
+                    return self.say("Switch Never wanted off first".into(), now);
+                }
+                // Never wanted, since switched off, may have left the cap low.
+                self.call(rt, c, N::SetMaxWanted, [int(menu::MAX_WANTED)]);
+                self.call(rt, c, N::SetWanted, [int(me.player), int(level)]);
+                self.call(rt, c, N::ApplyWanted, [int(me.player)]);
+                self.say(format!("Wanted level {level}"), now);
             }
             Action::Weapons(i) => {
                 let set = &self.config.weapons[i];
@@ -535,21 +721,88 @@ impl Cheats {
                         [int(car), int(cols[0]), int(cols[1])],
                     );
                 }
-                None => self.say("Get in a vehicle first".into(), now),
+                None => self.say(VEHICLE_FIRST.into(), now),
             },
             Action::Repair => match self.vehicle(rt, c, me) {
                 Some(car) => {
                     self.call(rt, c, N::RepairVehicle, [int(car)]);
                     self.say("Vehicle repaired".into(), now);
                 }
-                None => self.say("Get in a vehicle first".into(), now),
+                None => self.say(VEHICLE_FIRST.into(), now),
             },
+            Action::Time(hour) => {
+                self.call(rt, c, N::SetTime, [int(hour), int(ON_THE_HOUR)]);
+                self.say(format!("Time {hour:02}:00"), now);
+            }
+            Action::Weather(None) => {
+                self.call(rt, c, N::ReleaseWeather, []);
+                self.say("Weather: the game's own".into(), now);
+            }
+            Action::Weather(Some(kind)) => {
+                // The native does not check its type: only a listed one goes.
+                let Some(name) = menu::WEATHERS.get(kind as usize) else {
+                    return;
+                };
+                self.call(rt, c, N::ForceWeather, [int(kind)]);
+                self.say(format!("Weather: {name}"), now);
+            }
+            Action::GameCheat(i) => {
+                let cheat = &self.config.game_cheats[i];
+                self.call(rt, c, N::GameCheat, [int(cheat.number)]);
+                let name = &cheat.name;
+                // The game's own flag after the cheat ran: the truth.
+                let text = match flag_on(rt, cheat) {
+                    Some(on) => format!("{name} {}", on_or_off(on)),
+                    None => name.clone(),
+                };
+                self.say(text, now);
+            }
         }
     }
 
-    fn god_mode(&self, rt: &Runtime, c: &mut Context, me: Me, on: bool) {
-        let args = [Arg::Int(me.player), Arg::Int(on as u32)];
-        self.call(rt, c, N::PlayerInvincible, args);
+    /// Switches a toggle on or off in the game; also the refresh of one
+    /// that is on.
+    fn switch(&self, rt: &Runtime, c: &mut Context, me: Me, toggle: Toggle, on: bool) {
+        let (int, float, flag) = (Arg::Int, Arg::Float, Arg::Int(on as u32));
+        match toggle {
+            Toggle::God => {
+                self.call(rt, c, N::PlayerInvincible, [int(me.player), flag]);
+            }
+            // Nothing to switch: the tick fills the held weapon while on.
+            Toggle::InfiniteAmmo => {}
+            Toggle::NeverWanted => {
+                let cap = if on { NO_WANTED } else { menu::MAX_WANTED };
+                self.call(rt, c, N::SetMaxWanted, [int(cap)]);
+                if on {
+                    self.call(rt, c, N::ClearWanted, [int(me.player)]);
+                }
+                self.call(rt, c, N::PoliceIgnorePlayer, [int(me.player), flag]);
+            }
+            Toggle::FastRun => {
+                let speed = if on { FAST_RUN } else { NORMAL_RUN };
+                self.call(rt, c, N::RunSpeed, [int(me.char), float(speed)]);
+            }
+            // shortcut: a vehicle left while the mode was on stays protected, track the handles if players mind.
+            Toggle::VehicleGod => {
+                let Some(car) = self.vehicle(rt, c, me) else {
+                    return;
+                };
+                let (car, harm, proof) = (int(car), int(!on as u32), flag);
+                self.call(rt, c, N::VehicleCanBeDamaged, [car, harm]);
+                self.call(rt, c, N::VehicleShowsDamage, [car, harm]);
+                // Bullets, fire, explosions, collisions and melee.
+                let proofs = [car, proof, proof, proof, proof, proof];
+                self.call(rt, c, N::VehicleProofs, proofs);
+                self.call(rt, c, N::VehicleTyresCanBurst, [car, harm]);
+            }
+            Toggle::SlowMotion => {
+                let scale = if on { SLOW_MOTION } else { NORMAL_TIME };
+                self.call(rt, c, N::TimeScale, [float(scale)]);
+            }
+            Toggle::NoGravity => {
+                self.call(rt, c, N::GravityOff, [flag]);
+            }
+        }
     }
 
     fn heal(&self, rt: &Runtime, c: &mut Context, me: Me) {
@@ -623,6 +876,11 @@ impl Cheats {
         let v = &self.config.vehicles[vehicle];
         let name = v.name.clone();
         let hash = self.models[vehicle];
+        // A name from the file may be wrong for this game or this add-on
+        // pack, and the load natives read through a model they do not find.
+        if self.call(rt, c, N::ModelExists, [Arg::Int(hash)]).result == 0 {
+            return self.say(format!("This game has no {name}"), now);
+        }
         self.call(rt, c, N::RequestModel, [Arg::Int(hash)]);
         self.spawn = Some(Spawn {
             vehicle,
@@ -727,14 +985,18 @@ impl Cheats {
             .iter()
             .map(|c| c.name.as_str())
             .collect();
-        lines.extend(self.menu.texts(&weapons, &vehicles, &colour_names, colours));
-        if let Some((text, until)) = &self.status {
-            if reached(now, *until) {
-                self.status = None;
-            } else {
-                lines.push(text.clone());
-            }
+        let game_cheats: Vec<(&str, Option<bool>)> = (self.config.game_cheats.iter())
+            .map(|g| (g.name.as_str(), flag_on(rt, g)))
+            .collect();
+        let rows = (self.menu).texts(&weapons, &vehicles, &colour_names, colours, &game_cheats);
+        lines.extend(rows);
+        if self.status.as_ref().is_some_and(|s| reached(now, s.1)) {
+            self.status = None;
         }
+        // Always a status line, so the tab names keep their line numbers.
+        lines.push(self.status.as_ref().map_or(String::new(), |s| s.0.clone()));
+        let tabs = self.menu.tabs();
+        lines.extend(tabs.iter().map(|t| t.to_string()));
         let rows = self.menu.rows();
         let swatches: Vec<(usize, [u8; 3])> = (rows.iter().enumerate())
             .filter_map(|(i, row)| match (row, colours) {
@@ -745,7 +1007,16 @@ impl Cheats {
             })
             .collect();
         let status = self.status.is_some();
-        let shapes = layout::layout(rows.len(), self.menu.selected(), status, &swatches);
+        let accent = self.config.accent.unwrap_or(layout::ACCENT);
+        let shapes = layout::layout(
+            tabs.len(),
+            self.menu.tab(),
+            rows.len(),
+            self.menu.selected(),
+            status,
+            &swatches,
+            accent,
+        );
         let (int, float) = (Arg::Int, Arg::Float);
         for s in shapes {
             match s {
@@ -769,11 +1040,31 @@ impl Cheats {
                     scale,
                     rgba,
                     line,
+                    value,
+                    shadow,
                 } => {
-                    let at = self.block + LINES_AT + LINE_BYTES * line as u32;
-                    write_text(rt, at, &lines[line]);
+                    // A row's text is its name, two spaces, its choice; the
+                    // title, the status line and the tab names are drawn whole.
+                    let whole = (lines[line].as_str(), "");
+                    let (name, choice) = if (1..=rows.len()).contains(&line) {
+                        lines[line].split_once("  ").unwrap_or(whole)
+                    } else {
+                        whole
+                    };
+                    let part = if value { choice } else { name };
+                    if part.is_empty() {
+                        continue;
+                    }
+                    let slot = line as u32 + if value { MAX_LINES } else { 0 };
+                    let at = self.block + LINES_AT + LINE_BYTES * slot;
+                    write_text(rt, at, part);
                     let [r, g, b, a] = rgba.map(u32::from);
-                    self.call(rt, c, N::TextScale, [float(scale), float(scale)]);
+                    let width = scale * TEXT_WIDTH;
+                    self.call(rt, c, N::TextScale, [float(width), float(scale)]);
+                    if !shadow {
+                        // Each text starts with the game's dark shadow on.
+                        self.call(rt, c, N::TextShadow, NO_SHADOW.map(int));
+                    }
                     self.call(rt, c, N::TextColour, [int(r), int(g), int(b), int(a)]);
                     let key = Arg::Ptr(self.block + TEXT_AT);
                     self.call(
@@ -785,6 +1076,20 @@ impl Cheats {
                 }
             }
         }
+    }
+}
+
+/// Whether a game cheat that stays on is on now, by its flag byte in the
+/// game's memory; None for a cheat without one.
+fn flag_on(rt: &Runtime, cheat: &GameCheat) -> Option<bool> {
+    cheat.flag.map(|at| rt.mem.read_u8(at) != 0)
+}
+
+fn on_or_off(on: bool) -> &'static str {
+    if on {
+        "on"
+    } else {
+        "off"
     }
 }
 
@@ -824,6 +1129,10 @@ mod tests {
         /// The held weapon and its clip size.
         weapon: (u32, u32),
         colours: [u32; 2],
+        /// The add-on pack the game says it runs.
+        pack: u32,
+        /// The game has no model of the name asked for.
+        no_model: bool,
         calls: Vec<(usize, Vec<u32>)>,
     }
     static WORLD: Mutex<Option<World>> = Mutex::new(None);
@@ -854,6 +1163,12 @@ mod tests {
             N::CreateVehicle => out(4, if w.no_car { 0 } else { CAR }),
             N::VehicleOfChar => out(1, CAR),
             N::VehicleColours => (0..2).for_each(|i| out(1 + i, w.colours[i])),
+            N::Pack => rt.mem.write_u32(rt.mem.read_u32(rec), w.pack),
+            N::ModelExists => answer(!w.no_model),
+            // As the game's own cheat that stays on does: it flips its flag.
+            N::GameCheat if args[0] == FLAG_CHEAT => {
+                rt.mem.write_u8(FLAG, (rt.mem.read_u8(FLAG) == 0) as u8)
+            }
             _ => {}
         }
         w.calls.push((I, args));
@@ -883,23 +1198,28 @@ mod tests {
 
     /// A menu wired to the stand-ins, and its runtime.
     fn rig() -> (Runtime, Cheats, std::sync::MutexGuard<'static, ()>) {
+        rig_in(PathBuf::from("no such mod folder"))
+    }
+
+    /// [`rig`] with the mod folder `dir`, where the add-on packs' files are.
+    fn rig_in(dir: PathBuf) -> (Runtime, Cheats, std::sync::MutexGuard<'static, ()>) {
         static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
         let lock = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         *world_lock() = Some(World::default());
         let mut rt = Runtime::new(xenon_rt::GuestMemory::new(1 << 16));
-        let fns = fakes!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34);
+        let fns = fakes!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52);
         let mut natives = [0; ROLES.len()];
         for (i, f) in fns.into_iter().enumerate() {
             natives[i] = FAKE + 4 * i as u32;
             rt.register(natives[i], f);
         }
         let config = config::parse(CONFIG, &mut Vec::new());
-        let cheats = Cheats::new(&rt, natives, BLOCK, config);
+        let cheats = Cheats::new(&rt, natives, BLOCK, config, dir);
         (rt, cheats, lock)
     }
 
     /// One game frame (16 ms) later with `buttons` held; returns the natives
-    /// called, the timer aside.
+    /// called, the tick's own questions (timer, character, pack) aside.
     fn frame(rt: &Runtime, s: &mut Cheats, buttons: u16) -> Vec<(N, Vec<u32>)> {
         {
             let mut g = world_lock();
@@ -915,7 +1235,7 @@ mod tests {
         calls
             .into_iter()
             .map(|(i, a)| (ROLES[i].0, a))
-            .filter(|c| c.0 != N::GameTimer && c.0 != N::PlayerChar)
+            .filter(|c| ![N::GameTimer, N::PlayerChar, N::Pack].contains(&c.0))
             .collect()
     }
 
@@ -923,10 +1243,15 @@ mod tests {
         f(world_lock().as_mut().unwrap());
     }
 
-    /// Opens the menu if closed and moves to `row`, a frame per press.
+    /// Opens the menu if closed and moves to `row`, a frame per press: the
+    /// next tab until one has it, then down to it.
     fn open_at(rt: &Runtime, s: &mut Cheats, row: menu::Row) {
         if !s.menu.is_open() {
             frame(rt, s, menu::OPEN_COMBO);
+            frame(rt, s, 0);
+        }
+        while !s.menu.rows().contains(&row) {
+            frame(rt, s, RIGHT_SHOULDER);
             frame(rt, s, 0);
         }
         while s.menu.rows()[s.menu.selected()] != row {
@@ -950,7 +1275,85 @@ mod tests {
             .collect()
     }
 
+    /// The texts `calls` drew, in order.
+    fn drawn(rt: &Runtime, calls: &[(N, Vec<u32>)]) -> Vec<String> {
+        (only(calls, N::TextLiteral).iter())
+            .map(|t| read_text(rt, t[3]))
+            .collect()
+    }
+
+    /// A mod folder of its own for one test, holding `files`.
+    fn mod_dir(test: &str, files: &[(&str, &str)]) -> PathBuf {
+        let name = format!("xenon-cheats-{test}-{}", std::process::id());
+        let dir = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (file, text) in files {
+            std::fs::write(dir.join(file), text).unwrap();
+        }
+        dir
+    }
+
+    /// A byte of the stand-in game's memory, clear of the menu's block.
+    const FLAG: u32 = 0xf000;
+    /// The number of the stand-in game's cheat that flips [`FLAG`].
+    const FLAG_CHEAT: u32 = 30;
+    /// An add-on pack's own file: a vehicle, a weapon set, a game cheat
+    /// that stays on (its flag is [`FLAG`]) and one that only runs.
+    const PACK_FILE: &str = r#"
+        [[vehicles]]
+        name = "Pack bike"
+        model = "packbike"
+        [[weapons]]
+        name = "Pack set"
+        give = [{ weapon = 21, ammo = 20 }]
+        [[game_cheats]]
+        name = "Stays on"
+        number = 30
+        flag = 0xf000
+        [[game_cheats]]
+        name = "Runs once"
+        number = 7
+    "#;
+
+    /// The stand-in game now runs add-on pack `pack`; a frame passes, so the
+    /// menu has asked.
+    fn run_pack(rt: &Runtime, s: &mut Cheats, pack: u32) {
+        world(|w| w.pack = pack);
+        frame(rt, s, 0);
+    }
+
+    /// How many vehicles, weapon sets and game cheats the menu offers.
+    fn offered(s: &Cheats) -> [usize; 3] {
+        let c = &s.config;
+        [c.vehicles.len(), c.weapons.len(), c.game_cheats.len()]
+    }
+
     const A: u16 = 0x1000;
+    const ME: Me = Me {
+        player: PLAYER,
+        char: CHAR,
+    };
+    const RIGHT_SHOULDER: u16 = 0x0200;
+    const GOD: menu::Row = menu::Row::Toggle(Toggle::God);
+
+    /// Opens the menu at `toggle`'s row and presses A: the natives called.
+    fn press(rt: &Runtime, s: &mut Cheats, toggle: Toggle) -> Vec<(N, Vec<u32>)> {
+        open_at(rt, s, menu::Row::Toggle(toggle));
+        let calls = frame(rt, s, A);
+        frame(rt, s, 0);
+        calls
+    }
+
+    /// The calls of native `n` over the frames up to and including the next
+    /// refresh.
+    fn until_refresh(rt: &Runtime, s: &mut Cheats, n: N) -> Vec<Vec<u32>> {
+        (0..(REFRESH_MS / FRAME_MS + 1))
+            .flat_map(|_| frame(rt, s, 0))
+            .filter(|c| c.0 == n)
+            .map(|c| c.1)
+            .collect()
+    }
 
     #[test]
     fn runs_once_a_game_frame() {
@@ -962,6 +1365,31 @@ mod tests {
         world(|w| assert_eq!(w.calls.len(), 1, "only the timer"));
         // Next frame: drawn again.
         assert!(!only(&frame(&rt, &mut s, 0), N::DrawRect).is_empty());
+    }
+
+    #[test]
+    fn the_games_clock_going_back_starts_the_menus_timers_over() {
+        let (rt, mut s, _l) = rig();
+        world(|w| w.time = 100 * REFRESH_MS);
+        press(&rt, &mut s, Toggle::God);
+        open_at(&rt, &mut s, menu::Row::Spawn);
+        frame(&rt, &mut s, A);
+        assert!(s.status.is_some() && s.spawn.is_some());
+        // A save load puts the game's clock back to the save's. God mode is
+        // set again within a second on the new clock, not once it has caught
+        // up with the old one; the old game's message and spawn are gone.
+        world(|w| w.time = 0);
+        let set_again = until_refresh(&rt, &mut s, N::PlayerInvincible);
+        assert_eq!(set_again, [[PLAYER, 1]]);
+        assert!(s.status.is_none() && s.spawn.is_none());
+        // The clock wrapping round is not it going back: a message from
+        // just before the wrap is still there just after it.
+        world(|w| w.time = u32::MAX - FRAME_MS);
+        frame(&rt, &mut s, 0);
+        s.say("still here".into(), u32::MAX);
+        world(|w| w.time = 0);
+        frame(&rt, &mut s, 0);
+        assert!(s.status.is_some());
     }
 
     #[test]
@@ -1000,7 +1428,7 @@ mod tests {
     #[test]
     fn god_mode_heals_and_is_set_again_each_second() {
         let (rt, mut s, _l) = rig();
-        open_at(&rt, &mut s, menu::Row::GodMode);
+        open_at(&rt, &mut s, GOD);
         let calls = frame(&rt, &mut s, A);
         assert_eq!(only(&calls, N::PlayerInvincible), [&[PLAYER, 1][..]]);
         assert_eq!(only(&calls, N::SetHealth), [&[CHAR, FULL_HEALTH][..]]);
@@ -1073,7 +1501,7 @@ mod tests {
     fn infinite_ammo_refills_the_held_weapon_every_frame() {
         let (rt, mut s, _l) = rig();
         world(|w| w.weapon = (12, 30));
-        open_at(&rt, &mut s, menu::Row::InfiniteAmmo);
+        open_at(&rt, &mut s, menu::Row::Toggle(Toggle::InfiniteAmmo));
         assert!(
             only(&frame(&rt, &mut s, A), N::SetClip).is_empty(),
             "from the next frame"
@@ -1129,6 +1557,21 @@ mod tests {
     }
 
     #[test]
+    fn spawn_asks_for_no_model_the_game_lacks() {
+        let (rt, mut s, _l) = rig();
+        world(|w| w.no_model = true);
+        open_at(&rt, &mut s, menu::Row::Spawn);
+        let calls = frame(&rt, &mut s, A);
+        let hash = config::model_hash("fastcar");
+        assert_eq!(only(&calls, N::ModelExists), [&[hash][..]]);
+        // Neither load native is called: both read through a missing model.
+        let loads = [N::RequestModel, N::ModelLoaded, N::CreateVehicle];
+        assert!(calls.iter().all(|c| !loads.contains(&c.0)), "{calls:?}");
+        assert!(s.spawn.is_none());
+        assert_eq!(s.status.as_ref().unwrap().0, "This game has no Fast car");
+    }
+
+    #[test]
     fn spawn_gives_up_on_a_model_that_never_loads() {
         let (rt, mut s, _l) = rig();
         open_at(&rt, &mut s, menu::Row::Spawn);
@@ -1155,9 +1598,9 @@ mod tests {
         // The row shows the colour's name from the config.
         world(|w| w.colours = [0, 4]);
         let calls = frame(&rt, &mut s, 0);
-        let row = 1 + s.menu.selected();
-        let shown = read_text(&rt, only(&calls, N::TextLiteral)[row][3]);
-        assert_eq!(shown, "Colour 1  < 0 c0 >");
+        let shown = drawn(&rt, &calls);
+        let at = shown.iter().position(|t| t == "Colour 1").unwrap();
+        assert_eq!(shown[at + 1], "< 0 c0 >");
         // And a swatch of each of the vehicle's two colours.
         let boxes = only(&calls, N::DrawRect);
         for rgb in [[200, 0, 0], [0, 0, 204]] {
@@ -1176,16 +1619,149 @@ mod tests {
         let (rt, mut s, _l) = rig();
         frame(&rt, &mut s, menu::OPEN_COMBO);
         let calls = frame(&rt, &mut s, 0);
-        assert_eq!(only(&calls, N::DrawRect).len(), 3);
+        // Title bar, panel, the current tab's cell and the selected row.
+        assert_eq!(only(&calls, N::DrawRect).len(), 4);
         let texts = only(&calls, N::TextLiteral);
-        assert_eq!(texts.len(), 1 + s.menu.rows().len());
+        // The title, each row's name, a choice where the row has one, and
+        // the tab names.
+        let tabs = s.menu.tabs();
+        assert!(texts.len() > 1 + s.menu.rows().len() + tabs.len());
+        assert!(texts.len() <= 1 + 2 * s.menu.rows().len() + tabs.len());
         let read = |p: u32| read_text(&rt, p);
         assert_eq!(read(texts[0][2]), "KEY");
         assert_eq!(read(texts[0][3]), TITLE);
-        assert_eq!(read(texts[1][3]), "Add money  < $10,000 >");
+        assert_eq!(read(texts[1][3]), "Add money");
+        assert_eq!(read(texts[2][3]), "< $10,000 >");
+        // Text is as wide for its height as the game's own.
+        let scales = only(&calls, N::TextScale);
+        assert!(scales
+            .iter()
+            .all(|s| f32::from_bits(s[0]) == f32::from_bits(s[1]) * TEXT_WIDTH));
+        // The dark text on the two highlights (the current tab and the
+        // selected row, name and choice) is drawn without the shadow.
+        assert_eq!(only(&calls, N::TextShadow), [&NO_SHADOW[..]; 3]);
+        // The choice starts in its own column, right of the name.
+        assert!(f32::from_bits(texts[2][0]) > f32::from_bits(texts[1][0]));
+        // The status line is drawn whole, double spaces and all.
+        let now = world_lock().as_ref().unwrap().time;
+        s.say("Spawned a  b".into(), now);
+        let calls = frame(&rt, &mut s, 0);
+        let shown = drawn(&rt, &calls);
+        // Then the tab names, whole, last; without a status line too.
+        let (status, names) = shown.split_at(shown.len() - tabs.len());
+        assert_eq!(status.last().unwrap(), "Spawned a  b");
+        assert_eq!(names, tabs);
+        assert_eq!(texts[texts.len() - tabs.len()..].len(), tabs.len());
+        let first_tab = texts[texts.len() - tabs.len()];
+        assert_eq!(read(first_tab[3]), "Player");
         // Closed: nothing drawn.
         frame(&rt, &mut s, 0x2000);
         assert!(only(&frame(&rt, &mut s, 0), N::DrawRect).is_empty());
+    }
+
+    #[test]
+    fn a_packs_rows_come_and_go_with_the_pack() {
+        let dir = mod_dir("pack", &[("cheats-pack2.toml", PACK_FILE)]);
+        let (rt, mut s, _l) = rig_in(dir.clone());
+        run_pack(&rt, &mut s, 0);
+        assert_eq!((s.pack, offered(&s)), (0, [1, 1, 0]), "the base game");
+        // The game starts pack 2: its file's rows follow the main file's.
+        run_pack(&rt, &mut s, 2);
+        assert_eq!((s.pack, offered(&s)), (2, [2, 2, 2]));
+        open_at(&rt, &mut s, menu::Row::Spawn);
+        frame(&rt, &mut s, 0x0008);
+        frame(&rt, &mut s, 0);
+        let calls = frame(&rt, &mut s, A);
+        let bike = config::model_hash("packbike");
+        assert_eq!(only(&calls, N::RequestModel), [&[bike][..]]);
+        assert!(s.spawn.is_some(), "still loading");
+        // The game changes pack with that spawn pending. On the very next
+        // frame the old pack's model is asked for no more: the natives that
+        // load one read through a model the game does not have.
+        world(|w| w.pack = 1);
+        let calls = frame(&rt, &mut s, 0);
+        let loads = [N::RequestModel, N::ModelLoaded, N::ModelUnneeded];
+        assert!(calls.iter().all(|c| !loads.contains(&c.0)), "{calls:?}");
+        // Pack 1 has no file: the main file's rows alone, and the menu
+        // starts over.
+        assert_eq!((s.pack, offered(&s)), (1, [1, 1, 0]));
+        assert!(s.spawn.is_none() && !s.menu.is_open());
+        // Back to pack 2, then to the base game: the file is read again,
+        // and nothing of it stays behind.
+        run_pack(&rt, &mut s, 2);
+        assert_eq!(offered(&s), [2, 2, 2]);
+        run_pack(&rt, &mut s, 0);
+        assert_eq!((s.pack, offered(&s)), (0, [1, 1, 0]));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_pack_change_shows_though_a_save_load_set_the_clock_back() {
+        let dir = mod_dir("clock-back", &[("cheats-pack1.toml", PACK_FILE)]);
+        let (rt, mut s, _l) = rig_in(dir.clone());
+        world(|w| w.time = 10 * REFRESH_MS);
+        frame(&rt, &mut s, 0);
+        // Another pack's save, made earlier in its game: the game's clock
+        // is now the save's, far before the menu's next refresh.
+        world(|w| w.time = 0);
+        run_pack(&rt, &mut s, 1);
+        assert_eq!((s.pack, offered(&s)), (1, [2, 2, 2]));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn game_cheat_rows_run_the_cheat_and_show_the_games_flag() {
+        let dir = mod_dir("gamecheat", &[("cheats-pack2.toml", PACK_FILE)]);
+        let (rt, mut s, _l) = rig_in(dir.clone());
+        run_pack(&rt, &mut s, 2);
+        // What the menu shows right of the row named "Stays on".
+        let state = |s: &mut Cheats| {
+            let texts = drawn(&rt, &frame(&rt, s, 0));
+            texts[texts.iter().position(|t| t == "Stays on").unwrap() + 1].clone()
+        };
+        open_at(&rt, &mut s, menu::Row::GameCheat(0));
+        assert_eq!(state(&mut s), "Off");
+        // A runs the game's cheat by its number, and the game flips its
+        // flag: the message and the row show the flag as it is afterwards.
+        let calls = frame(&rt, &mut s, A);
+        assert_eq!(only(&calls, N::GameCheat), [&[FLAG_CHEAT][..]]);
+        assert_eq!(s.status.as_ref().unwrap().0, "Stays on on");
+        assert_eq!(state(&mut s), "On");
+        frame(&rt, &mut s, A);
+        assert_eq!(s.status.as_ref().unwrap().0, "Stays on off");
+        assert_eq!(state(&mut s), "Off");
+        // The game clears or sets the flag itself at times (a death, a save
+        // load, its phone): the row follows the game, not the menu's presses.
+        rt.mem.write_u8(FLAG, 1);
+        assert_eq!(state(&mut s), "On");
+        // One without a flag only runs, and says its name.
+        open_at(&rt, &mut s, menu::Row::GameCheat(1));
+        let calls = frame(&rt, &mut s, A);
+        assert_eq!(only(&calls, N::GameCheat), [&[7][..]]);
+        assert_eq!(s.status.as_ref().unwrap().0, "Runs once");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_flag_outside_the_games_memory_is_dropped() {
+        let cheat = |name: &str, flag: usize| {
+            format!("[[game_cheats]]\nname = \"{name}\"\nnumber = 1\nflag = {flag}\n")
+        };
+        let (rt, s, lock) = rig();
+        let last = rt.mem.len() - 1;
+        drop((s, lock));
+        let text = cheat("Last byte", last) + &cheat("Past the end", last + 1);
+        let dir = mod_dir("farflag", &[("cheats-pack1.toml", text.as_str())]);
+        let (rt, mut s, _l) = rig_in(dir.clone());
+        run_pack(&rt, &mut s, 1);
+        let flags: Vec<Option<u32>> = s.config.game_cheats.iter().map(|g| g.flag).collect();
+        assert_eq!(flags, [Some(last as u32), None]);
+        // Its row still runs the cheat, and shows no state.
+        open_at(&rt, &mut s, menu::Row::GameCheat(1));
+        let calls = frame(&rt, &mut s, A);
+        assert_eq!(only(&calls, N::GameCheat), [&[1][..]]);
+        assert_eq!(s.status.as_ref().unwrap().0, "Past the end");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1193,9 +1769,19 @@ mod tests {
         for (i, (n, _)) in ROLES.iter().enumerate() {
             assert_eq!(*n as usize, i, "{n:?}");
         }
+        // The fullest menu: every optional row and every game cheat row.
+        let mut m = Menu::new(1, 1, true, 1).with_game_cheats(config::MAX_GAME_CHEATS);
+        m.open();
+        let tabs = m.tabs().len();
+        let mut most_rows = 0;
+        for _ in 0..tabs {
+            most_rows = most_rows.max(m.rows().len());
+            m.update(RIGHT_SHOULDER, 0);
+            m.update(0, 0);
+        }
         assert!(
-            MAX_LINES as usize > 1 + 11 + 1,
-            "title, every row and a status line"
+            MAX_LINES as usize >= 1 + most_rows + 1 + tabs,
+            "title, the largest tab's rows, a status line and the tab names"
         );
     }
 
@@ -1210,6 +1796,12 @@ mod tests {
         // Open: the menu's buttons are kept from the game, others pass.
         assert_eq!(hide(A | X, true, 0), (X, A));
         assert_eq!(hide(MENU_BUTTONS, true, 0), (0, MENU_BUTTONS));
+        // The shoulders switch tabs while it is open, and are the game's
+        // again once closed and let go.
+        const SHOULDERS: u16 = 0x0100 | RIGHT_SHOULDER;
+        assert_eq!(hide(SHOULDERS | X, true, 0), (X, SHOULDERS));
+        assert_eq!(hide(SHOULDERS, false, 0), (SHOULDERS, 0));
+        assert_eq!(hide(RIGHT_SHOULDER, false, SHOULDERS), (0, RIGHT_SHOULDER));
         // Closed with B still held: B stays hidden until it is let go.
         const B: u16 = 0x2000;
         assert_eq!(hide(B, false, B), (0, B));
@@ -1282,10 +1874,7 @@ mod tests {
         frame(&rt, &mut s, 0);
         assert_eq!(only(&frame(&rt, &mut s, A), N::RepairVehicle), [&[CAR][..]]);
         frame(&rt, &mut s, 0);
-        while s.menu.rows()[s.menu.selected()] != menu::Row::Heal {
-            frame(&rt, &mut s, 0x0001);
-            frame(&rt, &mut s, 0);
-        }
+        open_at(&rt, &mut s, menu::Row::Heal);
         let calls = frame(&rt, &mut s, A);
         assert_eq!(only(&calls, N::SetHealth), [&[CHAR, FULL_HEALTH][..]]);
         assert_eq!(only(&calls, N::AddArmour), [&[CHAR, FULL_ARMOUR][..]]);
@@ -1344,5 +1933,178 @@ mod tests {
         write_text(&rt, 0x100, "ab");
         rt.mem.read_bytes(0x100, &mut got[..3]);
         assert_eq!(&got[..3], b"ab\0");
+    }
+
+    #[test]
+    fn never_wanted_caps_the_level_and_is_set_again() {
+        let (rt, mut s, _l) = rig();
+        let calls = press(&rt, &mut s, Toggle::NeverWanted);
+        let on: [(N, &[u32]); 3] = [
+            (N::SetMaxWanted, &[NO_WANTED]),
+            (N::ClearWanted, &[PLAYER]),
+            (N::PoliceIgnorePlayer, &[PLAYER, 1]),
+        ];
+        for (n, args) in on {
+            assert_eq!(only(&calls, n), [args], "{n:?}");
+        }
+        // A mission may reset it: set again each second.
+        assert_eq!(until_refresh(&rt, &mut s, N::SetMaxWanted), [[NO_WANTED]]);
+        assert_eq!(
+            until_refresh(&rt, &mut s, N::PoliceIgnorePlayer),
+            [[PLAYER, 1]]
+        );
+        // A wanted level is refused meanwhile.
+        open_at(&rt, &mut s, menu::Row::Wanted);
+        let calls = frame(&rt, &mut s, A);
+        for n in [N::SetMaxWanted, N::SetWanted, N::ApplyWanted] {
+            assert!(only(&calls, n).is_empty(), "{n:?}");
+        }
+        assert_eq!(
+            s.status.as_ref().unwrap().0,
+            "Switch Never wanted off first"
+        );
+        frame(&rt, &mut s, 0);
+        let calls = press(&rt, &mut s, Toggle::NeverWanted);
+        assert_eq!(only(&calls, N::SetMaxWanted), [&[menu::MAX_WANTED][..]]);
+        assert_eq!(only(&calls, N::PoliceIgnorePlayer), [&[PLAYER, 0][..]]);
+        assert!(only(&calls, N::ClearWanted).is_empty());
+        assert!(
+            until_refresh(&rt, &mut s, N::SetMaxWanted).is_empty(),
+            "off stays off"
+        );
+    }
+
+    #[test]
+    fn wanted_level_is_set_and_applied_at_once() {
+        let (rt, mut s, _l) = rig();
+        open_at(&rt, &mut s, menu::Row::Wanted);
+        frame(&rt, &mut s, 0x0008);
+        frame(&rt, &mut s, 0);
+        let calls = frame(&rt, &mut s, A);
+        let order: Vec<N> = calls.iter().map(|c| c.0).collect();
+        let at = |n| order.iter().position(|&x| x == n).unwrap();
+        assert!(at(N::SetMaxWanted) < at(N::SetWanted) && at(N::SetWanted) < at(N::ApplyWanted));
+        assert_eq!(only(&calls, N::SetMaxWanted), [&[menu::MAX_WANTED][..]]);
+        assert_eq!(only(&calls, N::SetWanted), [&[PLAYER, 2][..]]);
+        assert_eq!(only(&calls, N::ApplyWanted), [&[PLAYER][..]]);
+        assert_eq!(s.status.as_ref().unwrap().0, "Wanted level 2");
+    }
+
+    #[test]
+    fn fast_run_and_slow_motion_are_set_again_and_put_back() {
+        let (rt, mut s, _l) = rig();
+        let fast = [CHAR, FAST_RUN.to_bits()];
+        let calls = press(&rt, &mut s, Toggle::FastRun);
+        assert_eq!(only(&calls, N::RunSpeed), [&fast[..]]);
+        // The game rebuilding the character resets it: set again.
+        assert_eq!(until_refresh(&rt, &mut s, N::RunSpeed), [fast]);
+        let calls = press(&rt, &mut s, Toggle::FastRun);
+        assert_eq!(
+            only(&calls, N::RunSpeed),
+            [&[CHAR, NORMAL_RUN.to_bits()][..]]
+        );
+        assert!(until_refresh(&rt, &mut s, N::RunSpeed).is_empty());
+
+        let slow = [SLOW_MOTION.to_bits()];
+        let calls = press(&rt, &mut s, Toggle::SlowMotion);
+        assert_eq!(only(&calls, N::TimeScale), [&slow[..]]);
+        assert_eq!(until_refresh(&rt, &mut s, N::TimeScale), [slow]);
+        let calls = press(&rt, &mut s, Toggle::SlowMotion);
+        assert_eq!(only(&calls, N::TimeScale), [&[NORMAL_TIME.to_bits()][..]]);
+        assert!(until_refresh(&rt, &mut s, N::TimeScale).is_empty());
+    }
+
+    #[test]
+    fn vehicle_god_mode_protects_the_vehicle_the_player_is_in() {
+        let (rt, mut s, _l) = rig();
+        const GUARDS: [N; 4] = [
+            N::VehicleCanBeDamaged,
+            N::VehicleShowsDamage,
+            N::VehicleProofs,
+            N::VehicleTyresCanBurst,
+        ];
+        let guards = |calls: &[(N, Vec<u32>)]| -> Vec<(N, Vec<u32>)> {
+            (calls.iter().filter(|c| GUARDS.contains(&c.0)))
+                .cloned()
+                .collect()
+        };
+        let set = |harm: u32, proof: u32| {
+            vec![
+                (N::VehicleCanBeDamaged, vec![CAR, harm]),
+                (N::VehicleShowsDamage, vec![CAR, harm]),
+                (
+                    N::VehicleProofs,
+                    vec![CAR, proof, proof, proof, proof, proof],
+                ),
+                (N::VehicleTyresCanBurst, vec![CAR, harm]),
+            ]
+        };
+        // On foot: nothing to protect yet, nor at a refresh.
+        assert!(guards(&press(&rt, &mut s, Toggle::VehicleGod)).is_empty());
+        let mut seen = Vec::new();
+        for _ in 0..(REFRESH_MS / FRAME_MS + 1) {
+            seen.extend(guards(&frame(&rt, &mut s, 0)));
+        }
+        assert!(seen.is_empty());
+        // In a vehicle: the next refresh protects it.
+        world(|w| w.in_car = true);
+        for _ in 0..(REFRESH_MS / FRAME_MS + 1) {
+            seen.extend(guards(&frame(&rt, &mut s, 0)));
+        }
+        assert_eq!(seen, set(0, 1));
+        // Off: the reverse, at once; on again: at once too.
+        assert_eq!(guards(&press(&rt, &mut s, Toggle::VehicleGod)), set(1, 0));
+        assert_eq!(guards(&press(&rt, &mut s, Toggle::VehicleGod)), set(0, 1));
+    }
+
+    #[test]
+    fn no_gravity_is_switched_once_each_way() {
+        let (rt, mut s, _l) = rig();
+        let calls = press(&rt, &mut s, Toggle::NoGravity);
+        assert_eq!(only(&calls, N::GravityOff), [&[1][..]]);
+        assert!(
+            until_refresh(&rt, &mut s, N::GravityOff).is_empty(),
+            "not set again"
+        );
+        let calls = press(&rt, &mut s, Toggle::NoGravity);
+        assert_eq!(only(&calls, N::GravityOff), [&[0][..]]);
+    }
+
+    #[test]
+    fn time_row_sets_the_hour_on_the_hour() {
+        let (rt, mut s, _l) = rig();
+        open_at(&rt, &mut s, menu::Row::Time);
+        assert_eq!(only(&frame(&rt, &mut s, A), N::SetTime), [&[0, 0][..]]);
+        frame(&rt, &mut s, 0);
+        frame(&rt, &mut s, 0x0004); // left from midnight: the last hour
+        frame(&rt, &mut s, 0);
+        assert_eq!(only(&frame(&rt, &mut s, A), N::SetTime), [&[23, 0][..]]);
+        assert_eq!(s.status.as_ref().unwrap().0, "Time 23:00");
+    }
+
+    #[test]
+    fn weather_row_forces_a_known_type_or_hands_it_back() {
+        let (rt, mut s, _l) = rig();
+        open_at(&rt, &mut s, menu::Row::Weather);
+        let types = menu::WEATHERS.len() as u32;
+        let mut forced = Vec::new();
+        let mut released = 0;
+        // Every choice once, and round again past the wrap.
+        for _ in 0..2 * (types + 1) {
+            let calls = frame(&rt, &mut s, A);
+            forced.extend(only(&calls, N::ForceWeather).iter().map(|a| a.to_vec()));
+            released += only(&calls, N::ReleaseWeather).len();
+            frame(&rt, &mut s, 0);
+            frame(&rt, &mut s, 0x0008);
+            frame(&rt, &mut s, 0);
+        }
+        let each: Vec<Vec<u32>> = (0..types).map(|t| vec![t]).collect();
+        assert_eq!(forced, [each.clone(), each].concat());
+        assert_eq!(released, 2, "the game's own: once a round");
+        // A type the game does not have never reaches it.
+        let mut c = Context::new();
+        world(|w| w.calls.clear());
+        s.act(&rt, &mut c, ME, Action::Weather(Some(types)), 0);
+        world(|w| assert!(w.calls.is_empty()));
     }
 }

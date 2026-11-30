@@ -6,6 +6,7 @@
 //! ```toml
 //! text_key = "KEY"         # the game's text key for one literal string
 //! helmets = 4              # motorbike helmet looks the player's model has
+//! accent = [240, 160, 0]   # the menu's own colour: red, green, blue
 //! [[colours]]              # in the order of the game's colour numbers
 //! name = "black"
 //! rgb = [0, 0, 0]          # shown as a swatch beside the name
@@ -15,10 +16,25 @@
 //! [[weapons]]
 //! name = "Level 1"
 //! give = [{ weapon = 1, ammo = 100 }]
+//! [[game_cheats]]          # the game's own built-in cheats, as rows
+//! name = "Shown in the menu"
+//! number = 3               # the cheat's number in the game's own list
+//! flag = 0x82000000        # for one that stays on: the byte in the game's
+//!                          # memory that is not 0 while it is on
 //! ```
 //!
 //! The menu needs `text_key` to draw text; every other key is optional. A
 //! bad entry is a warning and is left out.
+//!
+//! A game with add-on packs has one more file for each pack,
+//! `cheats-pack<n>.toml` for pack number `n`, in the same form. While the game runs that pack the
+//! menu adds the file's vehicles, weapon sets and game cheats to the main
+//! file's; nothing else is read from it.
+//!
+//! A build from before `game_cheats` refuses a `cheats.toml` that lists
+//! them, as it does any key it does not know, and runs without the menu.
+//! Where such a build shares the mod folder, list them in the packs' files
+//! only: it never reads those.
 
 use serde::Deserialize;
 
@@ -37,8 +53,17 @@ const MAX_HELMETS: u32 = 32;
 const MAX_AMMO: u32 = 9999;
 /// Weapon type numbers are small; anything larger is a typo.
 const MAX_WEAPON: u32 = 255;
+/// The game has this many built-in cheats, numbered from 0. It does not
+/// check a number it is asked to run: a higher one would call past its list.
+const GAME_CHEATS: u32 = 32;
+/// Most game cheat rows: with them the Weapons tab is as long as the
+/// Player tab, the longest the menu's text block was sized for.
+pub const MAX_GAME_CHEATS: usize = 6;
+/// Longest game cheat name. It is drawn as its row's name, and has to end
+/// before the column the row's On or Off starts in.
+const MAX_ROW_NAME: usize = 20;
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Config {
     /// The game's text key whose text is one literal string; the menu
     /// draws every line through it. Empty: not given.
@@ -47,11 +72,14 @@ pub struct Config {
     pub colours: Vec<Colour>,
     /// Motorbike helmet looks to choose from; 0: no helmet row.
     pub helmets: u32,
+    /// The menu's highlight colour (red, green, blue); none: its default.
+    pub accent: Option<[u8; 3]>,
     pub vehicles: Vec<Vehicle>,
     pub weapons: Vec<WeaponSet>,
+    pub game_cheats: Vec<GameCheat>,
 }
 
-#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Colour {
     pub name: String,
@@ -59,18 +87,31 @@ pub struct Colour {
     pub rgb: [u8; 3],
 }
 
-#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Vehicle {
     pub name: String,
     pub model: String,
 }
 
-#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct WeaponSet {
     pub name: String,
     pub give: Vec<Weapon>,
+}
+
+/// One of the game's own built-in cheats, offered as a row.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct GameCheat {
+    pub name: String,
+    /// The cheat's number in the game's own list.
+    pub number: u32,
+    /// For a cheat that stays on: the guest address of the byte that is not
+    /// 0 while it is on, so its row shows the truth. None: the row only
+    /// runs the cheat.
+    pub flag: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -90,10 +131,39 @@ struct File {
     colours: Vec<Colour>,
     #[serde(default)]
     helmets: u32,
+    accent: Option<[u8; 3]>,
     #[serde(default)]
     vehicles: Vec<Vehicle>,
     #[serde(default)]
     weapons: Vec<WeaponSet>,
+    #[serde(default)]
+    game_cheats: Vec<GameCheat>,
+}
+
+impl Config {
+    /// Whether the file gave anything but vehicles, weapon sets and game
+    /// cheats, the three lists [`Config::add`] takes from a pack's file.
+    pub fn has_other_keys(&self) -> bool {
+        let lists = Config {
+            vehicles: self.vehicles.clone(),
+            weapons: self.weapons.clone(),
+            game_cheats: self.game_cheats.clone(),
+            ..Config::default()
+        };
+        *self != lists
+    }
+
+    /// Adds an add-on pack's vehicles, weapon sets and game cheats after
+    /// this file's own. Returns how many of the pack's game cheats were
+    /// left out, as past [`MAX_GAME_CHEATS`].
+    pub fn add(&mut self, pack: Config) -> usize {
+        self.vehicles.extend(pack.vehicles);
+        self.weapons.extend(pack.weapons);
+        self.game_cheats.extend(pack.game_cheats);
+        let all = self.game_cheats.len();
+        self.game_cheats.truncate(MAX_GAME_CHEATS);
+        all - self.game_cheats.len()
+    }
 }
 
 /// Parses `text`; each problem is pushed to `warn` and its entry left out.
@@ -101,7 +171,7 @@ pub fn parse(text: &str, warn: &mut Vec<String>) -> Config {
     let file: File = match toml::from_str(text) {
         Ok(f) => f,
         Err(e) => {
-            warn.push(format!("cheats.toml: {e}; using none of it"));
+            warn.push(format!("{e}; using none of it"));
             return Config::default();
         }
     };
@@ -111,7 +181,7 @@ pub fn parse(text: &str, warn: &mut Vec<String>) -> Config {
         out.text_key = key;
     } else {
         warn.push(format!(
-            "cheats.toml: text_key must be under {MAX_KEY} letters, digits and _"
+            "text_key must be under {MAX_KEY} letters, digits and _"
         ));
     }
     if file.colours.len() <= MAX_COLOURS {
@@ -119,23 +189,24 @@ pub fn parse(text: &str, warn: &mut Vec<String>) -> Config {
         // without the name.
         for (i, mut colour) in file.colours.into_iter().enumerate() {
             if let Err(e) = shown_name(&colour.name) {
-                warn.push(format!("cheats.toml: colour {i} {:?}: {e}", colour.name));
+                warn.push(format!("colour {i} {:?}: {e}", colour.name));
                 colour.name = String::new();
             }
             out.colours.push(colour);
         }
     } else {
-        warn.push(format!("cheats.toml: more than {MAX_COLOURS} colours"));
+        warn.push(format!("more than {MAX_COLOURS} colours"));
     }
     if file.helmets <= MAX_HELMETS {
         out.helmets = file.helmets;
     } else {
-        warn.push(format!("cheats.toml: helmets is above {MAX_HELMETS}"));
+        warn.push(format!("helmets is above {MAX_HELMETS}"));
     }
+    out.accent = file.accent;
     for v in file.vehicles {
         match shown_name(&v.name).and_then(|_| model_name(&v.model)) {
             Ok(()) => out.vehicles.push(v),
-            Err(e) => warn.push(format!("cheats.toml: vehicle {:?}: {e}", v.name)),
+            Err(e) => warn.push(format!("vehicle {:?}: {e}", v.name)),
         }
     }
     for w in file.weapons {
@@ -152,7 +223,29 @@ pub fn parse(text: &str, warn: &mut Vec<String>) -> Config {
         });
         match checked {
             Ok(()) => out.weapons.push(w),
-            Err(e) => warn.push(format!("cheats.toml: weapons {:?}: {e}", w.name)),
+            Err(e) => warn.push(format!("weapons {:?}: {e}", w.name)),
+        }
+    }
+    for g in file.game_cheats {
+        let checked = shown_name(&g.name).and_then(|_| {
+            if g.name.len() > MAX_ROW_NAME {
+                Err(format!(
+                    "name must be at most {MAX_ROW_NAME} characters, to end before On or Off"
+                ))
+            } else if g.name.contains("  ") {
+                // The menu splits a row at two spaces: name, then choice.
+                Err("name must not have two spaces together".into())
+            } else if g.number >= GAME_CHEATS {
+                Err(format!("number must be under {GAME_CHEATS}"))
+            } else if out.game_cheats.len() == MAX_GAME_CHEATS {
+                Err(format!("more than {MAX_GAME_CHEATS} game cheats"))
+            } else {
+                Ok(())
+            }
+        });
+        match checked {
+            Ok(()) => out.game_cheats.push(g),
+            Err(e) => warn.push(format!("game cheat {:?}: {e}", g.name)),
         }
     }
     out
@@ -251,17 +344,123 @@ mod tests {
         let c = parse(&example, &mut warn);
         assert_eq!(warn, Vec::<String>::new());
         assert_eq!((c.text_key.as_str(), c.helmets), ("KEY", 4));
+        assert_eq!(c.accent, Some([240, 160, 0]));
         assert_eq!(
             (c.colours.len(), c.vehicles.len(), c.weapons.len()),
             (1, 1, 1)
         );
+        let cheat = GameCheat {
+            name: "Shown in the menu".into(),
+            number: 3,
+            flag: Some(0x8200_0000),
+        };
+        assert_eq!(c.game_cheats, [cheat]);
+    }
+
+    /// `text` parsed, and its warnings.
+    fn parsed(text: &str) -> (Config, Vec<String>) {
+        let mut warn = Vec::new();
+        (parse(text, &mut warn), warn)
+    }
+
+    fn cheat_entry(name: &str, number: u32) -> String {
+        format!("[[game_cheats]]\nname = \"{name}\"\nnumber = {number}\n")
+    }
+
+    #[test]
+    fn game_cheats_keep_to_the_games_list_and_the_menus_rows() {
+        let text = cheat_entry("Last", GAME_CHEATS - 1)
+            + "flag = 0x82000010\n"
+            + &cheat_entry("Past the list", GAME_CHEATS)
+            + &cheat_entry("Two  spaces", 1);
+        let (c, warn) = parsed(&text);
+        let last = GameCheat {
+            name: "Last".into(),
+            number: 31,
+            flag: Some(0x8200_0010),
+        };
+        assert_eq!(c.game_cheats, [last]);
+        assert_eq!(warn.len(), 2, "{warn:?}");
+        assert!(warn[0].contains("under 32"), "{warn:?}");
+        assert!(warn[1].contains("two spaces"), "{warn:?}");
+        // One more than the menu has rows for: left out, with a reason.
+        let many: String = (0..=MAX_GAME_CHEATS)
+            .map(|i| cheat_entry(&format!("c{i}"), i as u32))
+            .collect();
+        let (c, warn) = parsed(&many);
+        assert_eq!(c.game_cheats.len(), MAX_GAME_CHEATS);
+        assert_eq!(c.game_cheats.last().unwrap().name, "c5");
+        assert_eq!(warn.len(), 1, "{warn:?}");
+        // A name as long as its column, and one character longer.
+        let (fits, long) = ("n".repeat(MAX_ROW_NAME), "n".repeat(MAX_ROW_NAME + 1));
+        let (c, warn) = parsed(&(cheat_entry(&fits, 0) + &cheat_entry(&long, 0)));
+        assert_eq!(c.game_cheats.len(), 1);
+        assert!(
+            warn.len() == 1 && warn[0].contains("at most 20"),
+            "{warn:?}"
+        );
+        // A number that is not one, or a flag that is no address.
+        assert_eq!(parsed(&cheat_entry("c", 0).replace("0", "-1")).1.len(), 1);
+        assert_eq!(parsed(&(cheat_entry("c", 0) + "flag = -1")).1.len(), 1);
+    }
+
+    #[test]
+    fn a_packs_file_adds_its_lists_and_nothing_else() {
+        let main_text = r#"
+            text_key = "KEY"
+            helmets = 2
+            [[vehicles]]
+            name = "Main"
+            model = "main"
+        "#;
+        let pack_text = r#"
+            [[vehicles]]
+            name = "Pack bike"
+            model = "packbike"
+            [[weapons]]
+            name = "Pack set"
+            give = [{ weapon = 21, ammo = 20 }]
+            [[game_cheats]]
+            name = "Pack cheat"
+            number = 30
+        "#;
+        let ((mut main, mut warn), (pack, pack_warn)) = (parsed(main_text), parsed(pack_text));
+        warn.extend(pack_warn);
+        assert_eq!(warn, Vec::<String>::new());
+        assert!(!pack.has_other_keys());
+        assert_eq!(main.add(pack), 0);
+        let models: Vec<&str> = main.vehicles.iter().map(|v| v.model.as_str()).collect();
+        assert_eq!(models, ["main", "packbike"]);
+        assert_eq!((main.weapons.len(), main.game_cheats.len()), (1, 1));
+        assert_eq!((main.text_key.as_str(), main.helmets), ("KEY", 2));
+        // The keys a pack's file may not set are noticed, each alone.
+        let colours = "colours = [{ name = \"c\", rgb = [1, 2, 3] }]";
+        let accent = "accent = [1, 2, 3]";
+        for other in ["helmets = 1", "text_key = \"K\"", accent, colours] {
+            assert!(parsed(other).0.has_other_keys(), "{other}");
+        }
+        assert!(!Config::default().has_other_keys());
+        // Nor do they change the menu: only the three lists are taken.
+        let others = format!("helmets = 9\ntext_key = \"P\"\n{accent}\n{colours}");
+        let (mut main, before) = (parsed(main_text).0, parsed(main_text).0);
+        assert_eq!(main.add(parsed(&others).0), 0);
+        assert_eq!(main, before);
+        // Both files' game cheats together keep to the menu's rows, the
+        // main file's first.
+        let full: String = (0..MAX_GAME_CHEATS)
+            .map(|i| cheat_entry(&format!("m{i}"), i as u32))
+            .collect();
+        let mut main = parsed(&full).0;
+        assert_eq!(main.add(parsed(&cheat_entry("p", 9)).0), 1);
+        assert_eq!(main.game_cheats.len(), MAX_GAME_CHEATS);
+        assert_eq!(main.game_cheats.last().unwrap().name, "m5");
     }
 
     #[test]
     fn limits_hold_at_the_edge_and_one_past_it() {
         let n = |text: &str| {
-            let mut warn = Vec::new();
-            (parse(text, &mut warn), warn.len())
+            let (config, warn) = parsed(text);
+            (config, warn.len())
         };
         assert_eq!(n("helmets = 32").0.helmets, 32);
         assert_eq!(n("text_key = \"ABCDEFGHIJKLMNO\"").1, 0);

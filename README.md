@@ -142,13 +142,20 @@ The one mod so far is the cheat menu, for single-player play: make the folder
 `<home>\mods\cheat-menu\` and the game shows a menu drawn with its own text
 when you click both sticks together (C and X on the keyboard), or dial 1337 on
 the game's phone. D-pad moves, Left and Right change a value, A does the row,
-B closes. It needs the script natives named in the game's `hooks.toml`; a
+B closes. LB and RB switch between its four tabs (Player, Weapons, Vehicle,
+World), which add never wanted, a wanted level, fast run, vehicle god mode,
+the time of day, the weather, slow motion and no gravity to the earlier
+cheats. It needs the script natives named in the game's `hooks.toml`; a
 game without them runs as before. A `cheats.toml` in the folder names the
 game's text key the menu draws with (without it the menu stays off) and
-lists the vehicles, weapon levels, colour names and helmet looks to offer
+lists the vehicles, weapon levels, colour names and helmet looks to offer,
+and may set the menu's own colour (`accent`)
 (its format is at the top of `crates/host/src/cheats/config.rs`); the file is the
-player's own and stays out of git. The menu is off whenever the game is not
-offline.
+player's own and stays out of git. It may also list built-in cheats of the
+game itself (`game_cheats`), each a row on the Weapons tab. For a game with
+add-on packs, a file `cheats-pack<n>.toml` beside it adds its vehicles, weapon
+sets and game cheats while the game runs pack `n`, so each pack offers what
+only it has. The menu is off whenever the game is not offline.
 
 Diagnostic drawing flags (environment variables, off by default):
 
