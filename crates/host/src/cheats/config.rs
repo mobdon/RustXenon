@@ -4,20 +4,21 @@
 //! and numbers in it are the game's.
 //!
 //! ```toml
+//! text_key = "KEY"         # the game's text key for one literal string
+//! helmets = 4              # motorbike helmet looks the player's model has
 //! [[colours]]              # in the order of the game's colour numbers
 //! name = "black"
 //! rgb = [0, 0, 0]          # shown as a swatch beside the name
-//! helmets = 4              # motorbike helmet looks the player's model has
 //! [[vehicles]]
 //! name = "Shown in the menu"
-//! model = "model name in the game's vehicle data"
+//! model = "model_name"     # as the game's vehicle data spells it
 //! [[weapons]]
 //! name = "Level 1"
 //! give = [{ weapon = 1, ammo = 100 }]
 //! ```
 //!
-//! Every key is optional; a bad entry is a warning and is left out, so the
-//! menu always opens.
+//! The menu needs `text_key` to draw text; every other key is optional. A
+//! bad entry is a warning and is left out.
 
 use serde::Deserialize;
 
@@ -27,6 +28,9 @@ const MAX_NAME: usize = 24;
 const MAX_MODEL: usize = 32;
 /// Colour numbers are one byte in the game's vehicle data.
 const MAX_COLOURS: usize = 256;
+/// The game copies a text key into this many bytes, its closing zero
+/// included.
+const MAX_KEY: usize = 16;
 /// More helmet looks than any model has; a larger number is a typo.
 const MAX_HELMETS: u32 = 32;
 /// Ammunition the game's counters hold comfortably.
@@ -36,6 +40,9 @@ const MAX_WEAPON: u32 = 255;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Config {
+    /// The game's text key whose text is one literal string; the menu
+    /// draws every line through it. Empty: not given.
+    pub text_key: String,
     /// Vehicle colours by number; none: no colour rows.
     pub colours: Vec<Colour>,
     /// Motorbike helmet looks to choose from; 0: no helmet row.
@@ -78,6 +85,8 @@ pub struct Weapon {
 #[serde(deny_unknown_fields)]
 struct File {
     #[serde(default)]
+    text_key: String,
+    #[serde(default)]
     colours: Vec<Colour>,
     #[serde(default)]
     helmets: u32,
@@ -97,6 +106,14 @@ pub fn parse(text: &str, warn: &mut Vec<String>) -> Config {
         }
     };
     let mut out = Config::default();
+    let key = file.text_key;
+    if key.len() < MAX_KEY && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        out.text_key = key;
+    } else {
+        warn.push(format!(
+            "cheats.toml: text_key must be under {MAX_KEY} letters, digits and _"
+        ));
+    }
     if file.colours.len() <= MAX_COLOURS {
         // A colour's place is its number, so one with a bad name stays,
         // without the name.
@@ -218,6 +235,56 @@ mod tests {
                 ammo: 500
             }
         );
+    }
+
+    #[test]
+    fn the_documented_example_parses() {
+        let doc = include_str!("config.rs");
+        let example: String = doc
+            .lines()
+            .skip_while(|l| !l.contains("```toml"))
+            .skip(1)
+            .take_while(|l| !l.contains("```"))
+            .map(|l| format!("{}\n", l.trim_start_matches("//!")))
+            .collect();
+        let mut warn = Vec::new();
+        let c = parse(&example, &mut warn);
+        assert_eq!(warn, Vec::<String>::new());
+        assert_eq!((c.text_key.as_str(), c.helmets), ("KEY", 4));
+        assert_eq!(
+            (c.colours.len(), c.vehicles.len(), c.weapons.len()),
+            (1, 1, 1)
+        );
+    }
+
+    #[test]
+    fn limits_hold_at_the_edge_and_one_past_it() {
+        let n = |text: &str| {
+            let mut warn = Vec::new();
+            (parse(text, &mut warn), warn.len())
+        };
+        assert_eq!(n("helmets = 32").0.helmets, 32);
+        assert_eq!(n("text_key = \"ABCDEFGHIJKLMNO\"").1, 0);
+        assert_eq!(n("text_key = \"ABCDEFGHIJKLMNOP\"").1, 1);
+        assert_eq!(n("text_key = \"A B\"").1, 1);
+        let vehicle = |name: &str, model: &str| {
+            n(&format!(
+                "[[vehicles]]\nname = \"{name}\"\nmodel = \"{model}\""
+            ))
+            .1
+        };
+        assert_eq!(vehicle(&"n".repeat(24), &"m".repeat(32)), 0);
+        assert_eq!(vehicle(&"n".repeat(25), "m"), 1);
+        assert_eq!(vehicle("n", &"m".repeat(33)), 1);
+        assert_eq!(vehicle("n", ""), 1);
+        assert_eq!(vehicle("caf\u{e9}", "m"), 1);
+        let weapon = |weapon: u32, ammo: u32| {
+            let give = format!("give = [{{ weapon = {weapon}, ammo = {ammo} }}]");
+            n(&format!("[[weapons]]\nname = \"w\"\n{give}")).1
+        };
+        assert_eq!(weapon(255, 9999), 0);
+        assert_eq!(weapon(256, 1), 1);
+        assert_eq!(weapon(1, 10_000), 1);
     }
 
     #[test]

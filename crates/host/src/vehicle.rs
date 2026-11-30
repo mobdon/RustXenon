@@ -51,8 +51,10 @@ pub fn player() -> Option<(u32, u32)> {
 
 fn player_char(rt: &Runtime, c: &mut Context) {
     let record = c.r[3] as u32;
+    // Before the original: a native's result lands on argument slot 0.
+    let (who, out) = (arg(rt, record, 0), arg(rt, record, 1));
     (PLAYER_CHAR.get().unwrap())(rt, c);
-    let (who, char) = (arg(rt, record, 0), rt.mem.read_u32(arg(rt, record, 1)));
+    let char = rt.mem.read_u32(out);
     PLAYER.store((who as u64) << 32 | char as u64, Ordering::Relaxed);
 }
 
@@ -83,7 +85,10 @@ mod tests {
     /// Stand-ins for the game's natives: the player is character 7 and
     /// sits in a vehicle; everyone else is on foot.
     fn game_player_char(rt: &Runtime, c: &mut Context) {
-        rt.mem.write_u32(arg(rt, c.r[3] as u32, 1), 7);
+        let record = c.r[3] as u32;
+        rt.mem.write_u32(arg(rt, record, 1), 7);
+        // As the game may: a result word, over argument slot 0.
+        rt.mem.write_u32(rt.mem.read_u32(record), 0xbad);
         c.r[3] = 0xdead;
     }
     fn game_in_vehicle(rt: &Runtime, c: &mut Context) {
@@ -102,9 +107,10 @@ mod tests {
         let _ = IN_VEHICLE.set(game_in_vehicle);
         rt.set_override(0x8200_0100, player_char);
         rt.set_override(0x8200_0200, in_vehicle);
-        // A call record at 0x100: result at 0x200, arguments at 0x300.
+        // A call record at 0x100, as the game builds one: arguments at
+        // 0x300, and the result on argument slot 0.
         let m = &rt.mem;
-        m.write_u32(0x100, 0x200);
+        m.write_u32(0x100, 0x300);
         m.write_u32(0x108, 0x300);
         m.write_u32(0x304, 0x400); // where the player's handle goes
         let mut c = Context::new();
@@ -116,13 +122,13 @@ mod tests {
         m.write_u32(0x300, 9);
         c.r[3] = 0x100;
         rt.call(&mut c, 0x8200_0200);
-        assert_eq!((m.read_u32(0x200), c.r[3]), (0, 0xdead));
+        assert_eq!((m.read_u32(0x300), c.r[3]), (0, 0xdead));
         assert_eq!(LAST.load(Ordering::Relaxed), 0);
         // The player, in a vehicle.
         m.write_u32(0x300, 7);
         c.r[3] = 0x100;
         rt.call(&mut c, 0x8200_0200);
-        assert_eq!(m.read_u32(0x200), 1);
+        assert_eq!(m.read_u32(0x300), 1);
         assert_eq!(LAST.load(Ordering::Relaxed), 2);
     }
 }

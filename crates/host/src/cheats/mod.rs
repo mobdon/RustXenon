@@ -30,7 +30,7 @@ use config::Config;
 use layout::Shape;
 use menu::{Action, Menu};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use xenon_input::Pad;
 use xenon_rt::{Context, GuestFn, Runtime};
@@ -83,10 +83,11 @@ enum N {
     HelmetLook,
     RemoveHelmet,
     GiveHelmet,
+    PlayerChar,
 }
 
 /// Each native's role name, in the order of [`N`].
-const ROLES: [(N, &str); 34] = [
+const ROLES: [(N, &str); 35] = [
     (N::Wait, "script_wait"),
     (N::GameTimer, "script_game_timer"),
     (N::AddMoney, "script_add_money"),
@@ -121,11 +122,9 @@ const ROLES: [(N, &str); 34] = [
     (N::HelmetLook, "script_helmet_look"),
     (N::RemoveHelmet, "script_remove_helmet"),
     (N::GiveHelmet, "script_give_helmet"),
+    (N::PlayerChar, "script_player_char"),
 ];
 
-/// The game's text key whose text is one literal string, for the text
-/// native.
-const LITERAL_KEY: &str = "STRING";
 /// Text lines: the title, the rows, the status line, with room to spare.
 const MAX_LINES: u32 = 16;
 /// Bytes per line, its closing zero included; longer text is cut.
@@ -133,10 +132,13 @@ const LINE_BYTES: u32 = 64;
 /// The guest block: call records, then the text key, then the lines. Each
 /// line keeps its own place, as the game may read text after the call.
 const TEXT_AT: u32 = CALL_BYTES;
-const LINES_AT: u32 = TEXT_AT + 16;
+/// Room for the text key: the game copies at most this many bytes of one.
+const KEY_BYTES: u32 = 16;
+const LINES_AT: u32 = TEXT_AT + KEY_BYTES;
 const BLOCK_BYTES: u32 = LINES_AT + MAX_LINES * LINE_BYTES;
 
 const TITLE: &str = "Cheats";
+const LEAVE_FIRST: &str = "Leave the vehicle first";
 /// Full health and armour; the game caps them at its own maximum.
 const FULL_HEALTH: u32 = 200;
 const FULL_ARMOUR: u32 = 100;
@@ -155,15 +157,27 @@ const RANDOM_HELMET: u32 = u32::MAX;
 const SPAWN_TIMEOUT_MS: u32 = 5000;
 /// How long a status message stays.
 const STATUS_MS: u32 = 3000;
+/// Without a tick for this long (host ms) the menu counts as closed for the
+/// pad: scripts stop while the game is paused or loading, and the game's
+/// own screens need the buttons then.
+const OPEN_STALE_MS: u32 = 250;
+/// The give-weapon native's last argument: do not put the weapon in hand.
+const KEEP_HELD_WEAPON: u32 = 0;
+/// The create-vehicle native's last argument, as the game's scripts pass it.
+const SCRIPT_OWNED: u32 = 1;
+/// The remove-helmet native's last argument: at once, no animation.
+const AT_ONCE: u32 = 1;
 
 static STATE: Mutex<Option<Cheats>> = Mutex::new(None);
 static WAIT: OnceLock<GuestFn> = OnceLock::new();
 static HASH_KEY: OnceLock<GuestFn> = OnceLock::new();
 /// The menu's number was dialled; the next tick opens the menu.
 static DIALLED: AtomicBool = AtomicBool::new(false);
-/// Whether the menu is installed and whether it is open, for [`game_pad`].
+/// Whether the menu is installed, for [`game_pad`].
 static ACTIVE: AtomicBool = AtomicBool::new(false);
-static OPEN: AtomicBool = AtomicBool::new(false);
+/// Host time (ms, never 0) of the last tick that left the menu open; 0
+/// when it is closed.
+static OPEN_AT: AtomicU32 = AtomicU32::new(0);
 /// Buttons the game must not see until they are let go.
 static SWALLOWED: AtomicU16 = AtomicU16::new(0);
 
@@ -172,15 +186,11 @@ static SWALLOWED: AtomicU16 = AtomicU16::new(0);
 /// after the kernel is installed and before [`Runtime::share`].
 pub fn install(rt: &mut Runtime, sha256: &str, home: &Path, net: NetMode) {
     let dir = home.join(MODS_DIR).join(MOD_DIR);
-    if !dir.is_dir() {
-        return;
-    }
     let say = |s: &str| crate::log(&format!("cheat menu: {s}"));
-    if net != NetMode::Offline {
-        return say("off: single player only");
-    }
-    if dir.join(MOD_OFF).exists() {
-        return say("switched off in the launcher");
+    match wanted(&dir, net) {
+        Wanted::NoMod => return,
+        Wanted::Off(why) => return say(why),
+        Wanted::On => {}
     }
     let mut warn = Vec::new();
     let config = match std::fs::read_to_string(dir.join(CONFIG_FILE)) {
@@ -193,6 +203,9 @@ pub fn install(rt: &mut Runtime, sha256: &str, home: &Path, net: NetMode) {
     };
     for w in &warn {
         say(w);
+    }
+    if config.text_key.is_empty() {
+        return say("off: cheats.toml needs text_key, the game's text key for a literal string");
     }
     let names = ROLES.map(|r| r.1);
     let Some(natives) = crate::hook_roles::roles(sha256, names) else {
@@ -213,17 +226,59 @@ pub fn install(rt: &mut Runtime, sha256: &str, home: &Path, net: NetMode) {
     say("on: click both sticks (C and X on the keyboard) to open it");
 }
 
+/// Whether the mod in `dir` should run in a game in network mode `net`.
+#[derive(Debug, PartialEq, Eq)]
+enum Wanted {
+    /// No mod folder: nothing to say.
+    NoMod,
+    /// Not this run, and why (for the log).
+    Off(&'static str),
+    On,
+}
+
+fn wanted(dir: &Path, net: NetMode) -> Wanted {
+    if !dir.is_dir() {
+        Wanted::NoMod
+    } else if net != NetMode::Offline {
+        Wanted::Off("off: single player only")
+    } else if dir.join(MOD_OFF).exists() {
+        Wanted::Off("switched off in the launcher")
+    } else {
+        Wanted::On
+    }
+}
+
 /// The wrapped per-frame native: the menu's tick, then the game's own.
+/// Scripts call it hundreds of times a frame, so everything past the
+/// frame check runs once a frame.
 fn wait(rt: &Runtime, c: &mut Context) {
     // Never block a script: a busy menu skips this call.
     if let Ok(mut s) = STATE.try_lock() {
-        if let Some(s) = s.as_mut() {
-            let me = crate::vehicle::player().map(|(player, char)| Me { player, char });
-            s.tick(rt, c, me, crate::kernel::input::held_buttons());
-            OPEN.store(s.menu.is_open(), Ordering::Relaxed);
+        let due = s.as_mut().and_then(|s| Some((s.new_frame(rt, c)?, s)));
+        if let Some((now, s)) = due {
+            let buttons = crate::kernel::input::held_buttons();
+            let was_open = s.menu.is_open();
+            s.tick(rt, c, now, crate::vehicle::player().map(|p| p.0), buttons);
+            if was_open {
+                // A button the menu just used (B that closed it) stays
+                // hidden from the game until it is let go.
+                SWALLOWED.fetch_or(buttons & menu::MENU_BUTTONS, Ordering::Relaxed);
+            }
+            let open_at = if s.menu.is_open() {
+                crate::ms().max(1)
+            } else {
+                0
+            };
+            OPEN_AT.store(open_at, Ordering::Relaxed);
         }
     }
     (WAIT.get().unwrap())(rt, c);
+}
+
+/// Whether a menu last ticked open at host time `open_at` (0: closed)
+/// still holds its buttons at host time `now`.
+fn holds_pad(open_at: u32, now: u32) -> bool {
+    open_at != 0 && now.wrapping_sub(open_at) < OPEN_STALE_MS
 }
 
 /// The wrapped string hash: notes when the string is the menu's number,
@@ -256,14 +311,15 @@ pub fn game_pad(p: Pad) -> Pad {
     if !ACTIVE.load(Ordering::Relaxed) {
         return p;
     }
-    let (shown, kept) = hide(
-        p.buttons,
-        OPEN.load(Ordering::Relaxed),
-        SWALLOWED.load(Ordering::Relaxed),
-    );
-    SWALLOWED.store(kept, Ordering::Relaxed);
+    let open = holds_pad(OPEN_AT.load(Ordering::Relaxed), crate::ms());
+    // One step, so a button the tick adds meanwhile is not lost.
+    let before = SWALLOWED
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |s| {
+            Some(hide(p.buttons, open, s).1)
+        })
+        .unwrap_or_default();
     Pad {
-        buttons: shown,
+        buttons: hide(p.buttons, open, before).0,
         ..p
     }
 }
@@ -324,7 +380,7 @@ impl Cheats {
     /// The menu for `config`, calling `natives` (in the order of [`N`]),
     /// with its guest block of [`BLOCK_BYTES`] at `block`.
     fn new(rt: &Runtime, natives: [u32; ROLES.len()], block: u32, config: Config) -> Cheats {
-        write_text(rt, block + TEXT_AT, LITERAL_KEY);
+        write_text(rt, block + TEXT_AT, &config.text_key);
         Cheats {
             natives,
             caller: Caller::new(block),
@@ -352,18 +408,29 @@ impl Cheats {
         self.caller.call(rt, c, self.natives[n as usize], args)
     }
 
-    /// Once a game frame, for the player `me` (None until a script names
-    /// them) holding `buttons`: god mode, infinite ammunition, a pending
-    /// spawn, the asked-for action and the drawing.
-    fn tick(&mut self, rt: &Runtime, c: &mut Context, me: Option<Me>, buttons: u16) {
+    /// The game time, when this is the first call of a new game frame.
+    fn new_frame(&mut self, rt: &Runtime, c: &mut Context) -> Option<u32> {
         let now = self.call(rt, c, N::GameTimer, [Arg::Slot(0)]).slot(0);
-        if self.frame == Some(now) {
-            return;
-        }
-        self.frame = Some(now);
-        let Some(me) = me else {
+        (self.frame.replace(now) != Some(now)).then_some(now)
+    }
+
+    /// Once a game frame, at game time `now`, for the player `player`
+    /// (None until a script names them) holding `buttons`: god mode,
+    /// infinite ammunition, a pending spawn, the asked-for action and the
+    /// drawing.
+    fn tick(&mut self, rt: &Runtime, c: &mut Context, now: u32, player: Option<u32>, buttons: u16) {
+        let Some(player) = player else {
             return;
         };
+        // Asked every frame: the handle changes when the game rebuilds the
+        // character, and the natives do not check a stale one.
+        let char = self
+            .call(rt, c, N::PlayerChar, [Arg::Int(player), Arg::Slot(0)])
+            .slot(0);
+        if char == 0 {
+            return;
+        }
+        let me = Me { player, char };
         if DIALLED.swap(false, Ordering::Relaxed) {
             self.menu.open();
         }
@@ -407,7 +474,7 @@ impl Cheats {
                 // The look is read when a helmet goes on: swap the one worn
                 // now, so the player sees each look as they pick it.
                 if self.vehicle(rt, c, me).is_some() {
-                    self.call(rt, c, N::RemoveHelmet, [int(me.player), int(1)]);
+                    self.call(rt, c, N::RemoveHelmet, [int(me.player), int(AT_ONCE)]);
                     self.call(rt, c, N::GiveHelmet, [int(me.player)]);
                 }
                 let shown = look.map_or("random".into(), |n| (n + 1).to_string());
@@ -438,7 +505,12 @@ impl Cheats {
                         rt,
                         c,
                         N::GiveWeapon,
-                        [int(me.char), int(g.weapon), int(g.ammo), int(0)],
+                        [
+                            int(me.char),
+                            int(g.weapon),
+                            int(g.ammo),
+                            int(KEEP_HELD_WEAPON),
+                        ],
                     );
                 }
                 self.say(format!("Weapons: {name}"), now);
@@ -447,7 +519,7 @@ impl Cheats {
                 self.call(rt, c, N::ClearWanted, [int(me.player)]);
                 self.say("Wanted level cleared".into(), now);
             }
-            Action::Spawn(i) => self.start_spawn(rt, c, i, now),
+            Action::Spawn(i) => self.start_spawn(rt, c, me, i, now),
             Action::Colour { part, step } => match self.vehicle(rt, c, me) {
                 Some(car) => {
                     let mut cols = self.colours(rt, c, car);
@@ -536,9 +608,13 @@ impl Cheats {
 
     /// Asks the game to load the vehicle's model; [`Cheats::tick`] spawns
     /// it once loaded.
-    fn start_spawn(&mut self, rt: &Runtime, c: &mut Context, vehicle: usize, now: u32) {
+    fn start_spawn(&mut self, rt: &Runtime, c: &mut Context, me: Me, vehicle: usize, now: u32) {
         if self.spawn.is_some() {
             return self.say("Still loading the last vehicle".into(), now);
+        }
+        // The new vehicle is made where the player is: not inside another.
+        if self.vehicle(rt, c, me).is_some() {
+            return self.say(LEAVE_FIRST.into(), now);
         }
         let v = &self.config.vehicles[vehicle];
         let name = v.name.clone();
@@ -574,6 +650,11 @@ impl Cheats {
             self.call(rt, c, N::RequestModel, [int(hash)]);
             return Some(s);
         }
+        if self.vehicle(rt, c, me).is_some() {
+            self.call(rt, c, N::ModelUnneeded, [int(hash)]);
+            self.say(LEAVE_FIRST.into(), now);
+            return None;
+        }
         let at = self.call(
             rt,
             c,
@@ -588,7 +669,14 @@ impl Cheats {
             rt,
             c,
             N::CreateVehicle,
-            [int(hash), float(x), float(y), float(z), slot(0), int(1)],
+            [
+                int(hash),
+                float(x),
+                float(y),
+                float(z),
+                slot(0),
+                int(SCRIPT_OWNED),
+            ],
         );
         self.call(rt, c, N::ModelUnneeded, [int(hash)]);
         let car = made.slot(0);
@@ -719,12 +807,16 @@ mod tests {
     const PLAYER: u32 = 1;
     const CHAR: u32 = 0x77;
     const CAR: u32 = 0x55;
+    const FRAME_MS: u32 = 16;
 
     #[derive(Default)]
     struct World {
         time: u32,
         loaded: bool,
         in_car: bool,
+        no_char: bool,
+        /// The create-vehicle native fails: it leaves handle 0.
+        no_car: bool,
         /// The held weapon and its clip size.
         weapon: (u32, u32),
         colours: [u32; 2],
@@ -748,16 +840,15 @@ mod tests {
         let answer = |v: bool| rt.mem.write_u32(rt.mem.read_u32(rec), v as u32);
         match ROLES[I].0 {
             N::GameTimer => out(0, w.time),
+            N::PlayerChar => out(1, if w.no_char { 0 } else { CHAR }),
             N::CurrentWeapon => out(1, w.weapon.0),
             N::MaxClip => out(2, w.weapon.1),
             N::ModelLoaded => answer(w.loaded),
             N::InVehicle => answer(w.in_car),
             N::CharPosition => (0..3).for_each(|i| out(1 + i, (10.0 * (i + 1) as f32).to_bits())),
             N::CharHeading => out(1, 90f32.to_bits()),
-            N::CreateVehicle | N::VehicleOfChar => out(
-                args.len() - 2 + (ROLES[I].0 == N::VehicleOfChar) as usize,
-                CAR,
-            ),
+            N::CreateVehicle => out(4, if w.no_car { 0 } else { CAR }),
+            N::VehicleOfChar => out(1, CAR),
             N::VehicleColours => (0..2).for_each(|i| out(1 + i, w.colours[i])),
             _ => {}
         }
@@ -769,6 +860,7 @@ mod tests {
     }
 
     const CONFIG: &str = r#"
+        text_key = "KEY"
         helmets = 3
         colours = [
             { name = "c0", rgb = [200, 0, 0] }, { name = "c1", rgb = [1, 1, 1] },
@@ -791,7 +883,7 @@ mod tests {
         let lock = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         *world_lock() = Some(World::default());
         let mut rt = Runtime::new(xenon_rt::GuestMemory::new(1 << 16));
-        let fns = fakes!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33);
+        let fns = fakes!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34);
         let mut natives = [0; ROLES.len()];
         for (i, f) in fns.into_iter().enumerate() {
             natives[i] = FAKE + 4 * i as u32;
@@ -805,23 +897,21 @@ mod tests {
     /// One game frame (16 ms) later with `buttons` held; returns the natives
     /// called, the timer aside.
     fn frame(rt: &Runtime, s: &mut Cheats, buttons: u16) -> Vec<(N, Vec<u32>)> {
-        let me = Some(Me {
-            player: PLAYER,
-            char: CHAR,
-        });
         {
             let mut g = world_lock();
             let w = g.as_mut().unwrap();
-            w.time += 16;
+            w.time += FRAME_MS;
             w.calls.clear();
         }
-        s.tick(rt, &mut Context::new(), me, buttons);
+        let mut c = Context::new();
+        let now = s.new_frame(rt, &mut c).expect("a new frame");
+        s.tick(rt, &mut c, now, Some(PLAYER), buttons);
         let mut g = world_lock();
         let calls = std::mem::take(&mut g.as_mut().unwrap().calls);
         calls
             .into_iter()
             .map(|(i, a)| (ROLES[i].0, a))
-            .filter(|c| c.0 != N::GameTimer)
+            .filter(|c| c.0 != N::GameTimer && c.0 != N::PlayerChar)
             .collect()
     }
 
@@ -862,14 +952,9 @@ mod tests {
     fn runs_once_a_game_frame() {
         let (rt, mut s, _l) = rig();
         frame(&rt, &mut s, menu::OPEN_COMBO);
-        let mut c = Context::new();
-        let me = Some(Me {
-            player: PLAYER,
-            char: CHAR,
-        });
         // Another script's call in the same frame: the timer only.
         world(|w| w.calls.clear());
-        s.tick(&rt, &mut c, me, 0);
+        assert_eq!(s.new_frame(&rt, &mut Context::new()), None);
         world(|w| assert_eq!(w.calls.len(), 1, "only the timer"));
         // Next frame: drawn again.
         assert!(!only(&frame(&rt, &mut s, 0), N::DrawRect).is_empty());
@@ -878,9 +963,19 @@ mod tests {
     #[test]
     fn nothing_happens_until_a_script_names_the_player() {
         let (rt, mut s, _l) = rig();
-        world(|w| w.time = 100);
-        s.tick(&rt, &mut Context::new(), None, menu::OPEN_COMBO);
+        s.tick(&rt, &mut Context::new(), 100, None, menu::OPEN_COMBO);
         assert!(!s.menu.is_open());
+        // Nor while the game has no character for them.
+        world(|w| w.no_char = true);
+        s.tick(
+            &rt,
+            &mut Context::new(),
+            200,
+            Some(PLAYER),
+            menu::OPEN_COMBO,
+        );
+        assert!(!s.menu.is_open());
+        world(|w| assert!(w.calls.iter().all(|c| ROLES[c.0].0 == N::PlayerChar)));
     }
 
     #[test]
@@ -906,7 +1001,7 @@ mod tests {
         assert_eq!(only(&calls, N::PlayerInvincible), [&[PLAYER, 1][..]]);
         assert_eq!(only(&calls, N::SetHealth), [&[CHAR, FULL_HEALTH][..]]);
         let mut again = 0;
-        for _ in 0..(REFRESH_MS / 16 + 1) {
+        for _ in 0..(REFRESH_MS / FRAME_MS + 1) {
             again += only(&frame(&rt, &mut s, 0), N::PlayerInvincible).len();
         }
         assert_eq!(again, 1);
@@ -959,7 +1054,7 @@ mod tests {
         assert_eq!(only(&calls, N::GiveHelmet), [&[PLAYER][..]]);
         world(|w| w.in_car = false);
         let mut again = 0;
-        for _ in 0..(REFRESH_MS / 16 + 1) {
+        for _ in 0..(REFRESH_MS / FRAME_MS + 1) {
             again += only(&frame(&rt, &mut s, 0), N::HelmetLook).len();
         }
         assert_eq!(again, 1);
@@ -1035,7 +1130,7 @@ mod tests {
         open_at(&rt, &mut s, menu::Row::Spawn);
         frame(&rt, &mut s, A);
         let mut unneeded = 0;
-        for _ in 0..(SPAWN_TIMEOUT_MS / 16 + 2) {
+        for _ in 0..(SPAWN_TIMEOUT_MS / FRAME_MS + 2) {
             unneeded += only(&frame(&rt, &mut s, 0), N::ModelUnneeded).len();
         }
         assert_eq!(unneeded, 1);
@@ -1081,7 +1176,7 @@ mod tests {
         let texts = only(&calls, N::TextLiteral);
         assert_eq!(texts.len(), 1 + s.menu.rows().len());
         let read = |p: u32| read_text(&rt, p);
-        assert_eq!(read(texts[0][2]), LITERAL_KEY);
+        assert_eq!(read(texts[0][2]), "KEY");
         assert_eq!(read(texts[0][3]), TITLE);
         assert_eq!(read(texts[1][3]), "Add money  < $10,000 >");
         // Closed: nothing drawn.
@@ -1116,6 +1211,106 @@ mod tests {
         assert_eq!(hide(B, false, B), (0, B));
         assert_eq!(hide(0, false, B), (0, 0));
         assert_eq!(hide(B, false, 0), (B, 0));
+    }
+
+    #[test]
+    fn a_menu_that_stopped_ticking_gives_the_pad_back() {
+        assert!(!holds_pad(0, 5000), "closed");
+        assert!(holds_pad(1000, 1000) && holds_pad(1000, 1000 + OPEN_STALE_MS - 1));
+        assert!(!holds_pad(1000, 1000 + OPEN_STALE_MS), "paused or loading");
+        assert!(holds_pad(u32::MAX, 10), "across the clock wrapping");
+    }
+
+    #[test]
+    fn only_a_folder_that_is_on_and_offline_runs() {
+        let dir = std::env::temp_dir().join(format!("xenon-cheats-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(wanted(&dir, NetMode::Offline), Wanted::NoMod);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(wanted(&dir, NetMode::Offline), Wanted::On);
+        std::fs::write(dir.join(MOD_OFF), b"").unwrap();
+        assert!(matches!(wanted(&dir, NetMode::Offline), Wanted::Off(_)));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn dialled_numbers_are_read_before_the_game_overwrites_them() {
+        // The game's record: the result lands on argument slot 0.
+        fn game_hash(rt: &Runtime, c: &mut Context) {
+            let rec = c.r[3] as u32;
+            rt.mem.write_u32(rt.mem.read_u32(rec), 0xabcd);
+        }
+        let _ = HASH_KEY.set(game_hash);
+        let rt = Runtime::new(xenon_rt::GuestMemory::new(1 << 16));
+        let m = &rt.mem;
+        m.write_bytes(0x400, b"1337\0");
+        m.write_u32(0x100, 0x300);
+        m.write_u32(0x108, 0x300);
+        m.write_u32(0x300, 0x400);
+        let mut c = Context::new();
+        c.r[3] = 0x100;
+        DIALLED.store(false, Ordering::Relaxed);
+        hash_key(&rt, &mut c);
+        assert!(DIALLED.swap(false, Ordering::Relaxed));
+        assert_eq!(
+            m.read_u32(0x300),
+            0xabcd,
+            "the game's hash still comes back"
+        );
+    }
+
+    #[test]
+    fn clear_wanted_heal_and_repair_name_the_right_one() {
+        let (rt, mut s, _l) = rig();
+        open_at(&rt, &mut s, menu::Row::ClearWanted);
+        assert_eq!(
+            only(&frame(&rt, &mut s, A), N::ClearWanted),
+            [&[PLAYER][..]]
+        );
+        frame(&rt, &mut s, 0);
+        open_at(&rt, &mut s, menu::Row::Repair);
+        assert!(
+            only(&frame(&rt, &mut s, A), N::RepairVehicle).is_empty(),
+            "on foot"
+        );
+        assert_eq!(s.status.as_ref().unwrap().0, "Get in a vehicle first");
+        world(|w| w.in_car = true);
+        frame(&rt, &mut s, 0);
+        assert_eq!(only(&frame(&rt, &mut s, A), N::RepairVehicle), [&[CAR][..]]);
+        frame(&rt, &mut s, 0);
+        while s.menu.rows()[s.menu.selected()] != menu::Row::Heal {
+            frame(&rt, &mut s, 0x0001);
+            frame(&rt, &mut s, 0);
+        }
+        let calls = frame(&rt, &mut s, A);
+        assert_eq!(only(&calls, N::SetHealth), [&[CHAR, FULL_HEALTH][..]]);
+        assert_eq!(only(&calls, N::AddArmour), [&[CHAR, FULL_ARMOUR][..]]);
+    }
+
+    #[test]
+    fn spawn_is_refused_in_a_vehicle_and_survives_a_failed_create() {
+        let (rt, mut s, _l) = rig();
+        world(|w| w.in_car = true);
+        open_at(&rt, &mut s, menu::Row::Spawn);
+        assert!(only(&frame(&rt, &mut s, A), N::RequestModel).is_empty());
+        assert_eq!(s.status.as_ref().unwrap().0, LEAVE_FIRST);
+        // On foot, but the game makes no vehicle: the model is let go, the
+        // player is not warped, and a second press while loading is refused.
+        world(|w| (w.in_car, w.no_car) = (false, true));
+        frame(&rt, &mut s, 0);
+        frame(&rt, &mut s, A);
+        frame(&rt, &mut s, 0);
+        assert!(only(&frame(&rt, &mut s, A), N::CreateVehicle).is_empty());
+        assert_eq!(
+            s.status.as_ref().unwrap().0,
+            "Still loading the last vehicle"
+        );
+        world(|w| w.loaded = true);
+        let calls = frame(&rt, &mut s, 0);
+        assert_eq!(only(&calls, N::CreateVehicle).len(), 1);
+        assert_eq!(only(&calls, N::ModelUnneeded).len(), 1);
+        assert!(only(&calls, N::WarpIntoVehicle).is_empty());
+        assert!(s.spawn.is_none());
     }
 
     #[test]
