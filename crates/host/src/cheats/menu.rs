@@ -78,6 +78,10 @@ pub enum Toggle {
     VehicleGod,
     SlowMotion,
     NoGravity,
+    /// A jump on foot goes far higher.
+    SuperJump,
+    /// Every bullet hit explodes.
+    ExplosiveBullets,
 }
 
 impl Toggle {
@@ -91,12 +95,14 @@ impl Toggle {
             Toggle::VehicleGod => "Vehicle god mode",
             Toggle::SlowMotion => "Slow motion",
             Toggle::NoGravity => "No gravity",
+            Toggle::SuperJump => "Super jump",
+            Toggle::ExplosiveBullets => "Explosive bullets",
         }
     }
 
     /// The toggle's bit in the menu's set of toggles that are on.
-    fn bit(self) -> u8 {
-        1 << self as u8
+    fn bit(self) -> u16 {
+        1 << self as u16
     }
 }
 
@@ -122,6 +128,10 @@ pub enum Row {
     Weather,
     /// Runs the game's own built-in cheat with this index in the config.
     GameCheat(usize),
+    /// Moves the player to the waypoint set on the game's map.
+    Teleport,
+    /// Gives the player the model picked.
+    Model,
 }
 
 /// What the player asked for.
@@ -154,6 +164,9 @@ pub enum Action {
     Weather(Option<u32>),
     /// Run the game's own built-in cheat with this index in the config.
     GameCheat(usize),
+    Teleport,
+    /// Give the player the model with this index; None is the game's own.
+    Model(Option<usize>),
 }
 
 /// One tab's rows, each row's choice and the selected row.
@@ -174,7 +187,7 @@ pub struct Menu {
     tab: usize,
     open: bool,
     /// The toggles that are on, by [`Toggle::bit`].
-    on: u8,
+    on: u16,
     helmet: Option<u32>,
     /// Buttons held at the last update, to see presses.
     held: u16,
@@ -238,13 +251,20 @@ impl Menu {
     }
 
     /// The menu with a row for each of `count` built-in game cheats added
-    /// to the Weapons tab, which always has a row of its own.
-    pub fn with_game_cheats(mut self, count: usize) -> Menu {
-        let page = self.pages.iter_mut().find(|p| p.tab == Tab::Weapons);
-        let page = page.expect("the Weapons tab has the infinite ammo row");
-        page.rows.extend((0..count).map(Row::GameCheat));
-        page.choices.resize(page.rows.len(), 0);
-        page.picked.resize(page.rows.len(), 0);
+    /// to the Weapons tab.
+    pub fn with_game_cheats(self, count: usize) -> Menu {
+        (0..count).fold(self, |m, i| m.with_row(Tab::Weapons, Row::GameCheat(i), 0))
+    }
+
+    /// The menu with `row`, a row of `choices` choices, added to the end of
+    /// `tab`: a row only some games or some players' files have. The tab
+    /// must be one that always has a row of its own (all but Vehicle).
+    pub fn with_row(mut self, tab: Tab, row: Row, choices: usize) -> Menu {
+        let page = self.pages.iter_mut().find(|p| p.tab == tab);
+        let page = page.expect("the tab has a row of its own");
+        page.rows.push(row);
+        page.choices.push(choices);
+        page.picked.push(0);
         self
     }
 
@@ -370,7 +390,8 @@ impl Menu {
     /// included. `weapons` and `vehicles` name the choices; `colours` are
     /// the colour numbers of the vehicle the player is in, if any, shown by
     /// their `colour_names`; `game_cheats` are the game cheats' names, each
-    /// with whether it is on where the game tells.
+    /// with whether it is on where the game tells; `models` name the model
+    /// row's choices after its first, the game's own.
     pub fn texts(
         &self,
         weapons: &[&str],
@@ -378,6 +399,7 @@ impl Menu {
         colour_names: &[&str],
         colours: Option<[u32; 2]>,
         game_cheats: &[(&str, Option<bool>)],
+        models: &[&str],
     ) -> Vec<String> {
         let page = &self.pages[self.tab];
         let pick = |i: usize| page.picked[i];
@@ -414,6 +436,11 @@ impl Menu {
                     (name, Some(on)) => format!("{name}  {}", on_off(on)),
                     (name, None) => name.into(),
                 },
+                Row::Teleport => "Teleport to waypoint".into(),
+                Row::Model => match pick(i) {
+                    0 => "Model  < Default >".into(),
+                    n => format!("Model  < {} >", models[n - 1]),
+                },
             })
             .collect()
     }
@@ -442,6 +469,8 @@ impl Menu {
             Row::Time => Action::Time(pick as u32),
             Row::Weather => Action::Weather(pick.checked_sub(1).map(|n| n as u32)),
             Row::GameCheat(n) => Action::GameCheat(n),
+            Row::Teleport => Action::Teleport,
+            Row::Model => Action::Model(pick.checked_sub(1)),
         })
     }
 }
@@ -667,7 +696,9 @@ mod tests {
     #[test]
     fn each_toggle_switches_on_then_off_alone() {
         use Toggle::*;
-        let mut m = opened(0, 0, false);
+        let mut m = opened(0, 0, false)
+            .with_row(Tab::Player, Row::Toggle(SuperJump), 0)
+            .with_row(Tab::Weapons, Row::Toggle(ExplosiveBullets), 0);
         for t in [
             God,
             InfiniteAmmo,
@@ -676,11 +707,13 @@ mod tests {
             VehicleGod,
             SlowMotion,
             NoGravity,
+            SuperJump,
+            ExplosiveBullets,
         ] {
             go(&mut m, Row::Toggle(t));
             assert_eq!(tap(&mut m, A, 10), Some(Action::Toggle(t, true)));
             assert!(m.is_on(t));
-            assert!(m.texts(&[], &[], &[], None, &[])[m.selected()].ends_with("  On"));
+            assert!(m.texts(&[], &[], &[], None, &[], &[])[m.selected()].ends_with("  On"));
             assert_eq!(tap(&mut m, A, 20), Some(Action::Toggle(t, false)));
             assert_eq!(m.on, 0, "no other toggle changed");
         }
@@ -694,22 +727,22 @@ mod tests {
         tap(&mut m, LEFT, 20); // wraps to the highest
         assert_eq!(tap(&mut m, A, 30), Some(Action::Wanted(MAX_WANTED)));
         assert_eq!(
-            m.texts(&[], &[], &[], None, &[])[m.selected()],
+            m.texts(&[], &[], &[], None, &[], &[])[m.selected()],
             "Wanted level  < 6 >"
         );
         go(&mut m, Row::Time);
         assert_eq!(tap(&mut m, A, 40), Some(Action::Time(0)));
-        assert_eq!(m.texts(&[], &[], &[], None, &[])[0], "Time  < 00:00 >");
+        assert_eq!(m.texts(&[], &[], &[], None, &[], &[])[0], "Time  < 00:00 >");
         tap(&mut m, LEFT, 50);
         assert_eq!(tap(&mut m, A, 60), Some(Action::Time(23)));
-        assert_eq!(m.texts(&[], &[], &[], None, &[])[0], "Time  < 23:00 >");
+        assert_eq!(m.texts(&[], &[], &[], None, &[], &[])[0], "Time  < 23:00 >");
         go(&mut m, Row::Weather);
         // Every weather choice, then round to the game's own again.
         let mut asked = Vec::new();
         let mut shown = Vec::new();
         for _ in 0..=WEATHERS.len() + 1 {
             asked.push(tap(&mut m, A, 70).unwrap());
-            shown.push(m.texts(&[], &[], &[], None, &[])[1].clone());
+            shown.push(m.texts(&[], &[], &[], None, &[], &[])[1].clone());
             tap(&mut m, RIGHT, 80);
         }
         let mut want = vec![Action::Weather(None)];
@@ -757,20 +790,20 @@ mod tests {
     fn texts_show_each_rows_choice() {
         let mut m = opened(2, 2, true);
         let names = (["Level 1", "Level 2"], ["Car", "Bike"], ["Black", "White"]);
-        let t = m.texts(&names.0, &names.1, &names.2, None, &[]);
+        let t = m.texts(&names.0, &names.1, &names.2, None, &[], &[]);
         assert_eq!(t[0], "Add money  < $10,000 >");
         assert_eq!(t[1], "God mode  Off");
         assert_eq!(t[4], "Wanted level  < 1 >");
         go(&mut m, Row::Weapons);
-        let t = m.texts(&names.0, &names.1, &names.2, None, &[]);
+        let t = m.texts(&names.0, &names.1, &names.2, None, &[], &[]);
         assert_eq!(t, ["Infinite ammo  Off", "Weapons  < Level 1 >"]);
         go(&mut m, Row::Spawn);
-        let t = m.texts(&names.0, &names.1, &names.2, None, &[]);
+        let t = m.texts(&names.0, &names.1, &names.2, None, &[], &[]);
         assert_eq!(t[0], "Spawn  < Car >");
         assert_eq!(t[1], "Colour 1  (in a vehicle)");
         tap(&mut m, LEFT, 20);
         // A colour past the named ones shows its number.
-        let t = m.texts(&names.0, &names.1, &names.2, Some([1, 117]), &[]);
+        let t = m.texts(&names.0, &names.1, &names.2, Some([1, 117]), &[], &[]);
         assert_eq!(t[0], "Spawn  < Bike >");
         assert_eq!(t[1], "Colour 1  < 1 White >");
         assert_eq!(t[2], "Colour 2  < 117 >");
@@ -779,9 +812,15 @@ mod tests {
     #[test]
     fn row_names_have_no_double_space() {
         // The drawing splits a row at its first two spaces: name, choice.
-        let mut m = Menu::new(1, 1, true, 1).with_game_cheats(1);
+        let mut m = Menu::new(1, 1, true, 1)
+            .with_game_cheats(1)
+            .with_row(Tab::Player, Row::Toggle(Toggle::SuperJump), 0)
+            .with_row(Tab::Player, Row::Model, 2)
+            .with_row(Tab::World, Row::Teleport, 0)
+            .with_row(Tab::Weapons, Row::Toggle(Toggle::ExplosiveBullets), 0);
+        let cheats = [("g", Some(true))];
         for _ in 0..pages(&mut m).len() {
-            for t in m.texts(&["w"], &["v"], &["c"], Some([0, 0]), &[("g", Some(true))]) {
+            for t in m.texts(&["w"], &["v"], &["c"], Some([0, 0]), &cheats, &["m"]) {
                 let choice = t.split_once("  ").map_or("", |x| x.1);
                 assert!(!choice.contains("  "), "{t}");
             }
@@ -801,14 +840,14 @@ mod tests {
         assert_eq!(tap(&mut m, A, 50), Some(Action::Helmet(Some(1))));
         assert_eq!(m.helmet(), Some(1));
         assert_eq!(
-            m.texts(&[], &[], &[], None, &[]).last().unwrap(),
+            m.texts(&[], &[], &[], None, &[], &[]).last().unwrap(),
             "Bike helmet  < 2 >"
         );
         tap(&mut m, RIGHT, 60);
         tap(&mut m, RIGHT, 70); // wraps to Random
         assert_eq!(tap(&mut m, A, 80), Some(Action::Helmet(None)));
         assert_eq!(
-            m.texts(&[], &[], &[], None, &[]).last().unwrap(),
+            m.texts(&[], &[], &[], None, &[], &[]).last().unwrap(),
             "Bike helmet  < Random >"
         );
     }
@@ -831,7 +870,7 @@ mod tests {
         );
         // One that stays on shows its state; one that only runs, its name.
         let cheats = [("Stays on", Some(true)), ("Runs once", None)];
-        let t = m.texts(&["w"], &[], &[], None, &cheats);
+        let t = m.texts(&["w"], &[], &[], None, &cheats, &[]);
         assert_eq!(t[2..], ["Stays on  On", "Runs once"]);
         assert_eq!(tap(&mut m, A, 10), Some(Action::GameCheat(1)));
         // Left and right have nothing to change on such a row.
@@ -840,6 +879,28 @@ mod tests {
         // None listed: the tab is as it was.
         let bare = pages(&mut Menu::new(0, 0, false, 0).with_game_cheats(0));
         assert_eq!(bare[1], ("Weapons", vec![Row::Toggle(InfiniteAmmo)]));
+    }
+
+    #[test]
+    fn added_rows_follow_their_tabs_own_and_pick_like_them() {
+        let mut m = Menu::new(0, 0, false, 0)
+            .with_row(Tab::Player, Row::Model, 3)
+            .with_row(Tab::World, Row::Teleport, 0);
+        m.open();
+        go(&mut m, Row::Model);
+        assert_eq!(m.rows().last(), Some(&Row::Model));
+        // The first choice is the game's own model, then the file's.
+        assert_eq!(tap(&mut m, A, 10), Some(Action::Model(None)));
+        let shown =
+            |m: &Menu| m.texts(&[], &[], &[], None, &[], &["One", "Two"])[m.selected()].clone();
+        assert_eq!(shown(&m), "Model  < Default >");
+        tap(&mut m, LEFT, 20); // wraps to the last
+        assert_eq!(tap(&mut m, A, 30), Some(Action::Model(Some(1))));
+        assert_eq!(shown(&m), "Model  < Two >");
+        go(&mut m, Row::Teleport);
+        assert_eq!(m.tabs()[m.tab()], "World");
+        assert_eq!(tap(&mut m, A, 40), Some(Action::Teleport));
+        assert_eq!(shown(&m), "Teleport to waypoint");
     }
 
     #[test]

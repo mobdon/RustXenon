@@ -13,9 +13,10 @@
 //! [`Caller::call`] builds such a record in a small guest block the host
 //! owns and calls the native by address. Call it only on a script thread
 //! from inside a wrapped native, so the native finds the script state it
-//! expects. Natives with vector results are not supported: their copy-out
-//! step is the machine's, and nothing here runs it. Handles are not
-//! checked by the game: pass only ones it just gave.
+//! expects. A native with a vector result leaves it in the record's tail,
+//! and the machine's own step after each native copies it to where the
+//! script asked: [`Caller::call_vectors`] runs that step too. Handles are
+//! not checked by the game: pass only ones it just gave.
 
 use xenon_rt::{Context, Runtime};
 
@@ -31,6 +32,8 @@ const SLOTS: u32 = ARGS + 4 * MAX_ARGS as u32;
 /// The most arguments one call takes; more does not compile. Every one
 /// may be a [`Arg::Slot`], so there are as many slot words.
 const MAX_ARGS: usize = 16;
+/// Slot words an [`Arg::Vector`] takes: x, y and z.
+const VECTOR_WORDS: usize = 3;
 /// Bytes of guest memory a [`Caller`] needs.
 pub const CALL_BYTES: u32 = SLOTS + 4 * MAX_ARGS as u32;
 
@@ -45,6 +48,10 @@ pub enum Arg {
     /// the call and read back after it: out-parameters, and handles passed
     /// by pointer.
     Slot(u32),
+    /// A pointer to three words in the caller's block for a vector result,
+    /// read back as three slots (x, y, z). Only [`Caller::call_vectors`]
+    /// fills them.
+    Vector,
 }
 
 /// What one call left: the native's result word and the `Slot` arguments'
@@ -64,6 +71,11 @@ impl Reply {
     /// The `i`th `Slot` argument after the call, as a float.
     pub fn slot_f32(&self, i: usize) -> f32 {
         f32::from_bits(self.slots[i])
+    }
+
+    /// The [`Arg::Vector`] whose first slot is `i`, after the call.
+    pub fn vector(&self, i: usize) -> [f32; VECTOR_WORDS] {
+        std::array::from_fn(|k| self.slot_f32(i + k))
     }
 }
 
@@ -88,6 +100,32 @@ impl Caller {
         native: u32,
         args: [Arg; K],
     ) -> Reply {
+        self.run(rt, c, native, None, args)
+    }
+
+    /// [`Caller::call`] for a native with [`Arg::Vector`] arguments: after
+    /// the native it calls `copy_out`, the script machine's own step after
+    /// every native, which moves each vector result from the record's tail
+    /// to where the native was told to put it.
+    pub fn call_vectors<const K: usize>(
+        &self,
+        rt: &Runtime,
+        c: &mut Context,
+        native: u32,
+        copy_out: u32,
+        args: [Arg; K],
+    ) -> Reply {
+        self.run(rt, c, native, Some(copy_out), args)
+    }
+
+    fn run<const K: usize>(
+        &self,
+        rt: &Runtime,
+        c: &mut Context,
+        native: u32,
+        copy_out: Option<u32>,
+        args: [Arg; K],
+    ) -> Reply {
         // Checked when compiled: the record's argument and slot areas hold
         // this many words.
         const { assert!(K <= MAX_ARGS, "too many arguments for a native call") };
@@ -99,22 +137,33 @@ impl Caller {
         m.write_u32(b + RECORD + VECTORS, 0);
         m.zero_block(b + RESULT, ARGS - RESULT);
         let mut slots = 0;
+        // Puts `words` in the next slot words; returns where.
+        let mut put = |words: &[u32]| {
+            let at = b + SLOTS + 4 * slots as u32;
+            slots += words.len();
+            // Only vectors can overrun: one slot each always fits.
+            assert!(slots <= MAX_ARGS, "too many vectors for a native call");
+            for (k, w) in words.iter().enumerate() {
+                m.write_u32(at + 4 * k as u32, *w);
+            }
+            at
+        };
         for (i, a) in args.into_iter().enumerate() {
             let word = match a {
                 Arg::Int(v) | Arg::Ptr(v) => v,
                 Arg::Float(f) => f.to_bits(),
-                Arg::Slot(v) => {
-                    let at = b + SLOTS + 4 * slots as u32;
-                    m.write_u32(at, v);
-                    slots += 1;
-                    at
-                }
+                Arg::Slot(v) => put(&[v]),
+                Arg::Vector => put(&[0; VECTOR_WORDS]),
             };
             m.write_u32(b + ARGS + 4 * i as u32, word);
         }
         let (r3, lr) = (c.r[3], c.lr);
         c.r[3] = (b + RECORD) as u64;
         rt.call(c, native);
+        if let Some(copy_out) = copy_out {
+            c.r[3] = (b + RECORD) as u64;
+            rt.call(c, copy_out);
+        }
         (c.r[3], c.lr) = (r3, lr);
         let mut reply = Reply {
             result: m.read_u32(b + RESULT),
@@ -191,6 +240,65 @@ mod tests {
         }
         rt.register(NATIVE + 4, silent);
         assert_eq!(caller.call(&rt, &mut c, NATIVE + 4, []).result, 0);
+    }
+
+    /// Where a native with a vector result keeps the script's out pointer
+    /// and the vector itself in the record, for result number 0.
+    const VECTOR_OUT: u32 = 0x10;
+    const VECTOR_TEMP: u32 = 0x20;
+
+    /// A stand-in native with a vector result (handle, out vector), as the
+    /// machine's natives do it: the out pointer and the vector go in the
+    /// record's tail, and the count of vectors goes up.
+    fn position(rt: &Runtime, c: &mut Context) {
+        let rec = c.r[3] as u32;
+        let n = rt.mem.read_u32(rec + VECTORS);
+        rt.mem.write_u32(rec + VECTOR_OUT + 4 * n, arg(rt, rec, 1));
+        let handle = arg(rt, rec, 0) as f32;
+        // x, y, z, and a fourth word that must not be copied out.
+        for (k, v) in [handle, 2.5, -3.0, 99.0].into_iter().enumerate() {
+            let at = rec + VECTOR_TEMP + 16 * n + 4 * k as u32;
+            rt.mem.write_u32(at, v.to_bits());
+        }
+        rt.mem.write_u32(rec + VECTORS, n + 1);
+        c.r[3] = 0xdead;
+    }
+
+    /// A stand-in for the machine's step after a native: each vector in the
+    /// record's tail goes through its saved pointer, last first.
+    fn copy_out(rt: &Runtime, c: &mut Context) {
+        let rec = c.r[3] as u32;
+        let mut n = rt.mem.read_u32(rec + VECTORS);
+        while n > 0 {
+            n -= 1;
+            let out = rt.mem.read_u32(rec + VECTOR_OUT + 4 * n);
+            for k in 0..VECTOR_WORDS as u32 {
+                let word = rt.mem.read_u32(rec + VECTOR_TEMP + 16 * n + 4 * k);
+                rt.mem.write_u32(out + 4 * k, word);
+            }
+        }
+        rt.mem.write_u32(rec + VECTORS, n);
+        c.lr = 0xbeef;
+    }
+
+    #[test]
+    fn a_vector_result_is_copied_out_by_the_machines_step() {
+        let mut rt = Runtime::new(GuestMemory::new(1 << 16));
+        rt.register(NATIVE, position);
+        rt.register(NATIVE + 4, copy_out);
+        let caller = Caller::new(BLOCK);
+        let mut c = Context::new();
+        (c.r[3], c.lr) = (0x4444, 0x5555);
+        // A slot after the vector: it must keep its own word.
+        let args = [Arg::Int(7), Arg::Vector, Arg::Slot(11)];
+        let r = caller.call_vectors(&rt, &mut c, NATIVE, NATIVE + 4, args);
+        assert_eq!(r.vector(0), [7.0, 2.5, -3.0]);
+        assert_eq!(r.slot(VECTOR_WORDS), 11, "the fourth word stayed behind");
+        assert_eq!((c.r[3], c.lr), (0x4444, 0x5555), "caller's registers kept");
+        assert_eq!(rt.mem.read_u32(BLOCK + VECTORS), 0, "none left pending");
+        // Without the machine's step the vector never arrives.
+        let r = caller.call(&rt, &mut c, NATIVE, [Arg::Int(7), Arg::Vector]);
+        assert_eq!(r.vector(0), [0.0; 3]);
     }
 
     #[test]

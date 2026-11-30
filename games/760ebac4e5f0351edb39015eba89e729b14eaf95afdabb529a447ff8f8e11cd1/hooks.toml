@@ -111,6 +111,41 @@ script_addon_pack = 0x825d4cc8
 script_game_cheat = 0x825d4b58
 # Whether the game has a model (model hash -> flag; any hash is safe to ask).
 script_model_exists = 0x82586b48
+# The cheat menu works without any role from here on; it then has no row
+# for what needs the role.
+# The first map marker with a sprite (sprite number -> handle; 0 is none),
+# and whether a marker's handle is still good (handle -> flag).
+script_first_marker = 0x825db188
+script_marker_exists = 0x825db550
+# A map marker's position (handle, out vector). A vector result: it lands
+# where asked only when script_copy_vectors runs after the native.
+script_marker_position = 0x825dd320
+# Not a native: the script machine's step after each one, which copies
+# vector results out of the call record (record).
+script_copy_vectors = 0x82843660
+# Asks for the collision around a point to be loaded (x, y, z).
+script_request_collision = 0x82586ca8
+# Moves a character, or the vehicle it is in (character, x, y, z). A z of
+# -100 or lower puts it on the ground there.
+script_set_char_position = 0x825c22f8
+# Whether a character is in the air (character -> flag).
+script_char_in_air = 0x825c5c30
+# A character's velocity: read (character, out x, out y, out z) and set
+# (character, x, y, z).
+script_char_velocity = 0x825ce2e0
+script_set_char_velocity = 0x825c5cf0
+# Gives a player another model, which must be loaded (player, model hash;
+# 0 is the game's own).
+script_set_player_model = 0x825b43b8
+# Not a native: runs for each bullet hit, and makes the explosion of an
+# exploding bullet. It reads the two [data] entries below first.
+bullet_hit = 0x826560c8
+
+[data]
+# The add-on pack the game runs, as a word (0 is the base game).
+addon_pack = 0x82b39504
+# A byte that is not 0 while the game's own explosive bullets cheat is on.
+explosive_bullets = 0x82bf9a97
 
 # The final composite blends in a blur by depth; its c211 sets the ramp
 # from near to far. All zero leaves far scenery sharp.

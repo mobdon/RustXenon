@@ -1,18 +1,23 @@
 //! The cheat menu's own file, `cheats.toml` in its mod folder: the vehicles
-//! it spawns, the weapons each level gives and the game's vehicle colour
-//! names. It sits beside the player's games, not in git, because the names
+//! it spawns, the models the player can take, the weapons each level gives
+//! and the game's vehicle colour names. It sits beside the player's games, not in git, because the names
 //! and numbers in it are the game's.
 //!
 //! ```toml
 //! text_key = "KEY"         # the game's text key for one literal string
 //! helmets = 4              # motorbike helmet looks the player's model has
 //! accent = [240, 160, 0]   # the menu's own colour: red, green, blue
+//! waypoint_sprite = 1      # the sprite number of the map's waypoint marker
+//! explosive_bullets_pack = 1  # the add-on pack whose bullets may explode
 //! [[colours]]              # in the order of the game's colour numbers
 //! name = "black"
 //! rgb = [0, 0, 0]          # shown as a swatch beside the name
 //! [[vehicles]]
 //! name = "Shown in the menu"
 //! model = "model_name"     # as the game's vehicle data spells it
+//! [[models]]               # looks the player can take
+//! name = "Shown in the menu"
+//! model = "model_name"     # as the game's character data spells it
 //! [[weapons]]
 //! name = "Level 1"
 //! give = [{ weapon = 1, ammo = 100 }]
@@ -28,8 +33,8 @@
 //!
 //! A game with add-on packs has one more file for each pack,
 //! `cheats-pack<n>.toml` for pack number `n`, in the same form. While the game runs that pack the
-//! menu adds the file's vehicles, weapon sets and game cheats to the main
-//! file's; nothing else is read from it.
+//! menu adds the file's vehicles, models, weapon sets and game cheats to the
+//! main file's; nothing else is read from it.
 //!
 //! A build from before `game_cheats` refuses a `cheats.toml` that lists
 //! them, as it does any key it does not know, and runs without the menu.
@@ -53,10 +58,12 @@ const MAX_HELMETS: u32 = 32;
 const MAX_AMMO: u32 = 9999;
 /// Weapon type numbers are small; anything larger is a typo.
 const MAX_WEAPON: u32 = 255;
+/// Map sprite numbers are small too.
+const MAX_SPRITE: u32 = 255;
 /// The game has this many built-in cheats, numbered from 0. It does not
 /// check a number it is asked to run: a higher one would call past its list.
 const GAME_CHEATS: u32 = 32;
-/// Most game cheat rows: with them the Weapons tab is as long as the
+/// Most game cheat rows: with them the Weapons tab is no longer than the
 /// Player tab, the longest the menu's text block was sized for.
 pub const MAX_GAME_CHEATS: usize = 6;
 /// Longest game cheat name. It is drawn as its row's name, and has to end
@@ -74,7 +81,15 @@ pub struct Config {
     pub helmets: u32,
     /// The menu's highlight colour (red, green, blue); none: its default.
     pub accent: Option<[u8; 3]>,
-    pub vehicles: Vec<Vehicle>,
+    /// The sprite number of the map marker the player sets as a waypoint;
+    /// none: no teleport row.
+    pub waypoint_sprite: Option<u32>,
+    /// The add-on pack whose bullets the game lets explode; none: no
+    /// explosive bullets row.
+    pub explosive_bullets_pack: Option<u32>,
+    pub vehicles: Vec<Model>,
+    /// Looks the player can take; none: no model row.
+    pub models: Vec<Model>,
     pub weapons: Vec<WeaponSet>,
     pub game_cheats: Vec<GameCheat>,
 }
@@ -87,9 +102,11 @@ pub struct Colour {
     pub rgb: [u8; 3],
 }
 
+/// A model of the game's by name: a vehicle to spawn, or a look for the
+/// player.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub struct Vehicle {
+pub struct Model {
     pub name: String,
     pub model: String,
 }
@@ -132,8 +149,12 @@ struct File {
     #[serde(default)]
     helmets: u32,
     accent: Option<[u8; 3]>,
+    waypoint_sprite: Option<u32>,
+    explosive_bullets_pack: Option<u32>,
     #[serde(default)]
-    vehicles: Vec<Vehicle>,
+    vehicles: Vec<Model>,
+    #[serde(default)]
+    models: Vec<Model>,
     #[serde(default)]
     weapons: Vec<WeaponSet>,
     #[serde(default)]
@@ -141,11 +162,12 @@ struct File {
 }
 
 impl Config {
-    /// Whether the file gave anything but vehicles, weapon sets and game
-    /// cheats, the three lists [`Config::add`] takes from a pack's file.
+    /// Whether the file gave anything but vehicles, models, weapon sets and
+    /// game cheats, the lists [`Config::add`] takes from a pack's file.
     pub fn has_other_keys(&self) -> bool {
         let lists = Config {
             vehicles: self.vehicles.clone(),
+            models: self.models.clone(),
             weapons: self.weapons.clone(),
             game_cheats: self.game_cheats.clone(),
             ..Config::default()
@@ -153,11 +175,12 @@ impl Config {
         *self != lists
     }
 
-    /// Adds an add-on pack's vehicles, weapon sets and game cheats after
-    /// this file's own. Returns how many of the pack's game cheats were
+    /// Adds an add-on pack's vehicles, models, weapon sets and game cheats
+    /// after this file's own. Returns how many of the pack's game cheats were
     /// left out, as past [`MAX_GAME_CHEATS`].
     pub fn add(&mut self, pack: Config) -> usize {
         self.vehicles.extend(pack.vehicles);
+        self.models.extend(pack.models);
         self.weapons.extend(pack.weapons);
         self.game_cheats.extend(pack.game_cheats);
         let all = self.game_cheats.len();
@@ -203,12 +226,14 @@ pub fn parse(text: &str, warn: &mut Vec<String>) -> Config {
         warn.push(format!("helmets is above {MAX_HELMETS}"));
     }
     out.accent = file.accent;
-    for v in file.vehicles {
-        match shown_name(&v.name).and_then(|_| model_name(&v.model)) {
-            Ok(()) => out.vehicles.push(v),
-            Err(e) => warn.push(format!("vehicle {:?}: {e}", v.name)),
-        }
+    if file.waypoint_sprite.is_some_and(|s| s > MAX_SPRITE) {
+        warn.push(format!("waypoint_sprite is above {MAX_SPRITE}"));
+    } else {
+        out.waypoint_sprite = file.waypoint_sprite;
     }
+    out.explosive_bullets_pack = file.explosive_bullets_pack;
+    out.vehicles = checked_models(file.vehicles, "vehicle", warn);
+    out.models = checked_models(file.models, "model", warn);
     for w in file.weapons {
         let bad = w
             .give
@@ -246,6 +271,19 @@ pub fn parse(text: &str, warn: &mut Vec<String>) -> Config {
         match checked {
             Ok(()) => out.game_cheats.push(g),
             Err(e) => warn.push(format!("game cheat {:?}: {e}", g.name)),
+        }
+    }
+    out
+}
+
+/// The entries of `list` with a name the menu can show and a model name the
+/// game could have; each other one is a warning naming it as a `what`.
+fn checked_models(list: Vec<Model>, what: &str, warn: &mut Vec<String>) -> Vec<Model> {
+    let mut out = Vec::new();
+    for m in list {
+        match shown_name(&m.name).and_then(|_| model_name(&m.model)) {
+            Ok(()) => out.push(m),
+            Err(e) => warn.push(format!("{what} {:?}: {e}", m.name)),
         }
     }
     out
@@ -349,6 +387,14 @@ mod tests {
             (c.colours.len(), c.vehicles.len(), c.weapons.len()),
             (1, 1, 1)
         );
+        assert_eq!(
+            (c.waypoint_sprite, c.explosive_bullets_pack),
+            (Some(1), Some(1))
+        );
+        assert_eq!(
+            c.models, c.vehicles,
+            "the same name and model in the example"
+        );
         let cheat = GameCheat {
             name: "Shown in the menu".into(),
             number: 3,
@@ -417,6 +463,9 @@ mod tests {
             [[vehicles]]
             name = "Pack bike"
             model = "packbike"
+            [[models]]
+            name = "Pack look"
+            model = "packlook"
             [[weapons]]
             name = "Pack set"
             give = [{ weapon = 21, ammo = 20 }]
@@ -432,11 +481,21 @@ mod tests {
         let models: Vec<&str> = main.vehicles.iter().map(|v| v.model.as_str()).collect();
         assert_eq!(models, ["main", "packbike"]);
         assert_eq!((main.weapons.len(), main.game_cheats.len()), (1, 1));
+        assert_eq!(main.models[0].model, "packlook");
         assert_eq!((main.text_key.as_str(), main.helmets), ("KEY", 2));
         // The keys a pack's file may not set are noticed, each alone.
         let colours = "colours = [{ name = \"c\", rgb = [1, 2, 3] }]";
         let accent = "accent = [1, 2, 3]";
-        for other in ["helmets = 1", "text_key = \"K\"", accent, colours] {
+        let sprite = "waypoint_sprite = 1";
+        let bullets = "explosive_bullets_pack = 1";
+        for other in [
+            "helmets = 1",
+            "text_key = \"K\"",
+            accent,
+            colours,
+            sprite,
+            bullets,
+        ] {
             assert!(parsed(other).0.has_other_keys(), "{other}");
         }
         assert!(!Config::default().has_other_keys());
@@ -477,6 +536,14 @@ mod tests {
         assert_eq!(vehicle("n", &"m".repeat(33)), 1);
         assert_eq!(vehicle("n", ""), 1);
         assert_eq!(vehicle("caf\u{e9}", "m"), 1);
+        // A player model is checked as a vehicle is, and named as its own.
+        let (c, warn) = parsed("[[models]]\nname = \"Look\"\nmodel = \"has space\"");
+        assert!(
+            c.models.is_empty() && warn[0].starts_with("model \"Look\""),
+            "{warn:?}"
+        );
+        assert_eq!(n("waypoint_sprite = 255").0.waypoint_sprite, Some(255));
+        assert_eq!(n("waypoint_sprite = 256"), (Config::default(), 1));
         let weapon = |weapon: u32, ammo: u32| {
             let give = format!("give = [{{ weapon = {weapon}, ammo = {ammo} }}]");
             n(&format!("[[weapons]]\nname = \"w\"\n{give}")).1

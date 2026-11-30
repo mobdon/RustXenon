@@ -34,21 +34,47 @@ fn no_blur_in(text: &str, sha256: &str) -> Vec<xenon_draw::PsConstant> {
         .collect()
 }
 
-/// The addresses of the roles `names` in the hook file `text` for
-/// `sha256`, when it names them all.
-fn roles_in<const N: usize>(text: &str, sha256: &str, names: [&str; N]) -> Option<[u32; N]> {
-    let h = xenon_recomp::hooks::Hooks::parse(text, sha256).ok()?;
-    let mut addrs = [0; N];
-    for (a, name) in addrs.iter_mut().zip(names) {
-        *a = *h.hooks.get(name)?;
-    }
-    Some(addrs)
+/// One of a hook file's tables of role names and guest addresses.
+type Table = fn(&xenon_recomp::hooks::Hooks) -> &std::collections::BTreeMap<String, u32>;
+/// The functions by role, and the pieces of the game's data by role.
+const HOOKS: Table = |h| &h.hooks;
+const DATA: Table = |h| &h.data;
+
+/// The address of each of `names` in `table` of the hook file `text` for
+/// `sha256`; None for a name it lacks.
+fn each_in<const N: usize>(
+    text: &str,
+    sha256: &str,
+    table: Table,
+    names: [&str; N],
+) -> [Option<u32>; N] {
+    let h = xenon_recomp::hooks::Hooks::parse(text, sha256).ok();
+    names.map(|name| table(h.as_ref()?).get(name).copied())
+}
+
+/// `found` when every address is there.
+fn all<const N: usize>(found: [Option<u32>; N]) -> Option<[u32; N]> {
+    let whole = found.iter().all(Option::is_some);
+    whole.then(|| found.map(Option::unwrap_or_default))
+}
+
+/// The address of each of the roles `names` in the hook file baked in for
+/// the executable `sha256`; None for a role it lacks. For features that
+/// work with some of their roles missing.
+pub(crate) fn each_role<const N: usize>(sha256: &str, names: [&str; N]) -> [Option<u32>; N] {
+    hook_file(sha256).map_or([None; N], |t| each_in(t, sha256, HOOKS, names))
 }
 
 /// The addresses of the roles `names` in the hook file baked in for the
 /// executable `sha256`, when it names them all.
 pub(crate) fn roles<const N: usize>(sha256: &str, names: [&str; N]) -> Option<[u32; N]> {
-    hook_file(sha256).and_then(|t| roles_in(t, sha256, names))
+    all(each_role(sha256, names))
+}
+
+/// The addresses of the pieces of the game's data `names` (the hook file's
+/// `[data]`) for the executable `sha256`, when it names them all.
+pub(crate) fn data<const N: usize>(sha256: &str, names: [&str; N]) -> Option<[u32; N]> {
+    hook_file(sha256).and_then(|t| all(each_in(t, sha256, DATA, names)))
 }
 
 /// Wraps the functions at the roles `names` with `wraps`, in the same
@@ -103,14 +129,19 @@ mod tests {
              second_role = 0x82000200\nframe_present = 0x82000300\n"
         );
         assert_eq!(
-            roles_in(&both, SHA, NAMES),
+            all(each_in(&both, SHA, HOOKS, NAMES)),
             Some([0x8200_0100, 0x8200_0200])
         );
         let one = "[hooks]\nsecond_role = 0x82000200\n";
-        assert_eq!(roles_in(one, SHA, NAMES), None);
+        // Each alone, for a feature that can do without some.
+        assert_eq!(each_in(one, SHA, HOOKS, NAMES), [None, Some(0x8200_0200)]);
+        // Data has its own table: a function's role is not found in it.
+        let data = "[hooks]\nfirst_role = 0x82000100\n[data]\nsecond_role = 0x82f00000\n";
+        assert_eq!(each_in(data, SHA, DATA, NAMES), [None, Some(0x82f0_0000)]);
+        assert_eq!(all(each_in(one, SHA, HOOKS, NAMES)), None);
         let other_game = SHA.replace("aa", "bb");
-        assert_eq!(roles_in(&both, &other_game, NAMES), None);
-        assert_eq!(roles_in("not toml [", SHA, NAMES), None);
+        assert_eq!(all(each_in(&both, &other_game, HOOKS, NAMES)), None);
+        assert_eq!(all(each_in("not toml [", SHA, HOOKS, NAMES)), None);
     }
 
     #[test]
