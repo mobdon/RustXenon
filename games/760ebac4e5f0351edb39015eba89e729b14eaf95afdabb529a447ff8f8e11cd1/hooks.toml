@@ -15,3 +15,10 @@ frame_counts = 0x82a46d70
 script_player_char = 0x825b6c38
 # Script native: whether a character is in any vehicle (handle -> flag).
 script_in_vehicle = 0x825c2528
+
+# The final composite blends in a blur by depth; its c211 sets the ramp
+# from near to far. All zero leaves far scenery sharp.
+[[draw.no_distance_blur]]
+ps = "63b68fa3e0c8c045"
+c = 211
+value = [0.0, 0.0, 0.0, 0.0]

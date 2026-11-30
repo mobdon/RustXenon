@@ -19,11 +19,14 @@
 //! aniso = 16
 //! force_linear = false
 //! scale = 1
+//! distance_blur = true # false turns off the game's distance blur, where
+//!                      # its hooks.toml names the shader that draws it
 //! ```
 //!
 //! Every key is optional. `run.toml` wins over `settings.toml`, which wins
 //! over the defaults; for `[draw]`, set environment variables
-//! (`XENON_ANISO`, `XENON_FORCE_LINEAR`, `XENON_SCALE`) win over both. A bad
+//! (`XENON_ANISO`, `XENON_FORCE_LINEAR`, `XENON_SCALE`, `XENON_PS_CONSTANTS`)
+//! win over both. A bad
 //! value or unknown key is a warning and that key is left unset: a settings
 //! file never stops the game. The launcher's `[launcher]` table is skipped.
 
@@ -45,6 +48,7 @@ pub struct Layer {
     pub aniso: Option<u32>,
     pub force_linear: Option<bool>,
     pub scale: Option<u32>,
+    pub distance_blur: Option<bool>,
 }
 
 impl Layer {
@@ -58,6 +62,7 @@ impl Layer {
             aniso: self.aniso.or(base.aniso),
             force_linear: self.force_linear.or(base.force_linear),
             scale: self.scale.or(base.scale),
+            distance_blur: self.distance_blur.or(base.distance_blur),
         }
     }
 
@@ -85,13 +90,24 @@ impl Layer {
     }
 
     /// The drawer's environment variables to set from these values: only
-    /// those `is_set` says the player has not set themselves.
-    pub fn draw_env(&self, is_set: impl Fn(&str) -> bool) -> Vec<(&'static str, String)> {
+    /// those `is_set` says the player has not set themselves. `no_blur` is
+    /// what turns this game's distance blur off (from its hooks.toml),
+    /// set when `distance_blur` is false.
+    pub fn draw_env(
+        &self,
+        no_blur: &[xenon_draw::PsConstant],
+        is_set: impl Fn(&str) -> bool,
+    ) -> Vec<(&'static str, String)> {
         let flag = |b: bool| if b { "1" } else { "0" }.to_string();
+        let blur_off = self.distance_blur == Some(false) && !no_blur.is_empty();
         [
             ("XENON_ANISO", self.aniso.map(|v| v.to_string())),
             ("XENON_FORCE_LINEAR", self.force_linear.map(flag)),
             ("XENON_SCALE", self.scale.map(|v| v.to_string())),
+            (
+                "XENON_PS_CONSTANTS",
+                blur_off.then(|| xenon_draw::ps_constants_env(no_blur)),
+            ),
         ]
         .into_iter()
         .filter_map(|(k, v)| Some((k, v?)))
@@ -146,6 +162,7 @@ pub fn parse(name: &str, text: &str, warn: &mut Vec<String>) -> Run {
                         "draw.scale" => (Some(&mut l.scale), None),
                         "window.fullscreen" => (None, Some(&mut l.fullscreen)),
                         "draw.force_linear" => (None, Some(&mut l.force_linear)),
+                        "draw.distance_blur" => (None, Some(&mut l.distance_blur)),
                         _ => {
                             bad(&key, "a known setting");
                             continue;
@@ -262,6 +279,7 @@ mod tests {
             aniso = 16
             force_linear = false
             scale = 2
+            distance_blur = false
             [launcher]
             discs = 'D:\discs'
             "#,
@@ -284,6 +302,7 @@ mod tests {
                 aniso: Some(16),
                 force_linear: Some(false),
                 scale: Some(2),
+                distance_blur: Some(false),
             }
         );
     }
@@ -358,14 +377,14 @@ mod tests {
         assert_eq!(Layer::default().window(), d);
         // XENON_SCALE set by the player: left alone; force_linear unset in
         // both files: not set.
-        let env = l.draw_env(|k| k == "XENON_SCALE");
+        let env = l.draw_env(&[], |k| k == "XENON_SCALE");
         assert_eq!(env, [("XENON_ANISO", "8".to_string())]);
         let env = Layer {
             force_linear: Some(true),
             scale: Some(2),
             ..Layer::default()
         }
-        .draw_env(|_| false);
+        .draw_env(&[], |_| false);
         assert_eq!(
             env,
             [
@@ -373,6 +392,23 @@ mod tests {
                 ("XENON_SCALE", "2".to_string())
             ]
         );
+        // The distance blur: off only when asked and the game names its
+        // shader; the player's own XENON_PS_CONSTANTS wins.
+        let no_blur = [(0xAB, 211, [0.0; 4])];
+        let blur = |on| Layer {
+            distance_blur: on,
+            ..Layer::default()
+        };
+        let want = (
+            "XENON_PS_CONSTANTS",
+            "00000000000000ab:c211=0,0,0,0".to_string(),
+        );
+        assert_eq!(blur(Some(false)).draw_env(&no_blur, |_| false), [want]);
+        assert!(blur(Some(false)).draw_env(&[], |_| false).is_empty());
+        assert!(blur(Some(true)).draw_env(&no_blur, |_| false).is_empty());
+        assert!(blur(None).draw_env(&no_blur, |_| false).is_empty());
+        let mine = |k: &str| k == "XENON_PS_CONSTANTS";
+        assert!(blur(Some(false)).draw_env(&no_blur, mine).is_empty());
     }
 
     #[test]

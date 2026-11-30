@@ -890,6 +890,53 @@ fn rewritten_float_constants_draw_their_words() {
     assert_eq!(px(&img, W, 40, 40), GREEN);
 }
 
+/// A pixel constant the player set shows in every draw with its shader,
+/// whatever the registers hold, and in no other shader's draws: the draws
+/// before and after one read the same constant and keep the game's value.
+#[test]
+fn a_set_pixel_constant_reaches_its_shader_only() {
+    use xenon_shader::asm::*;
+    use xenon_shader::ucode::*;
+    let Some(mut d) = drawer() else { return };
+    let mut mem = memory();
+    rect(&mut mem, VERTS, W as f32, H as f32, BLUE);
+    rect(&mut mem, VERTS + 48, 32.0, 32.0, BLUE);
+    rect(&mut mem, VERTS + 96, 16.0, 16.0, BLUE);
+    // Reads c0 alone, as `ps_const` does, so both stage the same block;
+    // green is the same colour with x and z swapped.
+    let ps_other = assemble(
+        &[exec(0, 1, true)],
+        &[export(0, AluSrc::constant(0, swz("zyxw")))],
+    );
+    d.ps_constants = vec![(
+        xenon_draw::program_hash(&ps_const()),
+        0,
+        [1.0, 0.0, 0.0, 1.0],
+    )];
+    let mut s = Stream::default();
+    s.setup()
+        .shader(false, &vs_color())
+        .shader(true, &ps_const())
+        .vertex_fetch(0, VERTS, 24)
+        .regs(
+            SHADER_CONSTANT_FLOAT + 256 * 4,
+            &GREEN.map(|x| f(f32::from(x) / 255.0)),
+        )
+        .draw_auto(PRIM_RECT_LIST, 3)
+        .shader(true, &ps_other)
+        .vertex_fetch(0, VERTS + 48, 12)
+        .draw_auto(PRIM_RECT_LIST, 3)
+        .shader(true, &ps_const())
+        .vertex_fetch(0, VERTS + 96, 12)
+        .draw_auto(PRIM_RECT_LIST, 3);
+    let report = run(&mut d, &s, &mut mem);
+    assert_eq!(report.draws, 3, "{report:?}");
+    let img = d.read_render_target(COLOR_KEY, 0, 0, W, H).unwrap();
+    assert_eq!(px(&img, W, 40, 40), RED, "the shader named, first draw");
+    assert_eq!(px(&img, W, 24, 24), GREEN, "another shader, same constant");
+    assert_eq!(px(&img, W, 8, 8), RED, "the shader named again");
+}
+
 /// Draws in one batch that sample the same texture share one texture bind
 /// group; one that samples another texture gets its own.
 #[test]

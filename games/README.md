@@ -46,6 +46,14 @@ default = 0x82000530
 [[not_code]]
 start = 0x82000600
 end = 0x82000700
+
+# Pixel shader constants set when the player turns `[draw] distance_blur`
+# off: the shader's hash (16 hex digits), the pixel constant (0..=255) and
+# the value it gets in every draw with that shader.
+[[draw.no_distance_blur]]
+ps = "0123456789abcdef"
+c = 211
+value = [0.0, 0.0, 0.0, 0.0]
 ```
 
 Every hook address is also registered as a function start. Unknown keys are
@@ -58,6 +66,31 @@ not the file on disc.
 
 Role names describe what a function does (`file_open`, `frame_end`), never
 what it is called in a particular game.
+
+### Finding a game's distance blur
+
+Without a `[[draw.no_distance_blur]]` entry the launcher's "Distance blur"
+switch does nothing for that game (the log says so). To add one:
+
+1. Capture a frame with far blur: run the game with
+   `--capture <dir> --capture-at <second> --capture-bundle` (without
+   `--capture-at` the frame at second 20 is taken). The bundle is written
+   under `<dir>`.
+2. Find the draw that blurs far scenery, usually one of the last full-screen
+   draws: `replay_frame <bundle> out.png <lo> <hi>` leaves draws out; halve
+   the range until the far blur goes away.
+3. Replay twice with `XENON_TEXTURE_LOG=all`: once whole, once with only
+   that draw left out (`replay_frame <bundle> out.png <n> <n>`). The log has
+   one `texture log: ps <hash> ...` line per shader and texture of the whole
+   replay, not per draw; the lines missing from the second run name the
+   draw's pixel shader. When none goes missing (another draw uses the same
+   shader and texture), try each listed hash in step 4.
+4. Replay with `XENON_PS_CONSTANTS=<hash>:c<n>=<x>,<y>,<z>,<w>` (entries
+   joined by `;`) until far scenery is sharp and nothing else changes, then
+   write the entry here.
+
+The hash is of the shader's code, so it holds for every run of the same
+executable.
 
 ## Regression tests
 

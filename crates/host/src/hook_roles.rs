@@ -1,6 +1,7 @@
 //! Run-time wrappers for game functions named by role in the game's
-//! `hooks.toml` (baked in by `build.rs`). One path for every feature that
-//! wraps such functions, so a fix to the lookup lands once.
+//! `hooks.toml` (baked in by `build.rs`), and the drawing changes it names.
+//! One path for every feature that reads that file, so a fix to the lookup
+//! lands once.
 
 use std::sync::OnceLock;
 use xenon_rt::{GuestFn, Runtime};
@@ -17,6 +18,20 @@ fn hook_file(sha256: &str) -> Option<&'static str> {
         .iter()
         .find(|g| g.0.eq_ignore_ascii_case(sha256))
         .map(|g| g.1)
+}
+
+/// The pixel shader constants that turn the distance blur of the game
+/// `sha256` off (its hook file's `[draw] no_distance_blur`); none without.
+pub(crate) fn no_distance_blur(sha256: &str) -> Vec<xenon_draw::PsConstant> {
+    hook_file(sha256).map_or_else(Vec::new, |t| no_blur_in(t, sha256))
+}
+
+/// [`no_distance_blur`] from the hook file `text` for `sha256`.
+fn no_blur_in(text: &str, sha256: &str) -> Vec<xenon_draw::PsConstant> {
+    let hooks = xenon_recomp::hooks::Hooks::parse(text, sha256).ok();
+    (hooks.iter().flat_map(|h| &h.draw.no_distance_blur))
+        .filter_map(|p| Some((p.hash()?, p.c, p.value)))
+        .collect()
 }
 
 /// The addresses of the roles `names` in the hook file `text` for
@@ -85,6 +100,31 @@ mod tests {
         let other_game = SHA.replace("aa", "bb");
         assert_eq!(roles_in(&both, &other_game, NAMES), None);
         assert_eq!(roles_in("not toml [", SHA, NAMES), None);
+    }
+
+    #[test]
+    fn reads_the_distance_blur_constants_of_this_game_only() {
+        let text = format!(
+            "sha256 = \"{SHA}\"\n[[draw.no_distance_blur]]\nps = \"00000000000000ab\"\n\
+             c = 211\nvalue = [0.0, 0.0, 0.0, 0.0]\n"
+        );
+        assert_eq!(no_blur_in(&text, SHA), [(0xAB, 211, [0.0; 4])]);
+        assert_eq!(no_blur_in(&text, &SHA.replace("aa", "bb")), []);
+        assert_eq!(no_blur_in("[hooks]\n", SHA), []);
+        assert_eq!(
+            no_distance_blur(&SHA.replace("aa", "cc")),
+            [],
+            "no hook file"
+        );
+    }
+
+    /// A hook file that does not parse turns its game's hooks off with no
+    /// word in the log, so each one in git is parsed here.
+    #[test]
+    fn every_hook_file_in_git_parses() {
+        for (sha, text) in GAMES {
+            xenon_recomp::hooks::Hooks::parse(text, sha).unwrap_or_else(|e| panic!("{sha}: {e}"));
+        }
     }
 
     #[test]
