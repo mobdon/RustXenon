@@ -119,6 +119,8 @@ static ERRORS: AtomicU32 = AtomicU32::new(0);
 static DECODED: AtomicU64 = AtomicU64::new(0);
 /// Frames whose trim counts were cleared.
 static TRIMMED: AtomicU64 = AtomicU64::new(0);
+/// Times the title moved a context's read position (or reset it).
+static RESTARTS: AtomicU64 = AtomicU64::new(0);
 
 /// Forgets a context's decoder (created or released).
 pub fn forget(ctx: u32) {
@@ -154,6 +156,7 @@ pub fn decode(rt: &Runtime, a: u32) -> bool {
     }
     let mut skip_used = false;
     if s.expect != Some((c.current(), c.read_offset(), c.write_offset())) {
+        RESTARTS.fetch_add(1, Ordering::Relaxed);
         // The console's decoder keeps its state across a new start; what it
         // decoded for the old position is not written.
         s.cursor = xma::Cursor::new(c.current(), c.read_offset(), c.start_skip());
@@ -161,7 +164,10 @@ pub fn decode(rt: &Runtime, a: u32) -> bool {
         skip_used = c.start_skip() != 0;
     }
     let blocks = c.blocks();
-    let (mut space, mut wr) = (c.out_space(), c.write_offset());
+    // One pass writes a few subframes, a block each per channel; the rest
+    // waits for the next kick, so decoding keeps just ahead of the title.
+    let pass = c.subframes_per_pass().max(1) * c.channels() as u32;
+    let (mut space, mut wr) = (c.out_space().min(pass), c.write_offset());
     let out = super::gpu::gpu_to_cpu(c.output_ptr());
     let mut loops = c.loop_count();
     let packet = |buf: u32, i: u32| {
@@ -329,7 +335,9 @@ pub fn finish() {
 /// Sizes for the once-a-second line: decoded bytes waiting on contexts
 /// (cap 64 KB each), mixer samples queued (cap 128 KB a client), seconds
 /// written and samples dropped at either cap; with a speaker, the ms of
-/// silence it played (underflow) and of sound it dropped (overflow).
+/// silence it played (underflow) and of sound it dropped (overflow); then
+/// the title's decoder kicks and locks, the times it moved a context's
+/// read position, and frames FFmpeg rejected, all since the start.
 pub fn line() -> String {
     let (n, q, d) = CTXS.lock().unwrap().as_ref().map_or((0, 0, 0), |m| {
         m.values().fold((0, 0, 0), |(n, q, d), c| {
@@ -347,11 +355,14 @@ pub fn line() -> String {
     let sp = sp.map_or(String::new(), |(u, o)| {
         format!(", speaker underflow {u} ms overflow {o} ms")
     });
+    let (kicks, locks) = super::audio::register_counts();
     format!(
-        "audio {n} ctx {} KB, decoded {}k samples, mix {} KB, wav {secs} s, dropped {}{sp}",
+        "audio {n} ctx {} KB, decoded {}k samples, mix {} KB, wav {secs} s, dropped {}{sp},          kicks {kicks} locks {locks} restarts {} rejected {}",
         q >> 10,
         DECODED.load(Ordering::Relaxed) / 1000,
         mq >> 10,
-        d + md
+        d + md,
+        RESTARTS.load(Ordering::Relaxed),
+        ERRORS.load(Ordering::Relaxed),
     )
 }

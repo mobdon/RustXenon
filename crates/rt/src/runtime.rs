@@ -55,6 +55,13 @@ pub struct Runtime {
     /// Called after every guest call returns (not when it unwinds), with
     /// the callee's context and the target; for timing calls.
     pub after: Option<fn(&Context, u32)>,
+    /// Device registers the host acts on: a byte-reversed word store
+    /// ([`Runtime::write_u32_rev`], how titles write registers) into this
+    /// inclusive range also goes to `mmio_write`.
+    pub mmio_range: (u32, u32),
+    /// Called after such a store with its address and the value the device
+    /// reads (the register is little-endian, so the store's operand).
+    pub mmio_write: Option<fn(&Runtime, u32, u32)>,
     /// Whether a call must check `trace`, `after` or `call_budget`. Set by
     /// [`Runtime::share`] (the fields cannot change after it); true before,
     /// so calls on an unshared runtime always check.
@@ -78,11 +85,26 @@ impl Runtime {
             trace: None,
             trace_imports: None,
             after: None,
+            mmio_range: (1, 0),
+            mmio_write: None,
             slow: true,
             threads: Mutex::new(HashMap::new()),
             next_thread: AtomicU32::new(1),
             objects: Mutex::new(HashMap::new()),
             me: OnceLock::new(),
+        }
+    }
+
+    /// A byte-reversed word store (`stwbrx`): the bytes land in memory, and
+    /// a store into `mmio_range` also reaches `mmio_write`, for registers
+    /// that act on a write instead of only holding a value.
+    #[inline]
+    pub fn write_u32_rev(&self, addr: u32, v: u32) {
+        self.mem.write_u32(addr, v.swap_bytes());
+        if let Some(f) = self.mmio_write {
+            if (self.mmio_range.0..=self.mmio_range.1).contains(&addr) {
+                f(self, addr, v);
+            }
         }
     }
 
@@ -387,6 +409,26 @@ mod tests {
         (rt.function(0x8200_0000).unwrap())(&rt, &mut c);
         assert_eq!(c.r[3], 12);
         assert!(rt.function(0x8200_0004).is_none());
+    }
+
+    /// A byte-reversed store lands reversed, and inside `mmio_range` also
+    /// reaches the hook with the operand.
+    #[test]
+    fn reversed_stores_into_the_device_range_reach_the_hook() {
+        use std::sync::atomic::AtomicU64;
+        static SEEN: AtomicU64 = AtomicU64::new(0);
+        fn seen(_: &Runtime, addr: u32, v: u32) {
+            SEEN.store((addr as u64) << 32 | v as u64, Ordering::Relaxed);
+        }
+        let mut rt = Runtime::new(GuestMemory::new(0x3000));
+        rt.mmio_range = (0x2000, 0x2fff);
+        rt.mmio_write = Some(seen);
+        rt.write_u32_rev(0x1ffc, 0x1122_3344);
+        assert_eq!(SEEN.load(Ordering::Relaxed), 0, "outside the range");
+        assert_eq!(rt.mem.read_u32(0x1ffc), 0x4433_2211);
+        rt.write_u32_rev(0x2ffc, 1 << 5);
+        assert_eq!(SEEN.load(Ordering::Relaxed), 0x2ffc << 32 | 1 << 5);
+        assert_eq!(rt.mem.read_u32(0x2ffc), (1u32 << 5).swap_bytes());
     }
 
     /// With `trace_imports` set, only calls into that range reach the hook.
