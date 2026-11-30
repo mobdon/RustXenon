@@ -766,9 +766,12 @@ impl Cv<'_> {
     /// A picture stretched over a rounded rectangle, smoothly sampled, with
     /// its own transparency.
     fn image(&mut self, (x, y, w, h): Rect, r: f32, img: &Icon) {
+        // Premultiplied, so a see-through pixel's colour does not bleed
+        // into its neighbours.
         let at = |i: usize, j: usize| {
             let p = &img.rgba[(j * img.w + i) * 4..][..4];
-            [p[0] as f32, p[1] as f32, p[2] as f32, p[3] as f32 / 255.0]
+            let a = p[3] as f32 / 255.0;
+            [p[0] as f32 * a, p[1] as f32 * a, p[2] as f32 * a, a]
         };
         self.shape((x, y, w, h), r, |u, v, _, _, _| {
             // Pixel centres, clamped at the edges.
@@ -782,7 +785,8 @@ impl Cv<'_> {
             };
             let top = lerp(at(i, j), at(i1, j), tx);
             let p = lerp(top, lerp(at(i, j1), at(i1, j1), tx), ty);
-            ([p[0], p[1], p[2]], p[3])
+            let a = p[3].max(1e-6);
+            ([p[0] / a, p[1] / a, p[2] / a], p[3])
         });
     }
 }
@@ -1811,7 +1815,7 @@ mod tests {
             v.note = None;
             render(&mut px, w, h, &v, 0.3);
             v.games = &games;
-            v.page = Page::Mods;
+            v.note = Some("not a built game folder");
             v.page = Page::Settings;
             v.sel = folder;
             render(&mut px, w, h, &v, 0.3);

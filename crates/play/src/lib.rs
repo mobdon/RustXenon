@@ -78,16 +78,26 @@ pub fn load_game(dir: &Path) -> Result<Game, String> {
     })?;
     // The game starts in its folder, so a relative exe is under it.
     let own = title::read(&dir.join(&r.exe)).unwrap_or_default();
-    // A stored icon wins (the player may put their own picture there); else
-    // the executable's is stored for next time. A failed store only means
-    // it is read from the executable again.
+    // A stored icon that decodes wins (the player may put their own picture
+    // there); else the executable's, stored for next time through a new
+    // file renamed over, so a failed store never leaves half a picture.
     let stored = dir.join(ICON_FILE);
-    let png = std::fs::read(&stored).ok().or_else(|| {
-        let b = own.icon?;
-        let _ = std::fs::write(&stored, &b);
-        Some(b)
-    });
-    let icon = png.as_deref().and_then(title::decode_png);
+    let from_file = std::fs::read(&stored).ok();
+    let icon = from_file
+        .as_deref()
+        .and_then(title::decode_png)
+        .or_else(|| {
+            let b = own.icon?;
+            let icon = title::decode_png(&b)?;
+            let tmp = stored.with_extension("png.new");
+            if std::fs::write(&tmp, &b)
+                .and_then(|()| std::fs::rename(&tmp, &stored))
+                .is_err()
+            {
+                let _ = std::fs::remove_file(&tmp);
+            }
+            Some(icon)
+        });
     let chosen = r.title.filter(|t| !t.trim().is_empty());
     let title = chosen.or(own.name).unwrap_or_else(|| {
         // No title chosen or in the executable: the unpacked game folder's name.
@@ -345,15 +355,20 @@ pub(crate) mod tests {
         assert!(d.join("a.xex").is_file());
         let g = load_game(&d).unwrap();
         assert_eq!((g.title.as_str(), g.icon.is_some()), ("Mine", true));
-        // The icon was stored, and the stored one is used even with the
-        // executable gone; the player's own picture there wins.
+        // The icon was stored; the player's own picture there wins over
+        // the executable's, and is used with the executable gone.
+        assert_eq!(std::fs::read(d.join(ICON_FILE)).unwrap(), png);
+        std::fs::write(d.join(ICON_FILE), title::tests::png_bytes(2, 3)).unwrap();
+        let g = load_game(&d).unwrap();
+        assert_eq!(g.icon.map(|i| (i.w, i.h)), Some((2, 3)));
+        // A stored file that is not a picture: the executable's again, stored.
+        std::fs::write(d.join(ICON_FILE), b"torn").unwrap();
+        let g = load_game(&d).unwrap();
+        assert_eq!(g.icon.map(|i| (i.w, i.h)), Some((4, 4)));
         assert_eq!(std::fs::read(d.join(ICON_FILE)).unwrap(), png);
         std::fs::remove_file(d.join("a.xex")).unwrap();
         let g = load_game(&d).unwrap();
         assert_eq!(g.icon.map(|i| (i.w, i.h)), Some((4, 4)));
-        std::fs::write(d.join(ICON_FILE), title::tests::png_bytes(2, 3)).unwrap();
-        let g = load_game(&d).unwrap();
-        assert_eq!(g.icon.map(|i| (i.w, i.h)), Some((2, 3)));
     }
 
     #[test]

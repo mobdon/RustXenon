@@ -22,6 +22,8 @@ pub struct Title {
 const RESOURCE_INFO: u32 = 0x0000_02FF;
 const FILE_FORMAT: u32 = 0x0000_03FF;
 const BASE_ADDRESS: u32 = 0x0001_0201;
+/// Where the load address sits in the security info.
+const SECURITY_LOAD_ADDRESS: usize = 0x110;
 /// The title database: section namespaces and the title's own id.
 const NS_IMAGE: u16 = 2;
 const NS_STRING: u16 = 3;
@@ -83,9 +85,16 @@ fn xdbf_place(hdr: &[u8]) -> Option<(u64, u32)> {
     if be16(hdr, format + 4)? != 0 || be16(hdr, format + 6)? != 0 {
         return None;
     }
-    let (res, base) = (res?, base?);
-    // A size, then 16-byte entries: an 8-byte name, the address, the size.
+    // Without its own header the base is the security info's load address.
+    let base = match base {
+        Some(b) => b,
+        None => be32(hdr, be32(hdr, 16)? as usize + SECURITY_LOAD_ADDRESS)?,
+    };
+    let res = res?;
+    // A size, then 16-byte entries: an 8-byte name, the address, the size;
+    // never more than the headers hold.
     let entries = (be32(hdr, res)? as usize).saturating_sub(4) / 16;
+    let entries = entries.min(hdr.len().saturating_sub(res + 4) / 16);
     let (addr, len) = (0..entries).find_map(|i| {
         let at = res + 4 + i * 16;
         // The title database is named by the title's id in hex.
@@ -107,7 +116,9 @@ pub fn parse_xdbf(db: &[u8]) -> Option<Title> {
     const ENTRY: usize = 18;
     let data = 24 + table as usize * ENTRY + free as usize * 8;
     let section = |ns: u16, id: u64| {
-        (0..used.min(table) as usize).find_map(|i| {
+        // Never more entries than the database holds.
+        let fit = db.len().saturating_sub(24) / ENTRY;
+        (0..(used.min(table) as usize).min(fit)).find_map(|i| {
             let at = 24 + i * ENTRY;
             if be16(db, at)? != ns || be64(db, at + 2)? != id {
                 return None;
@@ -235,17 +246,26 @@ pub(crate) mod tests {
 
     /// A made-up plain executable holding `db` as its one resource.
     pub fn xex(db: &[u8], encrypted: bool) -> Vec<u8> {
+        xex_with(db, encrypted, true)
+    }
+
+    /// The same, with or without its own base address header (else the
+    /// base comes from the security info).
+    pub fn xex_with(db: &[u8], encrypted: bool, base_header: bool) -> Vec<u8> {
         let header_size = 0x200u32;
         let (res, format) = (0x100usize, 0x140usize);
         let mut x = b"XEX2".to_vec();
         x.extend([0; 4]);
         x.extend(header_size.to_be_bytes());
-        x.extend([0; 8]);
+        let security = 0xE0usize; // its load address at 0x1F0, inside the headers
+        x.extend([0; 4]);
+        x.extend((security as u32).to_be_bytes());
+        let base = if base_header { BASE_ADDRESS } else { 0 };
         x.extend(3u32.to_be_bytes());
         for (k, v) in [
             (RESOURCE_INFO, res as u32),
             (FILE_FORMAT, format as u32),
-            (BASE_ADDRESS, 0x8200_0000),
+            (base, 0x8200_0000),
         ] {
             x.extend(k.to_be_bytes());
             x.extend(v.to_be_bytes());
@@ -257,6 +277,8 @@ pub(crate) mod tests {
         x[res + 16..res + 20].copy_from_slice(&(db.len() as u32).to_be_bytes());
         x[format..format + 4].copy_from_slice(&8u32.to_be_bytes());
         x[format + 4..format + 6].copy_from_slice(&u16::from(encrypted).to_be_bytes());
+        let load = security + SECURITY_LOAD_ADDRESS;
+        x[load..load + 4].copy_from_slice(&0x8200_0000u32.to_be_bytes());
         x.extend([0; 0x10]);
         x.extend(db);
         x
@@ -275,6 +297,18 @@ pub(crate) mod tests {
         let path = dir.join("a.xex");
         std::fs::write(&path, xex(&db, false)).unwrap();
         assert_eq!(read(&path), Some(want));
+        // No base address header: the security info's load address.
+        std::fs::write(&path, xex_with(&db, false, false)).unwrap();
+        assert_eq!(
+            read(&path).and_then(|t| t.name).as_deref(),
+            Some("Test Title One")
+        );
+        // Counts far beyond the bytes: a quick None, not billions of steps.
+        let mut huge = db.clone();
+        huge[8..16].copy_from_slice(&[0xff; 8]);
+        let t = std::time::Instant::now();
+        let _ = parse_xdbf(&huge);
+        assert!(t.elapsed() < std::time::Duration::from_secs(1));
         // Encrypted: not read.
         std::fs::write(&path, xex(&db, true)).unwrap();
         assert_eq!(read(&path), None);
