@@ -55,7 +55,9 @@ const DECODE_FLAGS: u16 = 0x10d6;
 /// The 32-bit header at the start of every packet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PacketHeader {
-    /// Frames that start in this packet.
+    /// Frames that start in this packet, in XMA2 data. Other data keeps
+    /// a 4-bit sequence number and 2 unused bits here, so reading frames
+    /// goes by their lengths and never by this count.
     pub frame_count: u8,
     /// Bits after the header that finish the previous packet's last frame;
     /// the first frame starting here begins at bit 32 + this.
@@ -434,14 +436,25 @@ fn next_packet(p: u32, h: &PacketHeader) -> u32 {
 
 /// Adds the bits that open `packet` (its header counts them) to a frame
 /// cut at the end of the packet before; the cut may fall inside the
-/// frame's length. False when the joined frame is not as long as its own
-/// length says: the data does not go on there.
+/// frame's length. A count of the packet's whole payload or more says no
+/// frame starts in the packet: the frame then ends where its own length
+/// says. False when the joined frame is not as long as its own length
+/// says: the data does not go on there.
 fn finish_frame(frame: &mut Bits, packet: &[u8]) -> bool {
     let Some(h) = PacketHeader::parse(packet) else {
         return false;
     };
-    frame.copy(packet, HEADER_BITS, h.frame_offset_bits as u32);
-    let len = read_bits(frame.bytes(), 0, FRAME_LEN_BITS);
+    let (have, payload) = (frame.len(), PACKET_BITS - HEADER_BITS);
+    let split = FRAME_LEN_BITS.saturating_sub(have);
+    let len = read_bits(frame.bytes(), 0, FRAME_LEN_BITS - split) << split
+        | read_bits(packet, HEADER_BITS, split);
+    let counted = h.frame_offset_bits as u32;
+    let rest = if counted >= payload {
+        len.saturating_sub(have).min(payload)
+    } else {
+        counted
+    };
+    frame.copy(packet, HEADER_BITS, rest);
     len == frame.len() && len > FRAME_LEN_BITS && len != NO_MORE_FRAMES
 }
 
@@ -468,26 +481,28 @@ fn read_frame(off: u32, packets: u32, mut packet: impl FnMut(u32) -> [u8; PACKET
         let h = PacketHeader::parse(&pk).expect("a packet is longer than its header");
         let after = next_packet(p, &h);
         let mut at = HEADER_BITS + h.frame_offset_bits as u32;
-        for i in 0..h.frame_count {
-            if at >= PACKET_BITS {
-                break;
-            }
+        // Not all data keeps a frame count in the header
+        // ([`PacketHeader::frame_count`]): frames follow each other until
+        // a frame's last bit says no other starts in this packet. What
+        // comes after that frame is not always padding.
+        while at < PACKET_BITS {
             // A frame's length may itself run into the next packet.
             let len =
                 (at + FRAME_LEN_BITS <= PACKET_BITS).then(|| read_bits(&pk, at, FRAME_LEN_BITS));
             if len.is_some_and(|l| l <= FRAME_LEN_BITS || l == NO_MORE_FRAMES) {
                 break; // padding, or a broken frame
             }
+            let whole = len.filter(|&l| at + l <= PACKET_BITS);
+            let more = whole.is_some_and(|l| bit(&pk, at + l - 1) && at + l < PACKET_BITS);
             if at >= from {
                 let start = p * PACKET_BITS + at;
                 let mut frame = Bits::default();
-                if let Some(len) = len.filter(|&l| at + l <= PACKET_BITS) {
+                if let Some(len) = whole {
                     frame.copy(&pk, at, len);
-                    let last = i + 1 == h.frame_count || at + len == PACKET_BITS;
-                    let next = if last {
-                        after * PACKET_BITS
-                    } else {
+                    let next = if more {
                         start + len
+                    } else {
+                        after * PACKET_BITS
                     };
                     return Read::Frame { frame, start, next };
                 }
@@ -502,7 +517,9 @@ fn read_frame(off: u32, packets: u32, mut packet: impl FnMut(u32) -> [u8; PACKET
                 }
                 break; // the next packet does not go on with this frame
             }
-            let Some(len) = len else { break };
+            let Some(len) = whole.filter(|_| more) else {
+                break;
+            };
             at += len;
         }
         (p, from) = (after, 0);
@@ -795,6 +812,40 @@ mod tests {
         assert_eq!(lens, [100, last + 68, 50]);
         // The call that found nothing read buffer 0 to its end.
         assert_eq!((cur.buf, cur.ended, cur.read), (1, 1, 1));
+        // A frame that fills packet 0 to its last bit: the skip still holds.
+        let packets = [
+            packet(0, &[PACKET_BITS - HEADER_BITS], 1),
+            packets[1],
+            packet(0, &[50], 0),
+        ];
+        let mut cur = Cursor::new(0, HEADER_BITS, 0);
+        let mut next = || cur.next(&c, &mut loops, |_, i| packets[i as usize]);
+        let lens: Vec<u32> = std::iter::from_fn(|| next().map(|n| frame_len(&n.frame))).collect();
+        assert_eq!(lens, [PACKET_BITS - HEADER_BITS, 50]);
+    }
+
+    #[test]
+    fn cursor_reads_every_frame_whatever_the_header_counts() {
+        // Sequence numbers 0 and 1 where XMA2 counts frames: packet 0 reads
+        // as 2 frames and packet 1 as 6, whatever they hold.
+        let mut packets = [packet(0, &[100, 200, 300], 0), packet(0, &[400], 0)];
+        (packets[0][0], packets[1][0]) = (0x08, 0x18);
+        let c = ctx(2);
+        let mut cur = Cursor::new(0, HEADER_BITS, 0);
+        let mut next = || cur.next(&c, &mut 0, |_, i| packets[i as usize]);
+        let lens: Vec<u32> = std::iter::from_fn(|| next().map(|n| frame_len(&n.frame))).collect();
+        assert_eq!(lens, [100, 200, 300, 400]);
+        // The second frame's last bit says no other starts in its packet:
+        // what follows it there is not a frame, though it reads like one.
+        packets[0][(HEADER_BITS as usize + 299) / 8] &= !(0x80 >> ((HEADER_BITS + 299) % 8));
+        let mut cur = Cursor::new(0, HEADER_BITS, 0);
+        let mut next = || cur.next(&c, &mut 0, |_, i| packets[i as usize]);
+        let lens: Vec<u32> = std::iter::from_fn(|| next().map(|n| frame_len(&n.frame))).collect();
+        assert_eq!(lens, [100, 200, 400]);
+        // Nor is it one for a read offset past that frame.
+        let mut cur = Cursor::new(0, HEADER_BITS + 300, 0);
+        let n = cur.next(&c, &mut 0, |_, i| packets[i as usize]).unwrap();
+        assert_eq!(frame_len(&n.frame), 400);
     }
 
     #[test]
@@ -851,6 +902,33 @@ mod tests {
     }
 
     #[test]
+    fn cursor_loops_from_a_frame_that_ends_in_a_packet_starting_none() {
+        // The last frame runs 40 bits into packet 1, whose header counts
+        // the whole packet: no frame starts there. The loop ends in it.
+        let last = PACKET_BITS - HEADER_BITS - 100 + 40;
+        let packets = [packet(0, &[100, last], 0), packet(PACKET_BITS, &[], 0)];
+        let mut w = ctx(2).0;
+        w[0] |= LOOP_FOREVER << LOOP_COUNT_SHIFT;
+        (w[3], w[4]) = (HEADER_BITS, HEADER_BITS + 100);
+        let c = Context(w);
+        let mut cur = Cursor::new(0, HEADER_BITS, 0);
+        let mut loops = c.loop_count();
+        let lens: Vec<u32> = (0..5)
+            .filter_map(|_| cur.next(&c, &mut loops, |_, i| packets[i as usize]))
+            .map(|n| frame_len(&n.frame))
+            .collect();
+        assert_eq!(lens, [100, last, 100, last, 100]);
+        // A frame longer than that packet can finish is not one.
+        let packets = [packet(0, &[100, 0x7ffe], 0), packets[1]];
+        let mut cur = Cursor::new(0, HEADER_BITS, 0);
+        let lens: Vec<u32> =
+            std::iter::from_fn(|| cur.next(&ctx(2), &mut 0, |_, i| packets[i as usize]))
+                .map(|n| frame_len(&n.frame))
+                .collect();
+        assert_eq!(lens, [100]);
+    }
+
+    #[test]
     fn cursor_carries_a_cut_frame_into_the_other_buffer() {
         let last = PACKET_BITS - HEADER_BITS;
         let buf0 = [packet(0, &[last + 40], 0)];
@@ -893,6 +971,14 @@ mod tests {
             .map(|n| frame_len(&n.frame))
             .collect();
         assert_eq!(got, lens);
+        // The same when packet 1 starts no frame and counts all its bits.
+        let mut whole = stream(&lens[..2]);
+        whole[1][..4].copy_from_slice(&packet(PACKET_BITS, &[], 0)[..4]);
+        let mut cur = Cursor::new(0, HEADER_BITS, 0);
+        let got: Vec<u32> = std::iter::from_fn(|| cur.next(&c, &mut 0, |_, i| whole[i as usize]))
+            .map(|n| frame_len(&n.frame))
+            .collect();
+        assert_eq!(got, lens[..2]);
         // The same with the cut at the end of buffer 0, buffer 1 holding
         // packet 1.
         let mut w = ctx(1).0;
