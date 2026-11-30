@@ -74,3 +74,6 @@ script_text_literal = 0x825dc968
 script_hash_key = 0x825d5440
 # Pins the look of a character's motorbike helmet (character, index).
 script_helmet_look = 0x825c8ab8
+# Takes a player's helmet off (player, at once) and puts one on (player).
+script_remove_helmet = 0x825b6020
+script_give_helmet = 0x825b5fd0

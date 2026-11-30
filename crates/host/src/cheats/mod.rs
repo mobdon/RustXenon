@@ -81,10 +81,12 @@ enum N {
     /// Hashes a string; the phone's script hashes each number dialled.
     HashKey,
     HelmetLook,
+    RemoveHelmet,
+    GiveHelmet,
 }
 
 /// Each native's role name, in the order of [`N`].
-const ROLES: [(N, &str); 32] = [
+const ROLES: [(N, &str); 34] = [
     (N::Wait, "script_wait"),
     (N::GameTimer, "script_game_timer"),
     (N::AddMoney, "script_add_money"),
@@ -117,6 +119,8 @@ const ROLES: [(N, &str); 32] = [
     (N::TextLiteral, "script_text_literal"),
     (N::HashKey, "script_hash_key"),
     (N::HelmetLook, "script_helmet_look"),
+    (N::RemoveHelmet, "script_remove_helmet"),
+    (N::GiveHelmet, "script_give_helmet"),
 ];
 
 /// The game's text key whose text is one literal string, for the text
@@ -400,6 +404,12 @@ impl Cheats {
             Action::Helmet(look) => {
                 let index = look.unwrap_or(RANDOM_HELMET);
                 self.call(rt, c, N::HelmetLook, [int(me.char), int(index)]);
+                // The look is read when a helmet goes on: swap the one worn
+                // now, so the player sees each look as they pick it.
+                if self.vehicle(rt, c, me).is_some() {
+                    self.call(rt, c, N::RemoveHelmet, [int(me.player), int(1)]);
+                    self.call(rt, c, N::GiveHelmet, [int(me.player)]);
+                }
                 let shown = look.map_or("random".into(), |n| (n + 1).to_string());
                 self.say(format!("Bike helmet: {shown}"), now);
             }
@@ -781,7 +791,7 @@ mod tests {
         let lock = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         *world_lock() = Some(World::default());
         let mut rt = Runtime::new(xenon_rt::GuestMemory::new(1 << 16));
-        let fns = fakes!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31);
+        let fns = fakes!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33);
         let mut natives = [0; ROLES.len()];
         for (i, f) in fns.into_iter().enumerate() {
             natives[i] = FAKE + 4 * i as u32;
@@ -935,6 +945,19 @@ mod tests {
         frame(&rt, &mut s, 0);
         let calls = frame(&rt, &mut s, A);
         assert_eq!(only(&calls, N::HelmetLook), [&[CHAR, 0][..]]);
+        assert!(
+            only(&calls, N::GiveHelmet).is_empty(),
+            "on foot: no helmet put on"
+        );
+        // In a vehicle the worn helmet is swapped for the new look.
+        world(|w| w.in_car = true);
+        frame(&rt, &mut s, 0);
+        let calls = frame(&rt, &mut s, A);
+        let order: Vec<N> = calls.iter().map(|c| c.0).collect();
+        let at = |n| order.iter().position(|&x| x == n).unwrap();
+        assert!(at(N::HelmetLook) < at(N::RemoveHelmet) && at(N::RemoveHelmet) < at(N::GiveHelmet));
+        assert_eq!(only(&calls, N::GiveHelmet), [&[PLAYER][..]]);
+        world(|w| w.in_car = false);
         let mut again = 0;
         for _ in 0..(REFRESH_MS / 16 + 1) {
             again += only(&frame(&rt, &mut s, 0), N::HelmetLook).len();
