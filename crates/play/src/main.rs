@@ -3,13 +3,13 @@
 //!
 //! ```text
 //! rustxenon-play [--home <dir>] [<built game folder>...]
-//! rustxenon-play --screenshot <out.png> [--page games|settings] [--size <w>x<h>] [--home <dir>]
+//! rustxenon-play --screenshot <out.png> [--page games|mods|settings] [--size <w>x<h>] [--home <dir>]
 //! ```
 //!
 //! Home is the launcher's own folder unless `--home` says otherwise. A folder
 //! on the command line (a folder dropped on the exe in Explorer) is added to
-//! the recent list. It writes its log to `rustxenon-play-launcher.log`
-//! beside itself.
+//! the recent list. It makes `mods\` under home when it is missing. It
+//! writes its log to `rustxenon-play-launcher.log` beside itself.
 
 #![windows_subsystem = "windows"]
 
@@ -19,6 +19,7 @@ use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::rc::Rc;
+use std::sync::mpsc::Receiver;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
@@ -26,12 +27,15 @@ use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Fullscreen, Window, WindowId};
-use xenon_play::draw::{self, Hit, Page, View, ROWS};
+use xenon_play::draw::{self, Hit, Page, View, PAGES, ROWS};
 use xenon_play::gate::Owner;
-use xenon_play::settings::{Settings, FIELDS};
-use xenon_play::Game;
+use xenon_play::settings::{Kind, Settings, FIELDS};
+use xenon_play::{Game, Mod};
 
 static LOG: Mutex<Option<File>> = Mutex::new(None);
+
+/// The folder picker's answer: a folder, `None` when cancelled, or why not.
+type Picked = Result<Option<PathBuf>, String>;
 
 fn log(msg: &str) {
     if let Some(f) = LOG.lock().unwrap().as_mut() {
@@ -81,8 +85,9 @@ fn run(exe_dir: PathBuf) -> Result<(), String> {
             Some("--page") => {
                 page = match val("--page")?.to_str() {
                     Some("games") => Page::Games,
+                    Some("mods") => Page::Mods,
                     Some("settings") => Page::Settings,
-                    _ => return Err("--page is games or settings".into()),
+                    _ => return Err("--page is games, mods or settings".into()),
                 }
             }
             Some("--size") => {
@@ -155,6 +160,7 @@ enum Act {
     Back,
     Refresh,
     Page,
+    PageBack,
     Full,
 }
 
@@ -163,17 +169,21 @@ type Surface = softbuffer::Surface<Rc<Window>, Rc<Window>>;
 struct App {
     home: PathBuf,
     games: Vec<Game>,
+    mods: Vec<Mod>,
     settings: Settings,
     /// Why settings.toml cannot be read, while it cannot: then it is not
     /// overwritten, so a hand edit with a typo keeps its other keys.
     settings_err: Option<String>,
     page: Page,
     /// Selection and first row shown, per page.
-    sel: [usize; 2],
-    scroll: [usize; 2],
+    sel: [usize; PAGES.len()],
+    scroll: [usize; PAGES.len()],
     /// A message about the last thing done; it goes when the player moves on.
     note: Option<String>,
     running: Option<(Game, Child)>,
+    /// The folder picker open on its own thread: the settings row it is
+    /// for, and where its answer comes.
+    picking: Option<(usize, Receiver<Picked>)>,
     /// Holds every game started, so the game dies with the launcher; `None`
     /// when Windows refused one, and then games run without it.
     #[cfg(windows)]
@@ -197,13 +207,15 @@ impl App {
         let mut app = App {
             home,
             games: Vec::new(),
+            mods: Vec::new(),
             settings: Settings::default(),
             settings_err: None,
             page: Page::Games,
-            sel: [0; 2],
-            scroll: [0; 2],
+            sel: [0; PAGES.len()],
+            scroll: [0; PAGES.len()],
             note: None,
             running: None,
+            picking: None,
             #[cfg(windows)]
             job: xenon_play::job::Job::new()
                 .map_err(|e| {
@@ -231,6 +243,7 @@ impl App {
         View {
             page: self.page,
             games: &self.games,
+            mods: &self.mods,
             settings: &self.settings,
             sel: self.sel[p],
             scroll: self.scroll[p],
@@ -252,6 +265,7 @@ impl App {
     fn len(&self) -> usize {
         match self.page {
             Page::Games => self.games.len(),
+            Page::Mods => self.mods.len(),
             Page::Settings => FIELDS.len(),
         }
     }
@@ -286,17 +300,28 @@ impl App {
         self.page = p;
     }
 
-    /// Reads the games and settings again, keeping the selected game, or
-    /// the place in the list if it is gone.
+    /// Reads the games, mods and settings again, keeping the selected game,
+    /// or the place in the list if it is gone.
     fn refresh(&mut self) {
         let keep = self.games.get(self.sel[0]).map(|g| g.dir.clone());
         self.games = xenon_play::merged(&self.home);
+        self.mods = xenon_play::mods(&self.home).unwrap_or_else(|e| {
+            log(&format!("{}: {e}", xenon_play::MODS_DIR));
+            Vec::new()
+        });
         self.load_settings();
         let at = keep.and_then(|d| self.games.iter().position(|g| g.dir == d));
         let page = std::mem::replace(&mut self.page, Page::Games);
         self.select(at.unwrap_or(self.sel[0]));
+        // The mods list may have shrunk under its selection.
+        self.page = Page::Mods;
+        self.select(self.sel[Page::Mods as usize]);
         self.page = page;
-        log(&format!("{} games", self.games.len()));
+        log(&format!(
+            "{} games, {} mods",
+            self.games.len(),
+            self.mods.len()
+        ));
     }
 
     /// Reads settings.toml; false if it cannot be read.
@@ -386,6 +411,10 @@ impl App {
                 self.note = Some(b.to_string());
                 return;
             }
+            if self.picking.is_some() {
+                self.note = Some("Choose a folder in the picker first.".into());
+                return;
+            }
         }
         let p = self.page as usize;
         match a {
@@ -397,6 +426,8 @@ impl App {
             Act::Left | Act::Right => {}
             Act::Go => match self.page {
                 Page::Games => self.start(),
+                Page::Mods => self.open_mods(),
+                Page::Settings if self.folder_row() => self.pick_folder(),
                 Page::Settings => self.change(1),
             },
             Act::Back => {
@@ -407,10 +438,13 @@ impl App {
                 self.note = None;
                 self.refresh();
             }
-            Act::Page => self.set_page(match self.page {
-                Page::Games => Page::Settings,
-                Page::Settings => Page::Games,
-            }),
+            // RB goes right, LB left, round at the ends.
+            Act::Page | Act::PageBack => {
+                let n = PAGES.len();
+                let i = PAGES.iter().position(|&q| q == self.page).unwrap_or(0);
+                let step = if a == Act::Page { 1 } else { n - 1 };
+                self.set_page(PAGES[(i + step) % n]);
+            }
             Act::Full => {
                 if let Some((w, _)) = &self.window {
                     let full = w.fullscreen().is_some();
@@ -420,16 +454,117 @@ impl App {
         }
     }
 
-    /// Steps the selected setting in settings.toml as it is on disk now (it
-    /// may have been edited since it was read), so only that key changes.
-    /// The page shows what the file holds, saved or not.
+    /// Steps the selected setting; a folder is picked instead, so a step
+    /// does not touch settings.toml.
     fn change(&mut self, dir: i32) {
+        if self.folder_row() {
+            return;
+        }
+        let i = self.sel[Page::Settings as usize];
+        self.edit_settings(|s| s.step(i, dir));
+    }
+
+    /// Whether the selected setting is a folder, which is picked, not stepped.
+    fn folder_row(&self) -> bool {
+        let i = self.sel[Page::Settings as usize];
+        matches!(FIELDS[i].kind, Kind::Folder(_))
+    }
+
+    /// Opens the system's folder picker for the selected folder setting.
+    /// It runs on its own thread: a modal dialog inside winit's handler
+    /// would spin on the launcher's redraws.
+    fn pick_folder(&mut self) {
+        let i = self.sel[Page::Settings as usize];
+        let Kind::Folder(title) = FIELDS[i].kind else {
+            return;
+        };
+        self.note = None;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let owner = self.owner_hwnd();
+        std::thread::spawn(move || {
+            let _ = tx.send(ask_folder(owner, title));
+        });
+        self.picking = Some((i, rx));
+    }
+
+    /// Takes the picker's answer once it has one.
+    fn picked(&mut self) {
+        let Some((i, rx)) = &self.picking else {
+            return;
+        };
+        let i = *i;
+        let answer = match rx.try_recv() {
+            Ok(a) => a,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err("the picker stopped".into()),
+        };
+        self.picking = None;
+        match answer {
+            Ok(Some(p)) => {
+                let p = p.to_string_lossy().into_owned();
+                log(&format!("{} = {p}", FIELDS[i].key));
+                self.edit_settings(|s| s.set_folder(i, &p));
+            }
+            Ok(None) => {}
+            Err(e) => {
+                log(&format!("folder picker: {e}"));
+                self.note = Some(format!("No folder picked: {e}"));
+            }
+        }
+    }
+
+    /// The launcher window's HWND as a number (0 for none), so it can go to
+    /// the picker's thread.
+    fn owner_hwnd(&self) -> isize {
+        #[cfg(windows)]
+        {
+            use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            if let Some(Ok(h)) = self.window.as_ref().map(|(w, _)| w.window_handle()) {
+                if let RawWindowHandle::Win32(h) = h.as_raw() {
+                    return h.hwnd.get();
+                }
+            }
+        }
+        0
+    }
+
+    /// Opens the mods folder in the file manager, making it if it is missing.
+    fn open_mods(&mut self) {
+        let dir = self.home.join(xenon_play::MODS_DIR);
+        let opener = if cfg!(windows) {
+            "explorer"
+        } else {
+            "xdg-open"
+        };
+        let mut c = std::process::Command::new(opener);
+        #[cfg(windows)]
+        {
+            // Quoted by hand: explorer splits a bare path at commas.
+            use std::os::windows::process::CommandExt;
+            c.raw_arg(format!("\"{}\"", dir.display()));
+        }
+        #[cfg(not(windows))]
+        c.arg(&dir);
+        let r = std::fs::create_dir_all(&dir).and_then(|()| c.spawn());
+        match r {
+            Ok(_) => self.note = None,
+            Err(e) => {
+                log(&format!("cannot open {}: {e}", dir.display()));
+                self.note = Some(format!("Cannot open the mods folder: {e}"));
+            }
+        }
+    }
+
+    /// Changes settings.toml as it is on disk now (it may have been edited
+    /// since it was read), so only the key `edit` touches changes. The page
+    /// shows what the file holds, saved or not.
+    fn edit_settings(&mut self, edit: impl FnOnce(&mut Settings)) {
         self.note = None;
         if !self.load_settings() {
             return;
         }
         let mut next = self.settings.clone();
-        next.step(self.sel[1], dir);
+        edit(&mut next);
         match next.save(&self.home.join("settings.toml")) {
             Ok(()) => self.settings = next,
             Err(e) => {
@@ -469,6 +604,7 @@ impl App {
         let v = View {
             page: self.page,
             games: &self.games,
+            mods: &self.mods,
             settings: &self.settings,
             sel: self.sel[page as usize],
             scroll: self.scroll[page as usize],
@@ -492,7 +628,7 @@ impl App {
             (0x2000, Act::Back),
             (0x0020, Act::Back),
             (0x8000, Act::Refresh),
-            (0x0100, Act::Page),
+            (0x0100, Act::PageBack),
             (0x0200, Act::Page),
         ] {
             if pressed & bit != 0 {
@@ -624,7 +760,8 @@ impl ApplicationHandler for App {
                     K::Enter | K::NumpadEnter | K::Space => Act::Go,
                     K::Escape | K::Backspace => Act::Back,
                     K::F5 | K::KeyR | K::KeyY => Act::Refresh,
-                    K::Tab | K::KeyQ | K::KeyE => Act::Page,
+                    K::Tab | K::KeyE => Act::Page,
+                    K::KeyQ => Act::PageBack,
                     K::F11 => Act::Full,
                     _ => return,
                 };
@@ -660,8 +797,12 @@ impl ApplicationHandler for App {
                             && self.scroll[self.page as usize] + r < self.len() =>
                     {
                         self.pick(self.scroll[self.page as usize] + r);
-                        // A settings row changes only through its arrows.
-                        if self.page == Page::Games {
+                        // A settings row changes only through its arrows,
+                        // a folder row through its picker; a mod row only
+                        // selects.
+                        if self.page == Page::Games
+                            || self.page == Page::Settings && self.folder_row()
+                        {
                             self.act(Act::Go);
                         }
                     }
@@ -670,10 +811,15 @@ impl ApplicationHandler for App {
                             && self.scroll[self.page as usize] + r < self.len() =>
                     {
                         self.pick(self.scroll[self.page as usize] + r);
-                        self.change(dir);
+                        // A folder row has no arrows: all of it picks.
+                        if self.folder_row() {
+                            self.act(Act::Go);
+                        } else {
+                            self.change(dir);
+                        }
                     }
                     Some(Hit::Info) if self.running.is_none() => {
-                        self.act(if self.games.is_empty() {
+                        self.act(if self.page == Page::Games && self.games.is_empty() {
                             Act::Refresh
                         } else {
                             Act::Go
@@ -745,6 +891,8 @@ impl ApplicationHandler for App {
                     self.pad_settle();
                 }
             }
+        } else if self.picking.is_some() {
+            self.picked();
         } else if self.focused {
             self.read_pad();
         }
@@ -757,6 +905,19 @@ impl ApplicationHandler for App {
             Instant::now() + Duration::from_millis(wait),
         ));
     }
+}
+
+/// The picker on Windows, over window `owner` (an HWND as a number).
+#[cfg(windows)]
+fn ask_folder(owner: isize, title: &str) -> Picked {
+    xenon_play::pick::folder(owner as *mut core::ffi::c_void, title)
+}
+
+/// shortcut: no picker off Windows (the only system played on); write the
+/// folder into settings.toml by hand there.
+#[cfg(not(windows))]
+fn ask_folder(_owner: isize, _title: &str) -> Picked {
+    Err("the folder picker is Windows only; set it in settings.toml".into())
 }
 
 #[cfg(windows)]

@@ -1,15 +1,18 @@
 //! `xenon-play`: the launcher's headless part. Finds built game folders,
 //! keeps the recent list, builds the game's command line, edits the player's
-//! default settings, and draws the launcher screen into a pixel buffer.
+//! default settings, lists the mods folder, and draws the launcher screen
+//! into a pixel buffer.
 //!
 //! On-disk layout, all under the launcher's home folder:
 //!
 //! ```text
 //! rustxenon-play.exe        the launcher
-//! settings.toml             player defaults ([window] and [draw])
+//! settings.toml             player defaults ([window], [draw]) and the
+//!                           launcher's own [launcher] keys
 //! recent.txt                one built game folder per line, newest first
 //! games/<sha256>/game.exe   a built game program
 //! games/<sha256>/run.toml   its run settings (title, exe, game, update, data)
+//! mods/                     one folder or file per mod (not loaded into games yet)
 //! ```
 
 pub mod draw;
@@ -17,6 +20,8 @@ mod font;
 pub mod gate;
 #[cfg(windows)]
 pub mod job;
+#[cfg(windows)]
+pub mod pick;
 pub mod settings;
 
 use serde::Deserialize;
@@ -97,6 +102,33 @@ pub fn discover(home: &Path) -> Vec<Game> {
     rd.flatten()
         .filter_map(|e| load_game(&e.path()).ok())
         .collect()
+}
+
+/// The mods folder under home.
+pub const MODS_DIR: &str = "mods";
+
+/// One entry of the mods folder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mod {
+    pub name: String,
+    /// A folder; else a file, such as an archive not unpacked yet.
+    pub folder: bool,
+}
+
+/// The entries of `<home>/mods` by name, making the folder first so the
+/// player finds it there.
+pub fn mods(home: &Path) -> std::io::Result<Vec<Mod>> {
+    let dir = home.join(MODS_DIR);
+    std::fs::create_dir_all(&dir)?;
+    let mut out: Vec<Mod> = std::fs::read_dir(&dir)?
+        .flatten()
+        .map(|e| Mod {
+            name: e.file_name().to_string_lossy().into_owned(),
+            folder: e.file_type().is_ok_and(|t| t.is_dir()),
+        })
+        .collect();
+    out.sort_by_cached_key(|m| (m.name.to_lowercase(), m.name.clone()));
+    Ok(out)
 }
 
 /// A path compared loosely: separators, a trailing separator and letter case
@@ -374,6 +406,28 @@ pub(crate) mod tests {
         );
         let c = command(Path::new("H"), &g);
         assert_eq!(c.get_program(), Path::new("F").join("game.exe"));
+    }
+
+    #[test]
+    fn mods_folder_made_and_listed() {
+        let home = temp("mods");
+        assert_eq!(mods(&home).unwrap(), []);
+        assert!(home.join(MODS_DIR).is_dir(), "made when missing");
+        std::fs::create_dir(home.join(MODS_DIR).join("alpha")).unwrap();
+        std::fs::write(home.join(MODS_DIR).join("Beta.zip"), b"").unwrap();
+        let m = |name: &str, folder| Mod {
+            name: name.into(),
+            folder,
+        };
+        // By name with case ignored: byte order would put "Beta.zip" first.
+        assert_eq!(
+            mods(&home).unwrap(),
+            [m("alpha", true), m("Beta.zip", false)]
+        );
+        // A file where the folder goes: says why, makes nothing.
+        let home = temp("mods-file");
+        std::fs::write(home.join(MODS_DIR), b"").unwrap();
+        assert!(mods(&home).is_err());
     }
 
     #[test]

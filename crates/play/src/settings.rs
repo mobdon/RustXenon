@@ -1,6 +1,7 @@
 //! The player's defaults in `<home>/settings.toml`: the `[window]` and
-//! `[draw]` keys a game's `run.toml` can override. A save changes only the
-//! key that changed: other keys, comments and layout are kept.
+//! `[draw]` keys a game's `run.toml` can override, and the launcher's own
+//! `[launcher]` keys, which games skip. A save changes only the key that
+//! changed: other keys, comments and layout are kept.
 
 use std::path::Path;
 use toml_edit::{DocumentMut, Item};
@@ -11,6 +12,9 @@ pub enum Kind {
     /// The values offered, smallest first, the default, and whether the game
     /// takes only these values (it turns anything else off).
     Int(&'static [i64], i64, bool),
+    /// A folder the player picks; unset by default. The text is the
+    /// picker's title.
+    Folder(&'static str),
 }
 
 pub struct Field {
@@ -22,7 +26,7 @@ pub struct Field {
 }
 
 /// Each default is what the game uses when the key is missing.
-pub const FIELDS: [Field; 7] = [
+pub const FIELDS: [Field; 8] = [
     Field {
         table: "window",
         key: "width",
@@ -71,6 +75,13 @@ pub const FIELDS: [Field; 7] = [
         label: "Render scale",
         help: "Draw at this many times the console's resolution. Higher is sharper and slower.",
         kind: Kind::Int(&[1, 2, 3, 4], 1, false),
+    },
+    Field {
+        table: "launcher",
+        key: "discs",
+        label: "Game discs folder",
+        help: "Where your game discs and disc images sit. Press A (Enter) or click to pick the folder.",
+        kind: Kind::Folder("Choose the folder your game discs sit in"),
     },
 ];
 
@@ -135,6 +146,8 @@ impl Settings {
                     |v: &i64| (1..=u32::MAX as i64).contains(v) && (!only || choices.contains(v));
                 (d, self.get(f).map(|v| v.as_integer().filter(ok)))
             }
+            // Not a number: only whether the file's value is text matters.
+            Kind::Folder(_) => (0, self.get(f).map(|v| v.as_str().map(|_| 0))),
         };
         match got {
             None => (d, true),
@@ -153,16 +166,42 @@ impl Settings {
         self.value(i).1
     }
 
-    /// The value as the Settings page shows it.
+    /// The value as the Settings page shows it; a folder by its own name.
     pub fn show(&self, i: usize) -> String {
         match FIELDS[i].kind {
             Kind::Bool(_) => if self.int(i) != 0 { "On" } else { "Off" }.into(),
             Kind::Int(..) => self.int(i).to_string(),
+            Kind::Folder(_) => match self.folder(i) {
+                // Split by hand: the path is a Windows one on any system.
+                Some(p) => {
+                    let seps = ['\\', '/'];
+                    let name = p.trim_end_matches(seps).rsplit(seps).next();
+                    name.filter(|n| !n.is_empty()).unwrap_or(p).into()
+                }
+                None => "Not set".into(),
+            },
+        }
+    }
+
+    /// Folder field `i`'s path, when it is set.
+    pub fn folder(&self, i: usize) -> Option<&str> {
+        let f = &FIELDS[i];
+        matches!(f.kind, Kind::Folder(_))
+            .then(|| self.get(f)?.as_str())
+            .flatten()
+            .filter(|p| !p.is_empty())
+    }
+
+    /// Sets folder field `i` to `path`.
+    pub fn set_folder(&mut self, i: usize, path: &str) {
+        if matches!(FIELDS[i].kind, Kind::Folder(_)) {
+            self.put(&FIELDS[i], path.into());
         }
     }
 
     /// Moves field `i` one value up (`dir` > 0) or down, wrapping round at
-    /// either end so a single button reaches every value; a bool flips.
+    /// either end so a single button reaches every value; a bool flips. A
+    /// folder does not step: it is picked ([`Settings::set_folder`]).
     pub fn step(&mut self, i: usize, dir: i32) {
         let f = &FIELDS[i];
         let v: toml_edit::Value = match f.kind {
@@ -178,7 +217,13 @@ impl Settings {
                 };
                 next.into()
             }
+            Kind::Folder(_) => return,
         };
+        self.put(f, v);
+    }
+
+    /// Writes `v` as field `f`, making its table if needed.
+    fn put(&mut self, f: &Field, v: toml_edit::Value) {
         let root = self.0.as_table_mut();
         if !root.get(f.table).is_some_and(Item::is_table_like) {
             root.insert(f.table, toml_edit::table());
@@ -210,6 +255,7 @@ mod tests {
             let n = match f.kind {
                 Kind::Bool(_) => 2,
                 Kind::Int(c, ..) => c.len(),
+                Kind::Folder(_) => continue,
             };
             for dir in [1, -1] {
                 let mut s = Settings::default();
@@ -319,6 +365,47 @@ mod tests {
         assert_eq!((s.show(2), s.valid(2)), ("On".into(), true));
         assert_eq!((s.show(4), s.valid(4)), ("8".into(), true));
         assert!(Settings::default().valid(0));
+    }
+
+    /// The discs folder: unset at first, shown by its name, never stepped,
+    /// and saved into `[launcher]` next to what the player wrote there.
+    #[test]
+    fn folder_field() {
+        let i = FIELDS
+            .iter()
+            .position(|f| matches!(f.kind, Kind::Folder(_)))
+            .unwrap();
+        let mut s = Settings::default();
+        assert_eq!(
+            (s.show(i), s.folder(i), s.valid(i)),
+            ("Not set".into(), None, true)
+        );
+        s.step(i, 1);
+        assert!(s.0.is_empty(), "a folder does not step");
+        s.set_folder(i, "D:\\Games\\Discs\\");
+        assert_eq!(s.show(i), "Discs");
+        assert_eq!(s.folder(i), Some("D:\\Games\\Discs\\"));
+        s.set_folder(i, "D:\\");
+        assert_eq!(s.show(i), "D:");
+        // set_folder leaves other fields alone.
+        s.set_folder(0, "x");
+        assert!(s.0.get("window").is_none(), "{}", s.0);
+
+        let dir = crate::tests::temp("settings-folder");
+        let path = dir.join("settings.toml");
+        std::fs::write(&path, "[launcher]\ndiscs = 'C:\\old' # mine\nown = 1\n").unwrap();
+        let mut s = Settings::load(&path).unwrap();
+        assert_eq!(s.show(i), "old");
+        s.set_folder(i, "E:\\new");
+        s.save(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.ends_with(" # mine\nown = 1\n"), "{text}");
+        assert_eq!(Settings::load(&path).unwrap().folder(i), Some("E:\\new"));
+        // Not text, or empty: not a folder.
+        let s = Settings("[launcher]\ndiscs = 3\n".parse().unwrap());
+        assert_eq!((s.show(i), s.valid(i)), ("Not set".into(), false));
+        let s = Settings("[launcher]\ndiscs = ''\n".parse().unwrap());
+        assert_eq!((s.show(i), s.valid(i)), ("Not set".into(), true));
     }
 
     #[test]

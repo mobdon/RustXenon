@@ -25,7 +25,7 @@
 //! over the defaults; for `[draw]`, set environment variables
 //! (`XENON_ANISO`, `XENON_FORCE_LINEAR`, `XENON_SCALE`) win over both. A bad
 //! value or unknown key is a warning and that key is left unset: a settings
-//! file never stops the game.
+//! file never stops the game. The launcher's `[launcher]` table is skipped.
 
 use std::path::{Path, PathBuf};
 use toml::{Table, Value};
@@ -165,6 +165,9 @@ pub fn parse(name: &str, text: &str, warn: &mut Vec<String>) -> Run {
                 }
                 continue;
             }
+            // The launcher's own keys (crates/play), such as where the
+            // player's game discs sit: not the game's.
+            "launcher" => continue,
             _ => {
                 bad(k, "a known setting");
                 continue;
@@ -259,9 +262,12 @@ mod tests {
             aniso = 16
             force_linear = false
             scale = 2
+            [launcher]
+            discs = 'D:\discs'
             "#,
             &mut w,
         );
+        // The launcher's table is skipped without a warning.
         assert!(w.is_empty(), "{w:?}");
         assert_eq!(r.title.as_deref(), Some("Mine"));
         assert_eq!(r.exe.as_deref(), Some(r"C:\x\default.xex"));

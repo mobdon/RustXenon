@@ -66,6 +66,8 @@
 /runs/
 /recordings/
 /saves/
+# The launcher's mods folder, should its home ever be the repo.
+/mods/
 *.png
 !/docs/**/*.png
 # Expected frames of regression tests are game pixels, wherever a test lives.

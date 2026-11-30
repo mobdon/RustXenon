@@ -56,7 +56,7 @@ See [DATA-RULES.md](DATA-RULES.md).
 | `crates/host` | `xenon-host`: loads the player's files, runs recompiled code, replaces system calls; later graphics, input and audio |
 | `crates/input` | `xenon-input`: the pad state the game reads: keyboard layout, stick dead zones, merging controller and keyboard. No window or GPU |
 | `crates/window` | `xenon-window`: the game window (`--window`): shows drawn frames, reads an XInput controller and the keyboard |
-| `crates/play` | `xenon-play`: the double-click launcher `rustxenon-play.exe`: lists built game folders (`games/<sha256>/` with `game.exe` and `run.toml`), keeps `recent.txt`, edits `settings.toml`, starts a game and waits for it. The list, files and screen drawing are headless; `--screenshot <out.png>` draws one frame without a window |
+| `crates/play` | `xenon-play`: the double-click launcher `rustxenon-play.exe`: lists built game folders (`games/<sha256>/` with `game.exe` and `run.toml`), keeps `recent.txt`, edits `settings.toml` (with a folder picker for where game discs sit), lists the `mods` folder on its Mods page, starts a game and waits for it. The list, files and screen drawing are headless; `--screenshot <out.png>` draws one frame without a window |
 | `crates/icon` | `xenon-icon`: the programs' icon, drawn by code (no picture in git): RGBA at any size, an .ico file and a Win32 .res file that the launcher's and each generated game's build script hand to the linker. `cargo run -p xenon-icon --example preview -- <dir>` writes PNG previews |
 | `crates/compare` | `xenon-compare`: diff two frames with a tolerance (side-by-side sheet) and make a blink image. No window or GPU |
 | `crates/regress` | `xenon-regress`: runs game-level regression tests headless and reports pass or fail per frame with pictures. See `games/README.md` |
@@ -124,7 +124,16 @@ scale = 1            # XENON_SCALE
 ```
 
 `run.toml` wins over `settings.toml`; the environment variables, when set,
-win over both.
+win over both. `settings.toml` may also hold the launcher's own keys, which
+games skip:
+
+```toml
+[launcher]
+discs = 'D:\path\to\your game discs' # picked on the launcher's Settings page
+```
+
+The launcher's Mods page lists `<home>\mods\` (made when missing; Enter opens
+it). Games do not load mods yet.
 
 Diagnostic sampler flags (environment variables, off by default):
 
