@@ -109,7 +109,7 @@ Settings files (all keys optional; a bad value is logged and ignored):
 program is `game.exe` there, else the program's folder.
 
 ```toml
-title = "shown in the launcher"
+title = "shown in the launcher" # else the executable's own name
 exe = 'C:\path\to\patched executable'   # used when --exe is not given
 game = 'C:\path\to\unpacked game folder' # likewise --game, update, data
 [window]
