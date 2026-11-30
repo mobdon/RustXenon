@@ -773,8 +773,14 @@ impl Cheats {
                     line,
                     value,
                 } => {
-                    // A row's text is its name, two spaces, its choice.
-                    let (name, choice) = lines[line].split_once("  ").unwrap_or((&lines[line], ""));
+                    // A row's text is its name, two spaces, its choice; the
+                    // title and the status line are drawn whole.
+                    let whole = (lines[line].as_str(), "");
+                    let (name, choice) = if (1..=rows.len()).contains(&line) {
+                        lines[line].split_once("  ").unwrap_or(whole)
+                    } else {
+                        whole
+                    };
                     let part = if value { choice } else { name };
                     if part.is_empty() {
                         continue;
@@ -1200,6 +1206,12 @@ mod tests {
         assert_eq!(read(texts[2][3]), "< $10,000 >");
         // The choice starts in its own column, right of the name.
         assert!(f32::from_bits(texts[2][0]) > f32::from_bits(texts[1][0]));
+        // The status line is drawn whole, double spaces and all.
+        let now = world_lock().as_ref().unwrap().time;
+        s.say("Spawned a  b".into(), now);
+        let calls = frame(&rt, &mut s, 0);
+        let last = *only(&calls, N::TextLiteral).last().unwrap();
+        assert_eq!(read_text(&rt, last[3]), "Spawned a  b");
         // Closed: nothing drawn.
         frame(&rt, &mut s, 0x2000);
         assert!(only(&frame(&rt, &mut s, 0), N::DrawRect).is_empty());
