@@ -113,10 +113,13 @@ enum N {
     /// Runs a built-in cheat of the game by number. It does not check the
     /// number: only one the config let through may be passed.
     GameCheat,
+    /// Whether the game has a model, by its hash. Unlike the natives that
+    /// load one, it is safe to ask about a model the game does not have.
+    ModelExists,
 }
 
 /// Each native's role name, in the order of [`N`].
-const ROLES: [(N, &str); 52] = [
+const ROLES: [(N, &str); 53] = [
     (N::Wait, "script_wait"),
     (N::GameTimer, "script_game_timer"),
     (N::AddMoney, "script_add_money"),
@@ -169,6 +172,7 @@ const ROLES: [(N, &str); 52] = [
     (N::TextShadow, "script_text_shadow"),
     (N::Pack, "script_addon_pack"),
     (N::GameCheat, "script_game_cheat"),
+    (N::ModelExists, "script_model_exists"),
 ];
 
 /// Text lines: the title, the largest tab's rows, the status line and the
@@ -855,6 +859,11 @@ impl Cheats {
         let v = &self.config.vehicles[vehicle];
         let name = v.name.clone();
         let hash = self.models[vehicle];
+        // A name from the file may be wrong for this game or this add-on
+        // pack, and the load natives read through a model they do not find.
+        if self.call(rt, c, N::ModelExists, [Arg::Int(hash)]).result == 0 {
+            return self.say(format!("This game has no {name}"), now);
+        }
         self.call(rt, c, N::RequestModel, [Arg::Int(hash)]);
         self.spawn = Some(Spawn {
             vehicle,
@@ -1105,6 +1114,8 @@ mod tests {
         colours: [u32; 2],
         /// The add-on pack the game says it runs.
         pack: u32,
+        /// The game has no model of the name asked for.
+        no_model: bool,
         calls: Vec<(usize, Vec<u32>)>,
     }
     static WORLD: Mutex<Option<World>> = Mutex::new(None);
@@ -1136,6 +1147,7 @@ mod tests {
             N::VehicleOfChar => out(1, CAR),
             N::VehicleColours => (0..2).for_each(|i| out(1 + i, w.colours[i])),
             N::Pack => rt.mem.write_u32(rt.mem.read_u32(rec), w.pack),
+            N::ModelExists => answer(!w.no_model),
             _ => {}
         }
         w.calls.push((I, args));
@@ -1174,7 +1186,7 @@ mod tests {
         let lock = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         *world_lock() = Some(World::default());
         let mut rt = Runtime::new(xenon_rt::GuestMemory::new(1 << 16));
-        let fns = fakes!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51);
+        let fns = fakes!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52);
         let mut natives = [0; ROLES.len()];
         for (i, f) in fns.into_iter().enumerate() {
             natives[i] = FAKE + 4 * i as u32;
@@ -1494,6 +1506,21 @@ mod tests {
             only(&frame(&rt, &mut s, 0), N::CreateVehicle).is_empty(),
             "once"
         );
+    }
+
+    #[test]
+    fn spawn_asks_for_no_model_the_game_lacks() {
+        let (rt, mut s, _l) = rig();
+        world(|w| w.no_model = true);
+        open_at(&rt, &mut s, menu::Row::Spawn);
+        let calls = frame(&rt, &mut s, A);
+        let hash = config::model_hash("fastcar");
+        assert_eq!(only(&calls, N::ModelExists), [&[hash][..]]);
+        // Neither load native is called: both read through a missing model.
+        let loads = [N::RequestModel, N::ModelLoaded, N::CreateVehicle];
+        assert!(calls.iter().all(|c| !loads.contains(&c.0)), "{calls:?}");
+        assert!(s.spawn.is_none());
+        assert_eq!(s.status.as_ref().unwrap().0, "This game has no Fast car");
     }
 
     #[test]

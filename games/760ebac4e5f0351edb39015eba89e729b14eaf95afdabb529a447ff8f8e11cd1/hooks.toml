@@ -109,6 +109,8 @@ script_text_shadow = 0x825dbc10
 script_addon_pack = 0x825d4cc8
 # Runs one of the game's own built-in cheats (number 0 to 31, unchecked).
 script_game_cheat = 0x825d4b58
+# Whether the game has a model (model hash -> flag; any hash is safe to ask).
+script_model_exists = 0x82586b48
 
 # The final composite blends in a blur by depth; its c211 sets the ramp
 # from near to far. All zero leaves far scenery sharp.
