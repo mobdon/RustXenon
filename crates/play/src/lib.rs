@@ -276,9 +276,14 @@ pub fn command(home: &Path, g: &Game) -> std::process::Command {
     c.args(args(home, g)).current_dir(&g.dir);
     #[cfg(windows)]
     {
-        // No console window flashing up if the game is a console program.
         use std::os::windows::process::CommandExt;
-        c.creation_flags(0x0800_0000);
+        // No console window flashing up if the game is a console program.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        // Above other programs: a burst of work elsewhere on the PC (an
+        // indexer taking every core for a second) otherwise starves the
+        // game's threads, and frames and sound stall for 100 ms or more.
+        const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
+        c.creation_flags(CREATE_NO_WINDOW | ABOVE_NORMAL_PRIORITY_CLASS);
     }
     c
 }
