@@ -179,12 +179,27 @@ pub struct EventWrite {
 /// fail, each as an A and a B little-endian word.
 pub const SAMPLE_COUNTS_BYTES: usize = 32;
 
-/// Word indices in the sample counts.
-const TOTAL_A: usize = 0;
-const ZFAIL_A: usize = 2;
-const ZFAIL_B: usize = 3;
-const ZPASS_A: usize = 4;
-const ZPASS_B: usize = 5;
+/// The words of the sample counts, in their order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SampleCount {
+    TotalA,
+    TotalB,
+    ZFailA,
+    ZFailB,
+    ZPassA,
+    ZPassB,
+    StencilFailA,
+    StencilFailB,
+}
+
+impl SampleCount {
+    /// The bytes of this word in the sample counts.
+    pub fn bytes(self) -> std::ops::Range<usize> {
+        const WORD_BYTES: usize = 4;
+        let start = self as usize * WORD_BYTES;
+        start..start + WORD_BYTES
+    }
+}
 
 /// What D3D writes over ZPass A and B (older D3D: ZFail A and B) of a
 /// query's end, in guest byte order, and waits to see replaced.
@@ -202,12 +217,13 @@ pub const FAKE_SAMPLE_COUNT: u32 = 1000;
 // shortcut: everything queried counts as visible; count host samples if a
 // title needs occlusion to hide what it draws.
 pub fn zpass_sample_counts(counts: &[u8; SAMPLE_COUNTS_BYTES]) -> [u8; SAMPLE_COUNTS_BYTES] {
-    let word = |i: usize| &counts[4 * i..4 * i + 4];
-    let pending = |a: usize, b: usize| word(a) == QUERY_PENDING && word(b) == QUERY_PENDING;
+    use SampleCount as W;
+    let pending =
+        |a: W, b: W| counts[a.bytes()] == QUERY_PENDING && counts[b.bytes()] == QUERY_PENDING;
     let mut out = [0; SAMPLE_COUNTS_BYTES];
-    if pending(ZPASS_A, ZPASS_B) || pending(ZFAIL_A, ZFAIL_B) {
-        for i in [TOTAL_A, ZPASS_A] {
-            out[4 * i..4 * i + 4].copy_from_slice(&FAKE_SAMPLE_COUNT.to_le_bytes());
+    if pending(W::ZPassA, W::ZPassB) || pending(W::ZFailA, W::ZFailB) {
+        for w in [W::TotalA, W::ZPassA] {
+            out[w.bytes()].copy_from_slice(&FAKE_SAMPLE_COUNT.to_le_bytes());
         }
     }
     out
