@@ -665,12 +665,11 @@ fn xe_tfetch_size(w2: u32, w5: u32) -> vec2<f32> {
 
 // The size in texels of a texture the host holds at a whole multiple k > 1
 // of its guest `size` on both axes (a resolve kept at the drawing scale),
-// else `size`. Textures under 16 texels keep `size`: block formats pad
-// small ones, which is no scale.
+// else `size`. The drawer makes every other texture at its guest size.
 fn xe_host_texels(size: vec2<f32>, host: vec2<u32>) -> vec2<f32> {
     let h = vec2<f32>(host);
     let k = h.x / size.x;
-    let scaled = k > 1.0 && k == floor(k) && h.y == size.y * k && size.x >= 16.0;
+    let scaled = k > 1.0 && k == floor(k) && h.y == size.y * k;
     return select(size, h, scaled);
 }
 ";
