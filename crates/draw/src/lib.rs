@@ -8085,7 +8085,9 @@ impl Drawer {
         let fits = w * self.scale <= self.max_dim && h * self.scale <= self.max_dim;
         // Two-float surfaces hold data (a frame's particle states, also read
         // as vertices), not colours: decoded at the guest's size, as the
-        // guest path did.
+        // guest path did. Mode numbers are per entry (`kept_entry`: 4
+        // host bytes is kept_8888, else a kept_float one), so 8 and 9 mean
+        // k_32_32_FLOAT only off kept_8888.
         let data = host_bytes != 4 && matches!(mode, 8 | 9);
         let bands = match levels.len() {
             1 if fits && !data => self.scaled_bands(i, (addr, pitch, guest_bytes), w, h),
@@ -11249,8 +11251,8 @@ const FIXED16_TO_HALF: u32 = 4;
 /// decode_float or a kept_float one), and the guest and host bytes per
 /// texel; `None` where only the CPU decodes it. Fetch signs matter only to
 /// the 16-bit fixed-point formats (the float and depth formats ignore
-/// them, and a signed 8-bit format hosts as floats, which no entry here
-/// takes).
+/// them, and a signed k_8_8_8_8 or k_2_10_10_10 hosts as floats, which no
+/// entry here takes).
 fn texel_decode(
     fetch: &xenon_texture::TextureFetch,
     host: wgpu::TextureFormat,
