@@ -305,8 +305,9 @@ titles test them with 64-bit record compares.
 When the title stops, the host prints the panic, the newest call targets,
 the guest return addresses (walked from the stack back chain), frames
 presented, memory in use and the imports called. When no frame arrives for
-three seconds it prints each thread's last import and return addresses, so
-a wait shows up apart from running out of memory.
+three seconds it prints each thread's last import and return addresses, and
+again each time the stall doubles (6, 12, 24 s ...), so a wait shows up
+apart from running out of memory.
 
 Tests in `crates/host/tests/kernel.rs` drive the calls with synthetic guest
 state (no game bytes): memory headroom, thread start and exit with TLS,

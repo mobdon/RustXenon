@@ -832,7 +832,7 @@ pub fn run(sha256: &str, regs: &[fn(&mut Runtime)]) -> ExitCode {
 
     let t0 = Instant::now();
     let mut last = 0;
-    let mut stalled = 0;
+    let mut stalled = 0u32;
     while t0.elapsed() < Duration::from_secs(seconds) {
         std::thread::sleep(Duration::from_secs(1));
         let swaps = kernel::k().swaps.load(Ordering::Relaxed);
@@ -848,9 +848,9 @@ pub fn run(sha256: &str, regs: &[fn(&mut Runtime)]) -> ExitCode {
             stalled += 1;
             // A stall with memory to spare is a wait, not exhaustion: say
             // where each thread is.
-            if stalled == 3 {
+            if stall_report_due(stalled) {
                 log(&format!(
-                    "no new frames for 3 s; command processor state {}, last unmet wait on {:#x}, {} rounds, {} interrupts; threads:",
+                    "no new frames for {stalled} s; command processor state {}, last unmet wait on {:#x}, {} rounds, {} interrupts; threads:",
                     kernel::gpu::STATE.load(Ordering::Relaxed),
                     kernel::gpu::WAIT_ON.load(Ordering::Relaxed),
                     kernel::gpu::ROUNDS.load(Ordering::Relaxed),
@@ -865,6 +865,18 @@ pub fn run(sha256: &str, regs: &[fn(&mut Runtime)]) -> ExitCode {
     }
     report();
     ExitCode::SUCCESS
+}
+
+/// Seconds without a new frame before the first stall report.
+const STALL_REPORT_FIRST: u32 = 3;
+
+/// Whether a stall of `stalled` seconds gets a thread report: at
+/// [`STALL_REPORT_FIRST`] seconds, then each time the stall has doubled
+/// (6, 12, 24 s ...). A later report shows whether the threads moved, as
+/// when a stall during loading hides a later deadlock, and doubling keeps a
+/// long stall from filling the log.
+fn stall_report_due(stalled: u32) -> bool {
+    stalled % STALL_REPORT_FIRST == 0 && (stalled / STALL_REPORT_FIRST).is_power_of_two()
 }
 
 /// The system allocator, counting the bytes Rust code holds, so the run
@@ -1259,6 +1271,12 @@ mod tests {
         assert!(t.elapsed() >= wait && t.elapsed() < 20 * wait);
         drop(held);
         assert!(super::finishes_within(Duration::from_secs(10), || {}));
+    }
+
+    #[test]
+    fn stall_reports_come_at_three_seconds_then_each_doubling() {
+        let due: Vec<u32> = (0..=100).filter(|&s| super::stall_report_due(s)).collect();
+        assert_eq!(due, [3, 6, 12, 24, 48, 96]);
     }
 
     #[test]
