@@ -14,6 +14,7 @@
 //! Input always comes from the player's own files. Output is never committed.
 
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use xenon_recomp::{
@@ -258,7 +259,50 @@ fn build(exe: &str, args: &[String]) -> Result<(), String> {
         "files       {} written, {} unchanged; {} jobs",
         st.written, st.unchanged, o.jobs
     );
+    // Both stop a run only where it gets to: listed here, they can be fixed
+    // in one go before the long compile.
+    for line in untranslated_lines(&st.untranslated) {
+        println!("{line}");
+    }
+    print_problems(&a);
     Ok(())
+}
+
+/// Distinct untranslated words [`untranslated_lines`] lists.
+const UNTRANSLATED_SHOWN: usize = 20;
+
+/// Analysis problems the console shows; `scan --list` writes them all.
+const PROBLEMS_SHOWN: usize = 20;
+
+/// The build's report of untranslated instruction words (word: (count,
+/// lowest address)), the most frequent first: a common one is a missing
+/// instruction, a rare one may be data inside code.
+fn untranslated_lines(words: &BTreeMap<u32, (usize, u32)>) -> Vec<String> {
+    let total: usize = words.values().map(|x| x.0).sum();
+    let mut lines = vec![format!(
+        "untranslated {total} instructions, {} distinct words (each stops the run where it is reached)",
+        words.len()
+    )];
+    let mut by_count: Vec<_> = words.iter().collect();
+    by_count.sort_by_key(|&(w, &(n, _))| (std::cmp::Reverse(n), *w));
+    for (w, (n, first)) in by_count.iter().take(UNTRANSLATED_SHOWN) {
+        lines.push(format!("  {w:#010x} x{n}, first at {first:#010x}"));
+    }
+    if words.len() > UNTRANSLATED_SHOWN {
+        lines.push(format!(
+            "  ... {} more words",
+            words.len() - UNTRANSLATED_SHOWN
+        ));
+    }
+    lines
+}
+
+/// The analysis problems: their count and the first [`PROBLEMS_SHOWN`].
+fn print_problems(a: &analysis::Analysis) {
+    println!("problems    {}", a.problems.len());
+    for p in a.problems.iter().take(PROBLEMS_SHOWN) {
+        println!("  {p}");
+    }
 }
 
 /// The repository's `games` folder, the one the host bakes hook files from
@@ -325,7 +369,7 @@ fn scan(exe: &str, args: &[String]) -> Result<(), String> {
             s.name, s.start, s.size
         );
     }
-    let mut libs = std::collections::BTreeMap::<&str, (usize, usize)>::new();
+    let mut libs = BTreeMap::<&str, (usize, usize)>::new();
     for i in &img.imports {
         let e = libs.entry(&i.library).or_default();
         if i.thunk {
@@ -338,16 +382,13 @@ fn scan(exe: &str, args: &[String]) -> Result<(), String> {
         println!("imports     {l}: {f} functions, {v} variables");
     }
     println!("exceptions  {} entries", img.exception_table.len());
-    let mut by = std::collections::BTreeMap::new();
+    let mut by = BTreeMap::new();
     for f in a.functions.values() {
         *by.entry(format!("{:?}", f.source)).or_insert(0) += 1;
     }
     println!("functions   {} {by:?}", a.functions.len());
     println!("jump tables {}", a.jump_tables.len());
-    println!("problems    {}", a.problems.len());
-    for p in a.problems.iter().take(20) {
-        println!("  {p}");
-    }
+    print_problems(&a);
 
     if let Some(out) = opt(args, "--list") {
         use std::fmt::Write;
@@ -390,7 +431,8 @@ fn scan(exe: &str, args: &[String]) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{default_games, parse_key};
+    use super::{default_games, parse_key, untranslated_lines, UNTRANSLATED_SHOWN};
+    use std::collections::BTreeMap;
 
     #[test]
     fn default_games_is_the_repository_games_folder() {
@@ -407,5 +449,26 @@ mod tests {
         assert!(parse_key(&format!("+f{}", "0".repeat(30))).is_err());
         assert!(parse_key("00").is_err());
         assert_eq!(parse_key(&"0f".repeat(16)), Ok([0x0f; 16]));
+    }
+
+    /// The most frequent untranslated word comes first (ties by word), with
+    /// its count and lowest address; past the limit the rest are counted.
+    #[test]
+    fn untranslated_words_are_listed_most_frequent_first() {
+        let words = BTreeMap::from([(0x10, (1, 0x8200_0010)), (0x20, (3, 0x8200_0004))]);
+        assert_eq!(
+            untranslated_lines(&words),
+            [
+                "untranslated 4 instructions, 2 distinct words (each stops the run where it is reached)",
+                "  0x00000020 x3, first at 0x82000004",
+                "  0x00000010 x1, first at 0x82000010",
+            ]
+        );
+        let many: BTreeMap<u32, (usize, u32)> = (0..=UNTRANSLATED_SHOWN as u32)
+            .map(|w| (w, (1, 0x8200_0000 + 4 * w)))
+            .collect();
+        let lines = untranslated_lines(&many);
+        assert_eq!(lines.len(), UNTRANSLATED_SHOWN + 2);
+        assert_eq!(lines.last().unwrap(), "  ... 1 more words");
     }
 }

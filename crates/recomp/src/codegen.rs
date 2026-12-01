@@ -68,6 +68,10 @@ pub struct Stats {
     pub instructions: usize,
     pub written: usize,
     pub unchanged: usize,
+    /// Instruction words the translator does not know: how often each
+    /// occurs and its lowest address. Each stops the run where it is
+    /// reached, so the build lists them before anything compiles.
+    pub untranslated: BTreeMap<u32, (usize, u32)>,
 }
 
 /// Writes `path` only when `text` differs from what is there.
@@ -136,6 +140,12 @@ pub fn write(img: &Image, a: &Analysis, out: &Path, o: &Options) -> io::Result<S
         if code.contains(emit::PROMOTED) {
             st.promoted += 1;
             st.promoted_instructions += words.len();
+        }
+        if code.contains(emit::RUNTIME_STOP) {
+            for (pc, w) in emit::untranslated(f.start, &words) {
+                // Functions come in address order: the first is the lowest.
+                st.untranslated.entry(w).or_insert((0, pc)).0 += 1;
+            }
         }
         src.push_str(&code);
         fns.push(f.start);
@@ -337,6 +347,55 @@ mod tests {
         assert!(code(&o(Some(SETJMP), None)).contains(emit::SETJMP_FRAME));
         let plain = code(&o(None, None));
         assert!(!plain.contains("xenon_rt::jump::"), "{plain}");
+    }
+
+    /// Each untranslated word is counted with its lowest address; the stop
+    /// a vector unpack keeps for a type the runtime lacks is not one.
+    #[test]
+    fn untranslated_words_are_counted_with_their_first_address() {
+        use crate::analysis::Function;
+        const BASE: u32 = 0x8200_0000;
+        // Word 0 is no instruction.
+        const UNKNOWN: u32 = 0;
+        const VUPKD3D128: u32 = 0x1860_1FF0;
+        const BLR: u32 = 0x4E80_0020;
+        let code = [VUPKD3D128, UNKNOWN, BLR, UNKNOWN, BLR];
+        let img = Image {
+            base: BASE,
+            entry: BASE,
+            title_id: None,
+            version: None,
+            data: code.iter().flat_map(|w| w.to_be_bytes()).collect(),
+            sections: vec![],
+            imports: vec![],
+            exception_table: vec![],
+        };
+        let function = |start: u32, words: u32| {
+            let f = Function {
+                start,
+                size: 4 * words,
+                source: Source::Call,
+                name: None,
+            };
+            (start, f)
+        };
+        let a = Analysis {
+            functions: BTreeMap::from([function(BASE, 3), function(BASE + 12, 2)]),
+            ..Default::default()
+        };
+        let o = Options {
+            range: DEFAULT_RANGE,
+            max_part: 4000,
+            jobs: 1,
+            crates: PathBuf::new(),
+            sha256: String::new(),
+            setjmp: None,
+            longjmp: None,
+        };
+        let dir = std::env::temp_dir().join(format!("xenon-untranslated-{}", std::process::id()));
+        let st = write(&img, &a, &dir, &o).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(st.untranslated, BTreeMap::from([(UNKNOWN, (2, BASE + 4))]));
     }
 
     #[test]
