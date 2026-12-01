@@ -8,7 +8,6 @@
 //! helmets = 4              # motorbike helmet looks the player's model has
 //! accent = [240, 160, 0]   # the menu's own colour: red, green, blue
 //! waypoint_sprite = 1      # the sprite number of the map's waypoint marker
-//! explosive_bullets_pack = 1  # the add-on pack whose bullets may explode
 //! [[colours]]              # in the order of the game's colour numbers
 //! name = "black"
 //! rgb = [0, 0, 0]          # shown as a swatch beside the name
@@ -39,7 +38,8 @@
 //! A build from before `game_cheats` refuses a `cheats.toml` that lists
 //! them, as it does any key it does not know, and runs without the menu.
 //! Where such a build shares the mod folder, list them in the packs' files
-//! only: it never reads those.
+//! only: it never reads those. The other way round, `explosive_bullets_pack`,
+//! which older builds needed, is still accepted and ignored.
 
 use serde::Deserialize;
 
@@ -84,9 +84,6 @@ pub struct Config {
     /// The sprite number of the map marker the player sets as a waypoint;
     /// none: no teleport row.
     pub waypoint_sprite: Option<u32>,
-    /// The add-on pack whose bullets the game lets explode; none: no
-    /// explosive bullets row.
-    pub explosive_bullets_pack: Option<u32>,
     pub vehicles: Vec<Model>,
     /// Looks the player can take; none: no model row.
     pub models: Vec<Model>,
@@ -150,7 +147,9 @@ struct File {
     helmets: u32,
     accent: Option<[u8; 3]>,
     waypoint_sprite: Option<u32>,
-    explosive_bullets_pack: Option<u32>,
+    /// Older files have it: refusing it would lose the whole file.
+    #[serde(default, rename = "explosive_bullets_pack")]
+    _explosive_bullets_pack: serde::de::IgnoredAny,
     #[serde(default)]
     vehicles: Vec<Model>,
     #[serde(default)]
@@ -231,7 +230,6 @@ pub fn parse(text: &str, warn: &mut Vec<String>) -> Config {
     } else {
         out.waypoint_sprite = file.waypoint_sprite;
     }
-    out.explosive_bullets_pack = file.explosive_bullets_pack;
     out.vehicles = checked_models(file.vehicles, "vehicle", warn);
     out.models = checked_models(file.models, "model", warn);
     for w in file.weapons {
@@ -387,10 +385,10 @@ mod tests {
             (c.colours.len(), c.vehicles.len(), c.weapons.len()),
             (1, 1, 1)
         );
-        assert_eq!(
-            (c.waypoint_sprite, c.explosive_bullets_pack),
-            (Some(1), Some(1))
-        );
+        assert_eq!(c.waypoint_sprite, Some(1));
+        // A key older menus read is taken, and changes nothing.
+        let old = parsed(&format!("{example}explosive_bullets_pack = 2\n"));
+        assert_eq!(old, (c.clone(), Vec::new()));
         assert_eq!(
             c.models, c.vehicles,
             "the same name and model in the example"
@@ -487,15 +485,7 @@ mod tests {
         let colours = "colours = [{ name = \"c\", rgb = [1, 2, 3] }]";
         let accent = "accent = [1, 2, 3]";
         let sprite = "waypoint_sprite = 1";
-        let bullets = "explosive_bullets_pack = 1";
-        for other in [
-            "helmets = 1",
-            "text_key = \"K\"",
-            accent,
-            colours,
-            sprite,
-            bullets,
-        ] {
+        for other in ["helmets = 1", "text_key = \"K\"", accent, colours, sprite] {
             assert!(parsed(other).0.has_other_keys(), "{other}");
         }
         assert!(!Config::default().has_other_keys());

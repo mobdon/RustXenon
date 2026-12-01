@@ -156,10 +156,10 @@ and may set the menu's own colour (`accent`)
 (its format is at the top of `crates/host/src/cheats/config.rs`); the file is the
 player's own and stays out of git. It may also list built-in cheats of the
 game itself (`game_cheats`), each a row on the Weapons tab, and models the
-player can take (`models`). Two rows show only when the file gives the
-game's number for them: the teleport needs the sprite number of the map's
-waypoint marker (`waypoint_sprite`), and explosive bullets the add-on pack
-whose bullets the game lets explode (`explosive_bullets_pack`). For a game with
+player can take (`models`). The teleport row shows only when the file
+gives the sprite number of the map's waypoint marker (`waypoint_sprite`).
+Explosive bullets makes each shot of the player's guns explode where it
+stops, in the base game and every add-on pack. For a game with
 add-on packs, a file `cheats-pack<n>.toml` beside it adds its vehicles, models,
 weapon sets and game cheats while the game runs pack `n`, so each pack offers
 what only it has. The menu is off whenever the game is not offline.
