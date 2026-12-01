@@ -1844,9 +1844,10 @@ fn scaled_buffers(d: &Drawer) -> u32 {
 }
 
 /// Two resolves of different sizes into the same surface each frame (as a
-/// shadow map resolved as depth and then as colour) drop each other's
-/// scaled copy; the dropped buffers serve the next frame's copies instead
-/// of new ones being made every frame.
+/// shadow map resolved as depth and then as colour): the smaller one lies
+/// inside the larger one's scaled copy and is rewritten there, and the next
+/// frame's copies reuse that buffer instead of new ones being made every
+/// frame.
 #[test]
 fn scaled_copies_reuse_dropped_buffers() {
     let Some(mut d) = drawer() else { return };
@@ -1865,5 +1866,5 @@ fn scaled_copies_reuse_dropped_buffers() {
     }
     let made = scaled_buffers(&d);
     assert_eq!(made, first, "scale {}: {}", d.scale(), d.memory_line());
-    assert_eq!(made, if d.scale() > 1 { 2 } else { 0 });
+    assert_eq!(made, if d.scale() > 1 { 1 } else { 0 });
 }
