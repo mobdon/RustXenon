@@ -39,6 +39,11 @@ const XNKEY_BYTES: u32 = 16;
 /// the only kind a console makes itself (online keys come from the service).
 const XNKID_KIND_MASK: u8 = 0xF0;
 
+/// The allocation-trace name of lookup result blocks. They live in the
+/// kernel pool, where the console's network stack keeps them, and the title
+/// gives each back with a release call.
+const XNET_RESULT: &str = "pool (XNet result)";
+
 /// `XNDNS`: status, address count, eight addresses.
 const XNDNS_BYTES: u32 = 0x28;
 /// `XNQOS`: entry count, entries pending, one `XNQOSINFO` (flags first).
@@ -371,16 +376,20 @@ pub fn net_x_net_qos_service_lookup(rt: &Runtime, c: &mut Context) {
     if out == 0 {
         return ret(c, WSAEFAULT);
     }
-    let a = result_block(rt, c, XNQOS_BYTES);
+    let a = super::memory::pool_take(rt, c, XNQOS_BYTES, XNET_RESULT);
     // One service, none pending, its probe finished without reaching it.
     rt.mem.write_u32(a, 1);
     rt.mem.write_u8(a + XNQOS_INFO, XNQOSINFO_COMPLETE);
     finish_lookup(rt, c, ev, out, a);
 }
-/// (caller, result): gives back a service lookup's result block.
+/// (caller, result): gives back a service lookup's result block; null is
+/// nothing to give back.
 pub fn net_x_net_qos_release(rt: &Runtime, c: &mut Context) {
     let a = arg(rt, c, 1);
-    release_block(c, a);
+    if a != 0 {
+        super::memory::pool_give(c, a, XNET_RESULT);
+    }
+    ret(c, 0);
 }
 /// (caller, host name, event, result out). A lookup finishes at once and
 /// fails: its result block says so, and its event is set, so a title that
@@ -391,23 +400,15 @@ pub fn net_x_net_dns_lookup(rt: &Runtime, c: &mut Context) {
     if out == 0 {
         return ret(c, WSAEFAULT);
     }
-    let a = result_block(rt, c, XNDNS_BYTES);
+    let a = super::memory::pool_take(rt, c, XNDNS_BYTES, XNET_RESULT);
     // The status: the mode's error, with no addresses.
     rt.mem.write_u32(a, now().error);
     finish_lookup(rt, c, ev, out, a);
 }
-/// (caller, result): gives back a host-name lookup's result block.
+/// (caller, result): gives back a host-name lookup's result block, the
+/// same way as a service lookup's.
 pub fn net_x_net_dns_release(rt: &Runtime, c: &mut Context) {
-    let a = arg(rt, c, 1);
-    release_block(c, a);
-}
-
-/// A zeroed lookup result block in the kernel pool, where the console's
-/// network stack keeps them; the title gives it back with a release call.
-fn result_block(rt: &Runtime, c: &Context, size: u32) -> u32 {
-    let a = k().pool_alloc(rt, size);
-    super::memory::note(c, "allocate", "pool (XNet result)", a, size, true);
-    a
+    net_x_net_qos_release(rt, c);
 }
 
 /// Hands a finished lookup's result to the title and sets its event.
@@ -415,21 +416,6 @@ fn finish_lookup(rt: &Runtime, c: &mut Context, ev: u32, out: u32, block: u32) {
     rt.mem.write_u32(out, block);
     if ev != 0 {
         objects::set_event(rt, c, ev);
-    }
-    ret(c, 0);
-}
-
-fn release_block(c: &mut Context, a: u32) {
-    if a != 0 {
-        let n = k().pool.lock().unwrap().free(a);
-        super::memory::note(
-            c,
-            "free",
-            "pool (XNet result)",
-            a,
-            n.unwrap_or(0),
-            n.is_some(),
-        );
     }
     ret(c, 0);
 }

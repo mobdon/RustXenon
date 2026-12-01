@@ -190,9 +190,23 @@ pub fn ex_allocate_pool_type_with_tag(rt: &Runtime, c: &mut Context) {
 }
 
 pub fn ex_free_pool(rt: &Runtime, c: &mut Context) {
-    let a = arg(rt, c, 0);
+    pool_give(c, arg(rt, c, 0), "pool");
+}
+
+/// A zeroed pool block handed to the title, noted under `heap` so the
+/// allocation trace says which call took it; panics when the pool is
+/// exhausted.
+pub(super) fn pool_take(rt: &Runtime, c: &Context, size: u32, heap: &str) -> u32 {
+    let a = k().pool_alloc(rt, size);
+    note(c, "allocate", heap, a, size, true);
+    a
+}
+
+/// Gives a title's pool block back, noted under `heap`; a block the pool
+/// never handed out is reported as an odd free.
+pub(super) fn pool_give(c: &Context, a: u32, heap: &str) {
     let n = k().pool.lock().unwrap().free(a);
-    note(c, "free", "pool", a, n.unwrap_or(0), n.is_some());
+    note(c, "free", heap, a, n.unwrap_or(0), n.is_some());
 }
 
 /// A physical allocation for the host's own use (zeroed); panics when
