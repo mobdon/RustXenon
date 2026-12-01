@@ -392,7 +392,8 @@ destinations, and MSAA sample selection; the `ConstantOne` copy command;
 MSAA; `16_16` and `16_16_16_16` targets on hosts without renderable 16-bit
 snorm, and blending into them on hosts that cannot blend it; blending into `32_FLOAT` and `32_32_FLOAT`; clamping a 7e3 target's blend result to its range; render
 targets 1 to 3; EDRAM aliasing between targets that overlap in EDRAM other
-than an `8_8_8_8` colour and a depth target at one base and pitch (transferred
+than an `8_8_8_8` colour and a depth target at one base and pitch, or a
+`2_10_10_10` and a 7e3 colour target (transferred
 like Xenia's ownership transfers; the rest is reported) and than a resolve's
 colour clear, which also clears colour targets of other formats on its words;
 the

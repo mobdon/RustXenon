@@ -251,6 +251,46 @@ fn older_target_is_not_transferred() {
     assert_eq!(word_at(&mem, DEST3, 5, 5), 0x1234_5678);
 }
 
+/// A 7e3 colour target's words read through a 2_10_10_10 target at its
+/// base and pitch: games resolve drawn 7e3 colour as raw 2_10_10_10 bits
+/// and sample those as a 7e3 texture.
+#[test]
+fn float7e3_words_transfer_to_2_10_10_10() {
+    let Some(mut d) = drawer() else { return };
+    let mut mem = memory();
+    let mut s = Stream::default();
+    let c = [0; 4];
+    mem.write_words(
+        VERTS,
+        &color_verts(&[(0.0, 0.0, 0.0, c), (64.0, 0.0, 0.0, c), (0.0, 64.0, 0.0, c)]),
+    );
+    s.setup()
+        .regs(RB_COLOR_INFO, &[3 << 16])
+        .shader(false, &vs_color())
+        .shader(true, &ps_const())
+        .regs(
+            SHADER_CONSTANT_FLOAT + 256 * 4,
+            &[1.0, 0.5, 0.25, 1.0].map(f),
+        )
+        .regs(RB_DEPTHCONTROL, &[0])
+        .vertex_fetch(0, VERTS, 12)
+        .draw_auto(PRIM_RECT_LIST, 3)
+        .regs(RB_COLOR_INFO, &[2 << 16]);
+    s.resolve_with(
+        &mut mem,
+        (W, H),
+        COPY_RAW,
+        (DEST, W | (H << 16), dest_info(7, 0, false)),
+        [0; 3],
+    );
+    let report = run(&mut d, &s, &mut mem);
+    assert_eq!((report.draws, report.resolves), (1, 1), "{report:?}");
+    assert!(report.warnings.is_empty(), "{report:?}");
+    // 7e3 1.0, 0.5 and 0.25 are 0x180, 0x100 and 0x80; alpha 1.0 is 3.
+    let word = 0x180 | (0x100 << 10) | (0x80 << 20) | (3 << 30);
+    assert_eq!(word_at(&mem, DEST, 5, 5), word);
+}
+
 /// Aliasing that is not transferred is reported: a depth target at tile 2
 /// inside the colour target's tiles (another base), and a k_32_FLOAT
 /// colour target at the depth target's base.

@@ -57,7 +57,10 @@
 //! the depth clear and the depth resolve) by the fullscreen passes of
 //! `transfer.wgsl`, each destination pixel reading the source pixel of its
 //! first sample, in the other 40-sample half of its tile between colour and
-//! depth (Xenos stores depth tiles with their halves swapped). Depth
+//! depth (Xenos stores depth tiles with their halves swapped). Between
+//! `k_2_10_10_10` and its 7e3 form the word is `r | g << 10 | b << 20 |
+//! a << 30`, 10-bit unorm or 7e3 per channel, so 7e3 colour resolved as
+//! raw 2_10_10_10 keeps its bits. Depth
 //! destinations take `frag_depth`, then, without
 //! shader stencil export, the stencil one bit per pass as Xenia does.
 //! A resolve's colour clear also clears the colour targets of other
@@ -1628,13 +1631,19 @@ fn edram_range(k: RenderTargetKey, rows: u32, msaa: u32) -> (u32, u32) {
 }
 
 /// Whether the EDRAM word of a target of format `a` can be transferred to
-/// one of format `b`: between k_8_8_8_8 colour, kD24S8 and kD24FS8.
-// shortcut: colour formats other than k_8_8_8_8 (k_32_FLOAT, 2_10_10_10,
-// ...) are not transferred, only reported; add their word conversions to
-// transfer.wgsl when a capture aliases them.
+/// one of format `b`: between k_8_8_8_8 colour, kD24S8 and kD24FS8, and
+/// between k_2_10_10_10 and k_2_10_10_10_FLOAT.
+// shortcut: other colour formats (k_32_FLOAT, 16_16, ...) are not
+// transferred, only reported; add their word conversions to transfer.wgsl
+// when a capture aliases them.
 fn transferable(a: TargetFormat, b: TargetFormat) -> bool {
     let word = |f: TargetFormat| f == TargetFormat::Rgba8 || f.is_depth();
-    word(a) && word(b)
+    // 2_10_10_10 and its 7e3 float form: one 10:10:10:2 word, which games
+    // reinterpret in place (draw 7e3, resolve the raw bits as 2_10_10_10).
+    // shortcut: only between the two formats, not 7e3 to 7e3 at another
+    // pitch or sample count; widen when a capture needs that resample.
+    let ten = |f: TargetFormat| matches!(f, TargetFormat::Rgb10a2 | TargetFormat::Float7e3);
+    (word(a) && word(b)) || (ten(a) && ten(b) && a != b)
 }
 
 /// Whether colour targets `a` and `b`, each with its msaa_samples, are one
@@ -6738,10 +6747,10 @@ impl Drawer {
             if k.base_tiles == key.base_tiles && (k.pitch == key.pitch || same_tiles) {
                 // shortcut: colour targets of different formats at one base
                 // and pitch keep their own pixels, silently, but for resolve
-                // clears (`shares_words`); transfer them too if a capture
-                // reinterprets drawn colour in place.
+                // clears (`shares_words`) and `transferable` pairs; transfer
+                // others too if a capture reinterprets drawn colour in place.
                 let with_depth = k.format.is_depth() || key.format.is_depth();
-                if k.pitch == key.pitch && !with_depth {
+                if k.pitch == key.pitch && !with_depth && !transferable(k.format, key.format) {
                     continue;
                 }
                 // A transfer leaves both with one stamp: the one at the
@@ -6957,6 +6966,14 @@ impl Drawer {
             ("transfer_20e4", if float20e4 { 1.0 } else { 0.0 }),
             ("transfer_bit", f64::from(bit)),
         ];
+        // transfer.wgsl's word layouts; Rgba16Float only hosts 7e3 here
+        // (`transferable`).
+        let word = |f: wgpu::TextureFormat| match f {
+            wgpu::TextureFormat::Rgb10a2Unorm => 1.0,
+            wgpu::TextureFormat::Rgba16Float => 2.0,
+            _ => 0.0,
+        };
+        let color_constants = [("src_word", word(src)), ("dst_word", word(dst))];
         // The depth pass replaces the whole stencil with the reference 0;
         // bit pass i replaces only bit i, with the reference 0xFF.
         let face = wgpu::StencilFaceState {
@@ -7005,7 +7022,11 @@ impl Drawer {
                     module,
                     entry_point: Some(&entry),
                     compilation_options: wgpu::PipelineCompilationOptions {
-                        constants: if to_depth { &constants } else { &[] },
+                        constants: if to_depth {
+                            &constants
+                        } else {
+                            &color_constants
+                        },
                         ..Default::default()
                     },
                     targets: if to_depth { &[] } else { &color_target },
