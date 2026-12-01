@@ -467,12 +467,9 @@ fn texel_8888(id: vec2<u32>) -> u32 {
     var w = swap_endian(guest[dp.offset + (tiled(x, y, dp.pitch) >> 2u)], dp.endian);
     if dp.mode == 1u {
         // k_2_10_10_10 (a front buffer or a texture) to 8 bits a channel,
-        // rounded as xenon_texture::convert::to_rgba8. In integers: c * 255
-        // / 1023 is never a half, so + 511 rounds it exactly, where
-        // pack4x8unorm of a float division came out wrong on lavapipe 26.
-        let c = vec3<u32>(w & 0x3FFu, (w >> 10u) & 0x3FFu, (w >> 20u) & 0x3FFu);
-        let b = (c * 255u + vec3<u32>(511u)) / 1023u;
-        w = b.x | (b.y << 8u) | (b.z << 16u) | (((w >> 30u) * 85u) << 24u);
+        // rounded as xenon_texture::convert::to_rgba8.
+        let c = vec4<u32>(w & 0x3FFu, (w >> 10u) & 0x3FFu, (w >> 20u) & 0x3FFu, w >> 30u);
+        w = pack4x8unorm(vec4<f32>(c) / vec4<f32>(1023.0, 1023.0, 1023.0, 3.0));
     }
     var out = 0u;
     for (var i = 0u; i < 4u; i++) {
