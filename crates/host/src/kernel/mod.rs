@@ -205,21 +205,56 @@ impl Kernel {
         a
     }
 
+    /// Use of the three heaps, for the run log. A heap whose lock stays
+    /// taken reads "busy" (see [`lock_briefly`]).
     pub fn usage_line(&self) -> String {
-        let mb = |h: &Mutex<Heap>| {
-            let (u, p, t) = h.lock().unwrap().usage();
-            format!(
-                "{} {}/{} MB (peak {})",
-                h.lock().unwrap().name,
-                u >> 20,
-                t >> 20,
-                p >> 20
-            )
+        // Named here, not from the heap, so a busy one is named too.
+        let used = |name: &str, h: &Mutex<Heap>, shift: u32, unit: &str| match lock_briefly(h) {
+            Some(h) => {
+                let (u, p, t) = h.usage();
+                format!(
+                    "{name} {}/{} {unit} (peak {})",
+                    u >> shift,
+                    t >> shift,
+                    p >> shift
+                )
+            }
+            None => format!("{name} busy"),
         };
         // The pool is small and leaks there are small, so it is in KB.
-        let (u, p, t) = self.pool.lock().unwrap().usage();
-        let pool = format!("pool {}/{} KB (peak {})", u >> 10, t >> 10, p >> 10);
-        format!("{}, {}, {pool}", mb(&self.virt), mb(&self.phys))
+        format!(
+            "{}, {}, {}",
+            used(VIRT_NAME, &self.virt, 20, "MB"),
+            used(PHYS_NAME, &self.phys, 20, "MB"),
+            used(POOL_NAME, &self.pool, 10, "KB")
+        )
+    }
+}
+
+/// How long a report line waits for a lock before it calls it busy. The
+/// kernel and the mixer hold their locks for well under a millisecond, but
+/// the audio decoder holds its contexts for a whole decode round, FFmpeg
+/// included, so those can read busy in a healthy run.
+const REPORT_LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// How often [`lock_briefly`] tries the lock again within
+/// [`REPORT_LOCK_WAIT`].
+const REPORT_LOCK_RETRY: std::time::Duration = std::time::Duration::from_millis(1);
+
+/// `m` locked, or `None` when it stays taken for [`REPORT_LOCK_WAIT`]. For
+/// report lines: a thread that stops runs the stop report from the panic
+/// hook, before unwinding frees its locks, so a plain `lock` of one it holds
+/// would never return. A poisoned lock is still read.
+pub fn lock_briefly<T>(m: &Mutex<T>) -> Option<std::sync::MutexGuard<'_, T>> {
+    use std::sync::TryLockError;
+    let until = std::time::Instant::now() + REPORT_LOCK_WAIT;
+    loop {
+        match m.try_lock() {
+            Ok(g) => return Some(g),
+            Err(TryLockError::Poisoned(e)) => return Some(e.into_inner()),
+            Err(TryLockError::WouldBlock) if std::time::Instant::now() >= until => return None,
+            Err(TryLockError::WouldBlock) => std::thread::sleep(REPORT_LOCK_RETRY),
+        }
     }
 }
 
@@ -306,6 +341,10 @@ const PAGE: u32 = 0x1000;
 const POOL: (u32, u32) = (0x0010_0000, 0x3F00_0000);
 const VIRT: (u32, u32) = (0x4000_0000, 0x7F00_0000);
 const PHYS: (u32, u32) = (0xA000_0000, 0xC000_0000);
+/// The heaps' names, for the run log.
+const POOL_NAME: &str = "pool";
+const VIRT_NAME: &str = "virtual";
+const PHYS_NAME: &str = "physical";
 
 /// XboxHardwareInfo: 32-bit flags at +0, the processor count (a byte) at
 /// +4, then reserved and boot loader fields.
@@ -331,7 +370,7 @@ pub fn install(rt: &mut Runtime, s: &Setup) {
     // Audio decoder (XMA) registers, which the title reads directly
     // (first seen in a --guard-memory run); plain memory, as unguarded.
     xenon_rt::guard::commit(audio::REGISTERS, audio::REGISTER_BYTES);
-    let mut pool = Heap::new("pool", POOL.0, POOL.1, 0x10);
+    let mut pool = Heap::new(POOL_NAME, POOL.0, POOL.1, 0x10);
     let mut alloc = |size: u32| pool.alloc(size, 16).unwrap().0;
 
     // The header, as the loader leaves it in memory.
@@ -435,8 +474,8 @@ pub fn install(rt: &mut Runtime, s: &Setup) {
         game_dir: s.game_dir.clone(),
         data_dir: s.data_dir.clone(),
         pool: Mutex::new(pool),
-        virt: Mutex::new(Heap::new("virtual", VIRT.0, VIRT.1, 0x1_0000)),
-        phys: Mutex::new(Heap::new("physical", PHYS.0, PHYS.1, 0x1000)),
+        virt: Mutex::new(Heap::new(VIRT_NAME, VIRT.0, VIRT.1, 0x1_0000)),
+        phys: Mutex::new(Heap::new(PHYS_NAME, PHYS.0, PHYS.1, 0x1000)),
         handles: Mutex::new(HashMap::new()),
         next_handle: AtomicU32::new(0x1000),
         xex_header,
@@ -511,4 +550,31 @@ pub fn call_report() -> Vec<(String, u64)> {
         .collect();
     v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A held lock is given up after the wait; a poisoned one is still read.
+    #[test]
+    fn lock_briefly_gives_up_on_a_held_lock_and_reads_a_poisoned_one() {
+        let m = std::sync::Arc::new(Mutex::new(5));
+        let held = m.lock().unwrap();
+        let t = std::time::Instant::now();
+        assert!(lock_briefly(&m).is_none());
+        assert!(t.elapsed() >= REPORT_LOCK_WAIT);
+        drop(held);
+        assert_eq!(lock_briefly(&m).map(|g| *g), Some(5));
+        let m2 = m.clone();
+        // resume_unwind skips the panic hook, whose backtrace (with
+        // RUST_BACKTRACE set) would upset the Rust heap test running beside.
+        let _ = std::thread::spawn(move || {
+            let _g = m2.lock().unwrap();
+            std::panic::resume_unwind(Box::new("poisons the lock"));
+        })
+        .join();
+        assert!(m.is_poisoned());
+        assert_eq!(lock_briefly(&m).map(|g| *g), Some(5));
+    }
 }

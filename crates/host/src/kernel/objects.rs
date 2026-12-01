@@ -613,6 +613,8 @@ pub fn interlocked_pop_entry_slist(rt: &Runtime, c: &mut Context) {
 // ---- spin locks and interrupt levels -----------------------------------------
 
 /// Spin locks are a guest word holding the owner (its control region).
+/// Waiting for a lock this control region already holds would spin for
+/// ever, so that stops instead.
 fn spin(rt: &Runtime, c: &Context, a: u32, once: bool) -> bool {
     let me = c.r[13] as u32;
     loop {
@@ -622,6 +624,14 @@ fn spin(rt: &Runtime, c: &Context, a: u32, once: bool) -> bool {
         if once {
             return false;
         }
+        // A DPC runs at insert time on its inserter's control region (see
+        // ke_insert_queue_dpc), the likely way to get here.
+        assert!(
+            rt.mem.read_u32(a) != me,
+            "spin lock {a:#010x} taken again by the thread holding it (control region \
+             {me:#010x}), which would spin for ever; a DPC routine run at insert time \
+             takes a lock its inserter holds?"
+        );
         std::hint::spin_loop();
         std::thread::yield_now();
     }

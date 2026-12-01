@@ -20,10 +20,14 @@ use crate::{Context, GuestMemory};
 /// A recompiled (or hand-written override) guest function.
 pub type GuestFn = fn(&Runtime, &mut Context);
 
-/// Host stack for each guest thread. Recompiled code nests host calls as
-/// deep as the guest does, with larger frames; the guest's own stack lives
-/// in guest memory.
-const THREAD_STACK: usize = 16 << 20;
+/// Host stack for each guest thread, and for each host thread that runs
+/// guest callbacks. Recompiled code nests host calls as deep as the guest
+/// does, with larger frames; the guest's own stack lives in guest memory.
+pub const THREAD_STACK: usize = 16 << 20;
+
+/// Name of a guest thread's host thread, before its thread id: what a
+/// report reads to tell guest threads from the host's own.
+pub const GUEST_THREAD_PREFIX: &str = "guest-";
 
 /// Largest flat call table, in slots (8 bytes each): 128 MB of host memory,
 /// 64 MB of guest code. A larger span keeps the hash maps only.
@@ -206,16 +210,24 @@ impl Runtime {
     /// for imports ([`Runtime::trace_imports`]).
     #[inline(never)]
     fn call_fast(&self, ctx: &mut Context, addr: u32) {
-        if let (Some(trace), Some((lo, hi))) = (self.trace, self.trace_imports) {
-            if addr.wrapping_sub(lo) <= hi.wrapping_sub(lo) {
+        if let Some(trace) = self.trace {
+            if self.is_traced_import(addr) {
                 trace(ctx, addr);
             }
         }
         thread::checkpoint(ctx);
         let Some(f) = self.lookup(addr) else {
-            missing(addr)
+            self.missing(ctx, addr, self.is_traced_import(addr))
         };
         f(self, ctx);
+    }
+
+    /// Whether [`Runtime::call_fast`] traces a call to `addr`: one into the
+    /// [`Runtime::trace_imports`] range (when `trace` is set).
+    #[inline]
+    fn is_traced_import(&self, addr: u32) -> bool {
+        self.trace_imports
+            .is_some_and(|(lo, hi)| addr.wrapping_sub(lo) <= hi.wrapping_sub(lo))
     }
 
     /// [`Runtime::call`] with the budget, `trace` and `after` checks.
@@ -229,7 +241,7 @@ impl Runtime {
         }
         thread::checkpoint(ctx);
         let Some(f) = self.lookup(addr) else {
-            missing(addr)
+            self.missing(ctx, addr, true)
         };
         f(self, ctx);
         if let Some(after) = self.after {
@@ -251,7 +263,7 @@ impl Runtime {
         let t = Arc::new(GuestThread::new(id, suspended as u32));
         let t2 = t.clone();
         let handle = std::thread::Builder::new()
-            .name(format!("guest-{id}"))
+            .name(format!("{GUEST_THREAD_PREFIX}{id}"))
             .stack_size(THREAD_STACK)
             .spawn(move || {
                 let _exit = thread::enter(t2.clone());
@@ -347,6 +359,54 @@ impl Runtime {
         panic!("untranslated instruction {word:#010x} at {pc:#010x}");
     }
 
+    /// Stops at a call or jump to `addr` where no function is registered,
+    /// naming the target, where it lies and the link register. The trace
+    /// hook sees the call first unless it already has (`traced`), so a stop
+    /// report built from the hook's records describes this call, not the
+    /// thread's last import.
+    #[cold]
+    #[inline(never)]
+    fn missing(&self, ctx: &mut Context, addr: u32, traced: bool) -> ! {
+        if let (false, Some(trace)) = (traced, self.trace) {
+            trace(ctx, addr);
+        }
+        // A branch past a function's known blocks lands here as well as a
+        // call, so the link register is the call site only for bl and bctrl.
+        panic!(
+            "no guest function at {addr:#010x}{}; {}; lr {:#010x} (just past the call \
+             for bl or bctrl; after a tail jump, where the jumping function returns to)",
+            wild_hint(addr),
+            self.whereabouts(addr),
+            ctx.lr as u32
+        )
+    }
+
+    /// Where `addr`, a target with no function, lies against the registered
+    /// function starts. The runtime keeps starts, not sizes, so an address
+    /// past a start may be inside that function or in a gap after it.
+    fn whereabouts(&self, addr: u32) -> String {
+        if addr & 3 != 0 {
+            return "not word aligned, so not code: a corrupted pointer".into();
+        }
+        let starts = self.functions.keys().copied();
+        let (Some(lo), Some(hi)) = (starts.clone().min(), starts.clone().max()) else {
+            return "no recompiled functions".into();
+        };
+        if !(lo..=hi).contains(&addr) {
+            return format!(
+                "outside the recompiled function starts {lo:#010x}..={hi:#010x}: \
+                 a corrupted pointer, or code that was not recompiled"
+            );
+        }
+        let start = starts.filter(|&a| a <= addr).max().unwrap_or(lo);
+        format!(
+            "{:#x} bytes past the function start {start:#010x}: if this is code, a start \
+             analysis missed (add it to [functions] extra in hooks.toml), else a corrupted \
+             pointer",
+            addr - start
+        )
+    }
+
     /// Time base (`mftb`), ticking at the console's 49.875 MHz.
     pub fn timebase(&self) -> u64 {
         use std::time::Instant;
@@ -354,12 +414,6 @@ impl Runtime {
         let t = START.get_or_init(Instant::now).elapsed();
         (t.as_nanos() * 49_875 / 1_000_000) as u64
     }
-}
-
-#[cold]
-#[inline(never)]
-fn missing(addr: u32) -> ! {
-    panic!("no guest function at {addr:#010x}{}", wild_hint(addr))
 }
 
 #[cold]
@@ -488,6 +542,72 @@ mod tests {
     fn missing_function_reports_address() {
         let rt = Runtime::new(GuestMemory::new(16));
         rt.call(&mut Context::new(), 0x8200_1000);
+    }
+
+    /// The text a call to `addr` stops with.
+    fn stop_message(rt: &Runtime, c: &mut Context, addr: u32) -> String {
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rt.call(c, addr)));
+        *r.unwrap_err().downcast::<String>().unwrap()
+    }
+
+    /// A missing target names the link register and where it lies against
+    /// the function starts: past one, outside them all, or not code at all.
+    #[test]
+    fn missing_function_names_the_link_register_and_where_it_lies() {
+        let mut rt = Runtime::new(GuestMemory::new(16));
+        rt.register(0x8200_0000, add_one);
+        rt.register(0x8200_0100, add_one);
+        let rt = rt.share();
+        let mut c = Context::new();
+        c.lr = 0x8200_0044;
+        let past = stop_message(&rt, &mut c, 0x8200_0010);
+        assert!(
+            past.starts_with(
+                "no guest function at 0x82000010; 0x10 bytes past the function start 0x82000000"
+            ),
+            "{past}"
+        );
+        assert!(past.contains("[functions] extra"), "{past}");
+        assert!(past.contains("lr 0x82000044"), "{past}");
+        // Below the first start and past the last one.
+        for addr in [0x4000_0000, 0x8200_0104] {
+            let outside = stop_message(&rt, &mut c, addr);
+            assert!(
+                outside.contains("outside the recompiled function starts 0x82000000..=0x82000100"),
+                "{outside}"
+            );
+        }
+        let odd = stop_message(&rt, &mut c, 0x8200_0002);
+        assert!(odd.contains("not word aligned"), "{odd}");
+    }
+
+    /// The trace hook sees a missing target exactly once on either call
+    /// path, so a stop report describes the failing call.
+    #[test]
+    fn missing_function_is_traced_once() {
+        fn count(c: &mut Context, addr: u32) {
+            c.r[30] += 1;
+            c.r[31] = addr as u64;
+        }
+        let mut fast = Runtime::new(GuestMemory::new(16));
+        fast.register(0x8200_0000, add_one);
+        fast.trace = Some(count);
+        fast.trace_imports = Some((0x9000_0000, 0x9000_0100));
+        let fast = fast.share();
+        // Game code (traced only by the stop) and the import range (traced
+        // on the way in).
+        for addr in [0x8200_0010, 0x9000_0010] {
+            let mut c = Context::new();
+            stop_message(&fast, &mut c, addr);
+            assert_eq!((c.r[30], c.r[31]), (1, addr as u64), "{addr:#x}");
+        }
+        // The checked path (unshared here) traces every call on the way in.
+        let mut checked = Runtime::new(GuestMemory::new(16));
+        checked.register(0x8200_0000, add_one);
+        checked.trace = Some(count);
+        let mut c = Context::new();
+        stop_message(&checked, &mut c, 0x8200_0010);
+        assert_eq!((c.r[30], c.r[31]), (1, 0x8200_0010));
     }
 
     #[test]

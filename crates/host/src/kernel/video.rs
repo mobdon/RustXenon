@@ -345,6 +345,12 @@ fn start_display_vsync(
     rx
 }
 
+/// Names of the host threads that run the title's graphics interrupt
+/// callback, for the command processor and for the vertical blank: the
+/// thread report reads them to say what each thread runs.
+pub const GPU_THREAD: &str = "gpu";
+pub const VBLANK_THREAD: &str = "vblank";
+
 /// Raises the vertical blank at 60 Hz on a thread of its own, so it comes
 /// on time while the command processor waits on the drawer or runs a long
 /// span: raised from the processor's loop, it could come late and then
@@ -361,7 +367,9 @@ fn start_vblank(rt: std::sync::Arc<Runtime>, irq: std::sync::Arc<Mutex<Context>>
     let window = (super::input::WINDOW.get().cloned())
         .filter(|_| std::env::var("XENON_VBLANK").as_deref() != Ok("timer"));
     let spawned = std::thread::Builder::new()
-        .name("vblank".into())
+        .name(VBLANK_THREAD.into())
+        // It runs the title's interrupt callback (and DPCs it inserts).
+        .stack_size(xenon_rt::runtime::THREAD_STACK)
         .spawn(move || {
             use std::sync::mpsc::RecvTimeoutError;
             let mut display = window.clone().map(start_display_vsync);
@@ -417,7 +425,9 @@ pub fn start(rt: std::sync::Arc<Runtime>) {
     use super::gpu::{gpu_to_cpu, Gpu, CP_RB_RPTR, CP_RB_WPTR, STATE};
     let _ = gpu_to_cpu;
     std::thread::Builder::new()
-        .name("gpu".into())
+        .name(GPU_THREAD.into())
+        // It runs the title's interrupt callback (and DPCs it inserts).
+        .stack_size(xenon_rt::runtime::THREAD_STACK)
         .spawn(move || {
             let (ctx, _) = super::threads::new_context(&rt, 64 << 10);
             let irq = std::sync::Arc::new(Mutex::new(ctx));

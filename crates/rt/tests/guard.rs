@@ -3,10 +3,22 @@
 
 use xenon_rt::{guard, GuestMemory};
 
+/// Not inlined, so the host backtrace taken in the hook can name it.
+#[inline(never)]
 fn wild_child() -> ! {
     let m = GuestMemory::new_guarded(1 << 32);
     guard::on_wild_access(|a| {
+        // As the host's stop does: captured in the fault handler, which on
+        // Linux runs on the thread's small signal stack, and named on a
+        // thread of its own.
+        let host_stack = std::backtrace::Backtrace::force_capture();
+        let named = std::thread::spawn(move || host_stack.to_string()).join();
+        let named = named.unwrap_or_default();
         eprintln!("wild guest access at {a:#010x}");
+        eprintln!(
+            "host stack names the faulting function: {}",
+            named.contains("wild_child")
+        );
         std::process::exit(3)
     });
     guard::commit(0x8200_0000, 0x1000);
@@ -55,5 +67,9 @@ fn guarded_memory_commits_on_demand_and_stops_on_wild_access() {
         .unwrap();
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("wild guest access at 0x12345678"), "{err}");
+    assert!(
+        err.contains("host stack names the faulting function: true"),
+        "{err}"
+    );
     assert_eq!(out.status.code(), Some(3), "{err}");
 }

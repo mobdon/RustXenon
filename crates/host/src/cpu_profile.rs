@@ -20,6 +20,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
+use xenon_rt::runtime::GUEST_THREAD_PREFIX;
 
 pub fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -66,7 +67,7 @@ thread_local! {
     /// This thread's totals; none for host threads that are not guest threads.
     static MINE: Option<Arc<Totals>> = {
         let name = std::thread::current().name().unwrap_or("?").to_string();
-        name.starts_with("guest-").then(|| {
+        name.starts_with(GUEST_THREAD_PREFIX).then(|| {
             let t = Arc::new(Totals::default());
             t.seg.store(now(), Ordering::Relaxed);
             THREADS.lock().unwrap().push((name, t.clone()));
