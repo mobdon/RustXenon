@@ -630,6 +630,17 @@ fn startup_notifications_then_none() {
     let rt = &e.rt;
     let mut c = ctx(0x2_3000);
     let h = call(rt, &mut c, xam::xam_notify_create_listener, &[1, 1]);
+    // The listener is waitable: set while anything is queued.
+    rt.mem.write_u64(0xC010, 0); // a zero timeout
+    let poll = |c: &mut Context, h| {
+        call(
+            rt,
+            c,
+            objects::nt_wait_for_single_object_ex,
+            &[h, 1, 0, 0xC010],
+        )
+    };
+    assert_eq!(poll(&mut c, h), 0);
     // Sign-in changed is waiting; asking for it by id takes it out of turn.
     assert_eq!(
         call(
@@ -646,6 +657,10 @@ fn startup_notifications_then_none() {
         n += 1;
     }
     assert_eq!(n, 7);
+    assert_eq!(poll(&mut c, h), STATUS_TIMEOUT, "drained: reset");
+    // Another area's listener starts empty, unset but still waitable.
+    let other = call(rt, &mut c, xam::xam_notify_create_listener, &[0x20, 1]);
+    assert_eq!(poll(&mut c, other), STATUS_TIMEOUT);
 }
 
 #[test]
