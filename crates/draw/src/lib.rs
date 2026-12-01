@@ -8389,8 +8389,8 @@ impl Drawer {
         let (host, levels, on_gpu) =
             self.decode_levels(fetch, shape, bytes, base, base_len, &mips)?;
         let (width, height) = (levels[0].0, levels[0].1);
-        if width > self.max_dim || height > self.max_dim {
-            return Err(format!("texture {width}x{height}"));
+        if !fits_host(shape, width, height, &self.device.limits()) {
+            return Err(format!("texture {width}x{height}x{}", shape.1));
         }
         // GPU bytes, the levels left as zeros included (a layered texture
         // has its base alone: mip_fetches lays out only single-slice 2D
@@ -11055,13 +11055,35 @@ fn decode_level(
 /// mip level's.
 const PLANE: (wgpu::TextureDimension, u32) = (wgpu::TextureDimension::D2, 1);
 
+/// Whether a host texture of `shape` ([`host_shape`]) at `width` x
+/// `height` fits the device `limits`: a 3D one in each of its three
+/// dimensions (downlevel adapters allow as few as 256 texels), a 2D one in
+/// width, height and array layers.
+fn fits_host(
+    (dimension, layers): (wgpu::TextureDimension, u32),
+    width: u32,
+    height: u32,
+    limits: &wgpu::Limits,
+) -> bool {
+    match dimension {
+        wgpu::TextureDimension::D3 => {
+            width.max(height).max(layers) <= limits.max_texture_dimension_3d
+        }
+        _ => {
+            width.max(height) <= limits.max_texture_dimension_2d
+                && layers <= limits.max_texture_array_layers
+        }
+    }
+}
+
 /// The host texture a slot fetched as 3D or stacked (`volume`) or as 2D
 /// decodes `fetch` to: its dimension and depth or array layers. A 3D
 /// texture is 3D with its depth slices. A stacked texture is a 2D array of
 /// every slice for a 3D-or-stacked fetch; a 2D fetch reads only slice 0,
 /// so for it the texture is that slice alone ([`PLANE`]), as it was before
 /// 3D and stacked fetches were bound. Guest sizes (at most 2048 x 2048 x
-/// 1024, 64 slices) fit any WebGPU adapter's limits.
+/// 1024, 64 slices) fit a full WebGPU adapter's limits, not every downlevel
+/// one: [`fits_host`] checks before upload.
 // shortcut: a cube texture is face 0 alone, a 2D texture, as cube fetches
 // are not translated; upload all six faces as a cube once they are.
 fn host_shape(fetch: &xenon_texture::TextureFetch, volume: bool) -> (wgpu::TextureDimension, u32) {
@@ -11449,6 +11471,22 @@ fn host_texture_format(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deep_3d_textures_past_the_host_limit_do_not_fit() {
+        use wgpu::TextureDimension::{D2, D3};
+        let limits = wgpu::Limits::downlevel_defaults();
+        let d3 = limits.max_texture_dimension_3d;
+        assert!(fits_host((D3, d3), d3, d3, &limits));
+        // Depth alone over the 3D limit, though the 2D limit is far higher.
+        assert!(d3 < limits.max_texture_dimension_2d);
+        assert!(!fits_host((D3, d3 + 1), 64, 64, &limits));
+        assert!(!fits_host((D3, 4), d3 + 1, 64, &limits));
+        assert!(fits_host((D2, 1), d3 + 1, 64, &limits));
+        let layers = limits.max_texture_array_layers;
+        assert!(fits_host((D2, layers), 64, 64, &limits));
+        assert!(!fits_host((D2, layers + 1), 64, 64, &limits));
+    }
 
     #[test]
     fn utc_text_is_the_calendar_date() {
