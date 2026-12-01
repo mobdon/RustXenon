@@ -91,6 +91,77 @@ fn triangle_interpolates_vertex_colours() {
     assert_eq!(px(&img, W, 33, 63), CLEAR);
 }
 
+/// A vertex shader that exports no position is drawn as the translator
+/// leaves it (at position 0), and the report says so.
+#[test]
+fn vertex_shader_without_position_is_reported() {
+    let Some(mut d) = drawer() else { return };
+    let mut mem = memory();
+    let mut s = Stream::default();
+    // `ps_interp` as a vertex shader: interpolator 0 only, no oPos.
+    s.setup()
+        .shader(false, &ps_interp())
+        .shader(true, &ps_interp())
+        .draw_auto(PRIM_TRI_LIST, 3);
+    let report = run(&mut d, &s, &mut mem);
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("without a position export")),
+        "{report:?}"
+    );
+}
+
+/// A vertex shader's point size export (oPts) is dropped, and the report
+/// says so.
+#[test]
+fn vertex_point_size_export_is_reported() {
+    use xenon_shader::asm::*;
+    use xenon_shader::ucode::*;
+    let Some(mut d) = drawer() else { return };
+    let mut mem = memory();
+    let mut s = Stream::default();
+    // oPts (export 63), oPos and interpolator 0, all from r0.
+    let r0 = AluSrc::temp(0, SWZ_XYZW);
+    let vs = assemble(
+        &[exec(0, 3, true)],
+        &[export(63, r0), export(62, r0), export(0, r0)],
+    );
+    s.setup()
+        .shader(false, &vs)
+        .shader(true, &ps_interp())
+        .draw_auto(PRIM_TRI_LIST, 3);
+    let report = run(&mut d, &s, &mut mem);
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("point size / edge flag / kill-vertex export dropped")),
+        "{report:?}"
+    );
+}
+
+/// A resolve of an empty rectangle copies and clears nothing, and the
+/// report says so.
+#[test]
+fn empty_resolve_is_reported() {
+    let Some(mut d) = drawer() else { return };
+    let mut mem = memory();
+    let mut s = Stream::default();
+    s.setup()
+        .resolve(&mut mem, 0, H, false, Some((rgba(CLEAR), 0)));
+    let report = run(&mut d, &s, &mut mem);
+    assert_eq!(report.resolves, 0, "{report:?}");
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("empty rectangle")),
+        "{report:?}"
+    );
+}
+
 /// With pipelines made on worker threads, a draw whose shaders or pipeline
 /// are not made yet is skipped and counted, and the same draw in a replay
 /// after they are made is drawn.
@@ -2277,6 +2348,10 @@ fn pixel_param_gen_point_flag() {
         let s = param_gen_stream(&mut mem, 0, program_cntl, 1, 1);
         let report = run(&mut d, &s, &mut mem);
         assert_eq!(report.draws, 1, "{report:?}");
+        assert!(
+            report.warnings.iter().any(|w| w.contains("1-pixel points")),
+            "{report:?}"
+        );
         let img = d.read_render_target(COLOR_KEY, 0, 0, W, H).unwrap();
         let p = px(&img, W, 10, 20);
         // shortcut: points are one host pixel, so above scale 1 the guest

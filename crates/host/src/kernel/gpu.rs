@@ -9,6 +9,7 @@ use super::video::GPU_REGS;
 use super::*;
 use std::sync::mpsc::{Receiver, SyncSender};
 use std::sync::Arc;
+use xenon_gpu::pm4::{Opcode, PM4_EVENT_WRITE_ZPD};
 use xenon_gpu::{Command, Endian, EventKind, GuestRead, Recorder, WaitRegMem};
 
 pub const CP_RB_RPTR: u32 = 0x01C4;
@@ -28,6 +29,10 @@ pub static ROUNDS: AtomicU32 = AtomicU32::new(0);
 pub static RAISED: AtomicU32 = AtomicU32::new(0);
 /// Vertical blanks so far: the value counter fences write.
 pub static VBLANKS: AtomicU32 = AtomicU32::new(0);
+
+/// How long a ring wait blocks before the log says what it waits on: well
+/// past a frame or a loading hitch, well before the 3 s stall report.
+const WAIT_REPORT_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// GPU (physical) address to guest address, in the 0xA0000000 view.
 pub fn gpu_to_cpu(a: u32) -> u32 {
@@ -241,6 +246,10 @@ pub struct Gpu {
     draw: Option<Draw>,
     /// The newest frame the drawer produced.
     pub last_frame: Arc<Mutex<Option<Arc<xenon_draw::Frame>>>>,
+    /// Bit n: a note about type-3 opcode n was made (see
+    /// [`Gpu::note_opcode`]), so a packet the host skips in every frame
+    /// costs one log line, not a format and a lock per packet.
+    noted: u128,
 }
 
 enum Draw {
@@ -304,7 +313,7 @@ impl DrawSide {
             Ok(r) => {
                 self.stats.add(&r, busy, span.watch, &span.counts);
                 for u in r.unsupported.iter().chain(&r.warnings) {
-                    capture::note(u);
+                    capture::note("draw", u);
                 }
                 for f in r.frames {
                     self.frames_drawn += 1;
@@ -604,12 +613,17 @@ impl Gpu {
     }
 
     fn holds(&self, rt: &Runtime, w: &WaitRegMem) -> bool {
-        let v = if w.memory {
+        w.matches(self.polled(rt, w))
+    }
+
+    /// The value `w` compares: the word at its memory address, or the
+    /// register in the recorder's register file.
+    fn polled(&self, rt: &Runtime, w: &WaitRegMem) -> u32 {
+        if w.memory {
             load(rt, w.poll_addr, w.endian)
         } else {
             self.rec.regs.get(w.poll_addr)
-        };
-        w.matches(v)
+        }
     }
 
     /// Runs the ring from `rptr` to `wptr`; returns the new read pointer.
@@ -623,12 +637,17 @@ impl Gpu {
         wptr: u32,
         idle: &mut dyn FnMut(&mut Gpu),
     ) -> u32 {
-        let r = self
-            .rec
-            .record_ring(&Physical(rt), ring, words, rptr, wptr)
-            .unwrap_or(wptr);
+        let r = match self.rec.record_ring(&Physical(rt), ring, words, rptr, wptr) {
+            Ok(r) => r,
+            Err(e) => {
+                capture::note("gpu", &format!("ring span skipped: {e}"));
+                wptr
+            }
+        };
         let cmds = self.take_commands();
-        self.rec.warnings.clear();
+        for w in self.rec.warnings.drain(..) {
+            capture::note("gpu", &format!("PM4 stream: {w}"));
+        }
         if capture::BUNDLE.load(std::sync::atomic::Ordering::Relaxed) {
             for c in &cmds {
                 if let Command::LoadShader { stage, .. } = c {
@@ -725,6 +744,14 @@ impl Gpu {
                         rt.mem.write_u16(gpu_to_cpu(a) + 2 * k as u32, v);
                     }
                 }
+                // shortcut: occlusion queries are only noted; if a title
+                // waits on one or culls by it, answer as Xenia's
+                // EVENT_WRITE_ZPD does, with RB_SAMPLE_COUNT_ADDR taken when
+                // the packet is recorded (`rec.regs` here is the span's end).
+                (EventKind::ZPassDone, _) => self.note_opcode(PM4_EVENT_WRITE_ZPD, || {
+                    "occlusion query (EVENT_WRITE_ZPD) not answered: no sample count is written"
+                        .into()
+                }),
                 _ => {}
             },
             Command::CondWrite {
@@ -744,7 +771,31 @@ impl Gpu {
                 }
             }
             Command::WaitRegMem(w) => {
-                while !self.holds(rt, w) {
+                let since = std::time::Instant::now();
+                let mut reported = false;
+                loop {
+                    let value = self.polled(rt, w);
+                    if w.matches(value) {
+                        break;
+                    }
+                    if !reported && since.elapsed() >= WAIT_REPORT_AFTER {
+                        reported = true;
+                        // Registers come from the ring alone (`polled`): a
+                        // value only the CPU or the host writes never ends
+                        // a register wait, and the line says so.
+                        let source = if w.memory {
+                            ""
+                        } else {
+                            "; registers are read from the ring's own writes, not the CPU's or the host's"
+                        };
+                        capture::note(
+                            "gpu",
+                            &format!(
+                                "ring wait blocked over {} s on {w}; last read 0x{value:08X}{source}",
+                                WAIT_REPORT_AFTER.as_secs()
+                            ),
+                        );
+                    }
                     WAIT_ON.store(w.poll_addr, Ordering::Relaxed);
                     STATE.store(2, Ordering::Relaxed);
                     idle(self);
@@ -753,7 +804,19 @@ impl Gpu {
                 STATE.store(1, Ordering::Relaxed);
             }
             Command::Interrupt { cpu_mask } => self.interrupts.push(*cpu_mask),
+            Command::Unknown { opcode, .. } => self.note_opcode(*opcode, || {
+                format!("PM4 {} packet not handled; skipped", Opcode(*opcode))
+            }),
             _ => {}
+        }
+    }
+
+    /// Notes `why()` the first time it is asked for `opcode`.
+    fn note_opcode(&mut self, opcode: u32, why: impl FnOnce() -> String) {
+        let bit = 1u128 << (opcode % u128::BITS);
+        if self.noted & bit == 0 {
+            self.noted |= bit;
+            capture::note("gpu", &why());
         }
     }
 }
@@ -839,19 +902,93 @@ pub mod capture {
         }
     }
 
-    /// Logs each drawer note once (again after 4096 distinct notes, when
-    /// the set is cleared so that per-texture log lines stay bounded).
-    pub fn note(s: &str) {
-        static SEEN: std::sync::LazyLock<Mutex<std::collections::HashSet<String>>> =
+    /// Logs `s` as `[tag] s` once, and at most [`NOTES_PER_REASON`] texts
+    /// of one reason (see [`Notes::admit`]). The drawer, the command
+    /// processor and the video calls share one record, so this logs with
+    /// or without `--render`.
+    pub fn note(tag: &str, s: &str) {
+        static NOTES: std::sync::LazyLock<Mutex<Notes>> =
             std::sync::LazyLock::new(Default::default);
-        let mut v = SEEN.lock().unwrap();
-        if !v.contains(s) {
-            if v.len() >= 4096 {
-                v.clear();
-            }
-            crate::log(&format!("[draw] {s}"));
-            v.insert(s.to_string());
+        // Taken even if poisoned, as crate::say does: this runs on the
+        // vblank and GPU threads too, and a lost note is worse than a
+        // half-updated record.
+        let line = NOTES.lock().unwrap_or_else(|e| e.into_inner()).admit(s);
+        if let Some(line) = line {
+            crate::log(&format!("[{tag}] {line}"));
         }
+    }
+
+    /// Distinct texts of one reason (the text with its numbers masked, see
+    /// [`reason_of`]) that [`note`] logs: enough to show which few
+    /// addresses or textures a problem hits, few enough that one bad
+    /// pointer does not bury the rest of the log.
+    pub(super) const NOTES_PER_REASON: u32 = 8;
+    /// Texts [`note`] remembers before it forgets them all: this bounds the
+    /// record, and a problem that keeps happening shows again.
+    pub(super) const NOTES_REMEMBERED: usize = 4096;
+
+    /// What [`note`] has logged.
+    #[derive(Default)]
+    pub(super) struct Notes {
+        /// Every text seen, logged or held back.
+        texts: std::collections::HashSet<String>,
+        /// Texts seen per reason.
+        reasons: std::collections::HashMap<String, u32>,
+    }
+
+    impl Notes {
+        /// The line to log for `s`: none for a text seen before or for a
+        /// reason past [`NOTES_PER_REASON`] texts; the last text logged
+        /// for a reason says that the rest are held back. The drawer's
+        /// texture log has no reason cap: it is opt-in and lists each
+        /// texture on purpose.
+        pub(super) fn admit(&mut self, s: &str) -> Option<String> {
+            if self.texts.contains(s) {
+                return None;
+            }
+            if self.texts.len() >= NOTES_REMEMBERED {
+                *self = Notes::default();
+            }
+            self.texts.insert(s.to_string());
+            if s.starts_with(xenon_draw::TEXTURE_LOG_PREFIX) {
+                return Some(s.to_string());
+            }
+            let seen = self.reasons.entry(reason_of(s)).or_default();
+            *seen += 1;
+            match *seen {
+                n if n < NOTES_PER_REASON => Some(s.to_string()),
+                NOTES_PER_REASON => Some(format!(
+                    "{s} (further lines like this are held back for a while)"
+                )),
+                _ => None,
+            }
+        }
+    }
+
+    /// `s` with each number (a word that starts with a digit: decimal, or
+    /// hex such as `0x1F00`) replaced by `#`, so texts that differ only in
+    /// an address or a size share one reason. Names with digits in them
+    /// (`D24S8`, `k_8_8_8_8`) are kept: they tell reasons apart. So is bare
+    /// hex that starts with a letter (`abcd1234`), which would split one
+    /// reason by its first digit: notes write addresses as `0x...`, and
+    /// the texture log, which prints bare hex, has no reason cap.
+    pub(super) fn reason_of(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        let (mut in_word, mut in_number) = (false, false);
+        for c in s.chars() {
+            let word = c.is_alphanumeric() || c == '_';
+            if word && !in_word {
+                in_number = c.is_ascii_digit();
+                if in_number {
+                    out.push('#');
+                }
+            }
+            if !(word && in_number) {
+                out.push(c);
+            }
+            in_word = word;
+        }
+        out
     }
 
     /// The capture schedule, run by the GPU thread after each ring span.
@@ -962,6 +1099,16 @@ pub mod capture {
         f.flush()
     }
 
+    /// The base level of the texture `f` fetches, decoded from guest
+    /// memory, or why it cannot be.
+    fn base_level(rt: &Runtime, f: &TextureFetch) -> Result<xenon_texture::Image, String> {
+        let need = bytes_needed(f).map_err(|e| e.to_string())?;
+        let bytes = Physical(rt)
+            .read_bytes(f.base_address, need)
+            .ok_or_else(|| format!("its {need} bytes are past guest memory"))?;
+        decode_base_level(f, &bytes).map_err(|e| e.to_string())
+    }
+
     /// Returns (draws, textures written).
     pub fn dump(rt: &Runtime, cmds: &[Command], dir: &Path) -> std::io::Result<(usize, usize)> {
         std::fs::create_dir_all(dir)?;
@@ -988,17 +1135,23 @@ pub mod capture {
                         if !seen.insert((f.base_address, f.width(), f.height())) {
                             continue;
                         }
-                        let Ok(need) = bytes_needed(&f) else { continue };
-                        let Some(bytes) = Physical(rt).read_bytes(f.base_address, need) else {
-                            continue;
-                        };
-                        if let Ok(img) = decode_base_level(&f, &bytes) {
-                            let name = format!(
-                                "tex_{:08x}_{}x{}_{:?}.bmp",
-                                f.base_address, img.width, img.height, f.format
-                            );
-                            write_bmp(&dir.join(name), img.width, img.height, &img.rgba8)?;
-                            written += 1;
+                        match base_level(rt, &f) {
+                            Ok(img) => {
+                                let name = format!(
+                                    "tex_{:08x}_{}x{}_{:?}.bmp",
+                                    f.base_address, img.width, img.height, f.format
+                                );
+                                write_bmp(&dir.join(name), img.width, img.height, &img.rgba8)?;
+                                written += 1;
+                            }
+                            // Named in the list and the log, so a texture
+                            // with no BMP has a reason.
+                            Err(why) => {
+                                if let Some(entry) = used.last_mut() {
+                                    let _ = write!(entry, " (not written: {why})");
+                                }
+                                note("capture", &format!("texture not written: {why}"));
+                            }
                         }
                     }
                     let _ = writeln!(
@@ -1333,6 +1486,211 @@ mod tests {
         g.rec.record_words(&mem, &words);
         assert!(swapped(&g.take_commands()));
         assert_eq!(g.rec.commands.capacity(), 0);
+    }
+
+    /// Physical address of the rings the tests below run.
+    const TEST_RING: u32 = 0x1000;
+    /// Dwords in those rings.
+    const TEST_RING_WORDS: u32 = 64;
+
+    /// Guest memory over the first physical megabyte with `words` at
+    /// [`TEST_RING`].
+    fn runtime_with_ring(words: &[u32]) -> Runtime {
+        let rt = Runtime::new(xenon_rt::GuestMemory::new(
+            PHYSICAL_VIEW.0 as usize + (1 << 20),
+        ));
+        for (i, w) in words.iter().enumerate() {
+            rt.mem.write_u32(gpu_to_cpu(TEST_RING) + 4 * i as u32, *w);
+        }
+        rt
+    }
+
+    /// Whether the log's newest lines hold `text`. The tail is shared with
+    /// tests logging in parallel; this assumes fewer than its 40 lines
+    /// land between a note and the check, which the checks right after
+    /// the note keep likely.
+    fn logged(text: &str) -> bool {
+        crate::tail().iter().any(|l| l.contains(text))
+    }
+
+    /// Packets the host skips, recorder warnings and a ring it cannot read
+    /// each leave a line in the log without a drawer.
+    #[test]
+    fn skipped_packets_and_stream_problems_are_logged() {
+        use xenon_gpu::pm4::{build::type3, PM4_SET_CONSTANT, PM4_SET_STATE};
+        let words = [
+            type3(PM4_SET_STATE, &[0]),
+            type3(PM4_EVENT_WRITE_ZPD, &[0x15]),
+            type3(PM4_SET_STATE, &[1]),
+            // Constant type 9 is none of 0..=4.
+            type3(PM4_SET_CONSTANT, &[0x0009_0000, 1]),
+        ]
+        .concat();
+        let rt = runtime_with_ring(&words);
+        let mut g = Gpu::default();
+        let end = words.len() as u32;
+        let r = g.run_ring(&rt, TEST_RING, TEST_RING_WORDS, 0, end, &mut |_| {});
+        assert_eq!(r, end);
+        assert!(g.rec.warnings.is_empty());
+        assert_eq!(
+            g.noted,
+            1 << PM4_SET_STATE | 1 << PM4_EVENT_WRITE_ZPD,
+            "{:#x}",
+            g.noted
+        );
+        // Noted once: the text is not even made again.
+        let mut asked = 0;
+        g.note_opcode(PM4_SET_STATE, || {
+            asked += 1;
+            String::new()
+        });
+        assert_eq!(asked, 0);
+        for line in [
+            "[gpu] PM4 SET_STATE packet not handled; skipped",
+            "[gpu] occlusion query (EVENT_WRITE_ZPD) not answered",
+            "[gpu] PM4 stream: constant load of unknown constant type 9; skipped",
+        ] {
+            assert!(logged(line), "{line}: {:?}", crate::tail());
+        }
+        // A read pointer past the ring: the span is skipped, and said so.
+        let past = TEST_RING_WORDS + 6;
+        assert_eq!(
+            g.run_ring(&rt, TEST_RING, TEST_RING_WORDS, past, 2, &mut |_| {}),
+            2
+        );
+        assert!(
+            logged("[gpu] ring span skipped: ring pointers read=70 write=2"),
+            "{:?}",
+            crate::tail()
+        );
+    }
+
+    /// A ring wait still blocked after [`WAIT_REPORT_AFTER`] logs its
+    /// condition and the value it read; it ends once the value comes.
+    #[test]
+    fn a_blocked_wait_says_what_it_waits_on() {
+        use xenon_gpu::pm4::{build::type3, PM4_WAIT_REG_MEM};
+        const FENCE: u32 = 0x2340;
+        // Memory poll (bit 4), function 3 (==) for 7, all bits; the fence
+        // big-endian (8in32 in the poll address's low two bits), as the
+        // CPU writes it.
+        let words = type3(PM4_WAIT_REG_MEM, &[0x13, FENCE | 2, 7, !0, 0]);
+        let rt = runtime_with_ring(&words);
+        rt.mem.write_u32(gpu_to_cpu(FENCE), 5);
+        let line = "ring wait blocked over 2 s on memory 0x00002340 (E8in32) & 0xFFFFFFFF == 0x00000007; last read 0x00000005";
+        let give_up = std::time::Instant::now() + 5 * WAIT_REPORT_AFTER;
+        let mut idle = |_: &mut Gpu| {
+            if logged(line) {
+                rt.mem.write_u32(gpu_to_cpu(FENCE), 7);
+            }
+            assert!(
+                std::time::Instant::now() < give_up,
+                "no report: {:?}",
+                crate::tail()
+            );
+        };
+        let end = words.len() as u32;
+        let mut g = Gpu::default();
+        assert_eq!(
+            g.run_ring(&rt, TEST_RING, TEST_RING_WORDS, 0, end, &mut idle),
+            end
+        );
+    }
+
+    /// A texture the capture cannot write is listed in draws.txt with the
+    /// reason, not skipped in silence.
+    #[test]
+    fn capture_names_textures_it_cannot_write() {
+        use xenon_gpu::regs::SHADER_CONSTANT_FETCH;
+        use xenon_gpu::{Draw, IndexSource, PrimitiveType};
+        // Format numbers (xenon_texture::TextureFormat): Ctx1 does not
+        // convert; k_8_8_8_8 does.
+        const CTX1: u32 = 60;
+        const K8_8_8_8: u32 = 6;
+        // 64x64 2D, pitch 64, linear.
+        let fetch =
+            |format: u32, base: u32| [2 | (2 << 22), format | base, 63 | (63 << 13), 0, 0, 1 << 9];
+        let mut values = fetch(CTX1, 0x2_0000).to_vec();
+        // The last physical page: its 16 KB run past guest memory.
+        values.extend(fetch(K8_8_8_8, 0x1FFF_F000));
+        let cmds = [
+            Command::WriteRegisters {
+                base: SHADER_CONSTANT_FETCH,
+                values,
+            },
+            Command::Draw(Draw {
+                primitive: PrimitiveType::TriangleList,
+                index_count: 3,
+                source: IndexSource::Auto,
+                initiator: 0,
+                viz_query: None,
+            }),
+        ];
+        let rt = runtime_with_ring(&[]);
+        let dir = std::env::temp_dir().join(format!("xenon-capture-{}", std::process::id()));
+        assert_eq!(capture::dump(&rt, &cmds, &dir).unwrap(), (1, 0));
+        let list = std::fs::read_to_string(dir.join("draws.txt")).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        for want in [
+            "t0=00020000 (not written: unsupported texture format Ctx1)",
+            "t1=1ffff000 (not written: its 16384 bytes are past guest memory)",
+        ] {
+            assert!(list.contains(want), "{want}: {list}");
+        }
+    }
+
+    /// Numbers, decimal or hex, are masked; names with digits are not.
+    #[test]
+    fn note_reasons_mask_numbers_not_names() {
+        assert_eq!(
+            capture::reason_of("MEM_WRITE to unmapped 0x0012ABCD"),
+            "MEM_WRITE to unmapped #"
+        );
+        assert_eq!(
+            capture::reason_of("1280 bytes of D24S8 at 0x10..0x20, k_8_8_8_8 count=3"),
+            "# bytes of D24S8 at #..#, k_8_8_8_8 count=#"
+        );
+    }
+
+    /// A text logs once; texts of one reason log up to the limit, the last
+    /// saying so, while other reasons still log; past the memory limit
+    /// everything is forgotten.
+    #[test]
+    fn notes_log_a_text_once_and_a_reason_a_few_times() {
+        use capture::{Notes, NOTES_PER_REASON, NOTES_REMEMBERED};
+        let mut n = Notes::default();
+        let at = |a: u32| format!("vertex data at 0x{a:08X} not readable");
+        assert_eq!(n.admit(&at(0)), Some(at(0)));
+        assert_eq!(n.admit(&at(0)), None);
+        for a in 1..NOTES_PER_REASON - 1 {
+            assert_eq!(n.admit(&at(a)), Some(at(a)));
+        }
+        let last = n.admit(&at(0x99)).unwrap();
+        assert!(
+            last.starts_with(&at(0x99)) && last.ends_with("held back for a while)"),
+            "{last}"
+        );
+        assert_eq!(n.admit(&at(0x100)), None);
+        let other = "draw without both shaders loaded";
+        assert_eq!(n.admit(other).as_deref(), Some(other));
+        for i in 0..NOTES_REMEMBERED as u32 {
+            n.admit(&format!("filler {i}"));
+        }
+        assert_eq!(n.admit(&at(0)), Some(at(0)));
+    }
+
+    /// The drawer's opt-in texture log lists every texture: lines that
+    /// differ only in numbers all log, past the per-reason cap.
+    #[test]
+    fn texture_log_lines_have_no_reason_cap() {
+        let mut n = capture::Notes::default();
+        for i in 0..=capture::NOTES_PER_REASON {
+            // Another shader and texture address each time; slot, format
+            // and swizzle stay, so the lines share one reason.
+            let fetch = [0, i << 12, 0, 0, 0, 0];
+            let line = xenon_draw::texture_log_line(u64::from(i), 0, fetch, false, false);
+            assert_eq!(n.admit(&line).as_ref(), Some(&line), "line {i}");
+        }
     }
 
     #[test]

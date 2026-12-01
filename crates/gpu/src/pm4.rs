@@ -114,6 +114,20 @@ pub fn opcode_name(opcode: u32) -> Option<&'static str> {
     })
 }
 
+/// A type-3 opcode as text: its name ([`opcode_name`]), or its value in
+/// hex when it has none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Opcode(pub u32);
+
+impl fmt::Display for Opcode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match opcode_name(self.0) {
+            Some(name) => f.write_str(name),
+            None => write!(f, "0x{:02X}", self.0),
+        }
+    }
+}
+
 /// A decoded packet header. `payload_len` is the number of dwords that
 /// follow the header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -189,10 +203,7 @@ impl fmt::Display for Header {
                 count,
                 predicate,
             } => {
-                match opcode_name(opcode) {
-                    Some(name) => write!(f, "TYPE3 {name} count={count}")?,
-                    None => write!(f, "TYPE3 0x{opcode:02X} count={count}")?,
-                }
+                write!(f, "TYPE3 {} count={count}", Opcode(opcode))?;
                 if predicate {
                     write!(f, " predicated")?;
                 }
