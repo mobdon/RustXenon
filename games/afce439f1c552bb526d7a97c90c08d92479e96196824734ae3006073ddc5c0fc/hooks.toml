@@ -15,3 +15,9 @@ error_report = 0x82b505b8
 # The script machine's runtime error (state, printf-style message, ...),
 # before it unwinds. Logged as [script error].
 script_error = 0x82aea0e0
+
+[functions]
+# A leaf function with no exception-table entry that analysis splits at its
+# forward branches; its one return is the blr at 0x82c95a04, which the
+# split pieces reached as a call to "no guest function".
+bounds = [{ start = 0x82c95698, end = 0x82c95a08 }]
