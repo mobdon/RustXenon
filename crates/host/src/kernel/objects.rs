@@ -261,8 +261,12 @@ pub fn nt_set_timer_ex(rt: &Runtime, c: &mut Context) {
     let KObj::Timer(e, gen) = &*o else {
         return ret(c, STATUS_INVALID_HANDLE);
     };
-    if arg(rt, c, 2) != 0 {
-        eprintln!("[kernel] timer completion routines are not run");
+    let routine = arg(rt, c, 2);
+    if routine != 0 {
+        super::gpu::capture::note(
+            "kernel",
+            &format!("timer completion routine {routine:#x} not run"),
+        );
     }
     let mine = gen.fetch_add(1, Ordering::SeqCst) + 1;
     e.reset();

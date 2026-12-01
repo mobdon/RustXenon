@@ -904,8 +904,9 @@ pub mod capture {
 
     /// Logs `s` as `[tag] s` once, and at most [`NOTES_PER_REASON`] texts
     /// of one reason (see [`Notes::admit`]). The drawer, the command
-    /// processor and the video calls share one record, so this logs with
-    /// or without `--render`.
+    /// processor, the video calls and the kernel's calls that it answers
+    /// without doing what was asked share one record, so this logs with or
+    /// without `--render`.
     pub fn note(tag: &str, s: &str) {
         static NOTES: std::sync::LazyLock<Mutex<Notes>> =
             std::sync::LazyLock::new(Default::default);
