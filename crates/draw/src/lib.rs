@@ -8909,9 +8909,10 @@ impl Drawer {
                 report.warn("blending into a 16-bit snorm render target drawn without blending");
                 blends[rt] = None;
             }
-            if color[rt].is_some_and(|k| k.format.is_snorm16())
-                && formats::fixed16_output_scale(blends[rt]).is_none()
-            {
+            if color[rt].is_some_and(|k| {
+                k.format.is_snorm16()
+                    && formats::fixed16_output_scale(k.format, blends[rt]).is_none()
+            }) {
                 report.warn("16-bit fixed-point blend of texel factors drawn on values / 32");
             }
         }
