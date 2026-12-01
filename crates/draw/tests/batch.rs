@@ -805,6 +805,35 @@ fn vertex_window_over_a_resolve_destination_reads_it_again() {
     assert_eq!(px(&img, W, 40, 40), clear);
 }
 
+/// Without write-back, a draw whose vertices a resolve just wrote copies
+/// them from the kept resolve on the GPU: no write-back and no wait, guest
+/// memory keeps its old red rectangle, and the draw sees the resolved words
+/// (one point, drawing nothing), not that rectangle.
+#[test]
+fn vertex_window_from_a_kept_resolve_takes_no_write_back() {
+    let Some(mut d) = drawer() else { return };
+    d.skip_resolve_writeback = true;
+    let mut mem = memory();
+    rect(&mut mem, DEST, W as f32, H as f32, RED);
+    let old = mem.data[DEST as usize..][..48].to_vec();
+    let clear = [10, 20, 30, 255];
+    let mut s = Stream::default();
+    s.setup()
+        .shader(false, &vs_color())
+        .shader(true, &ps_interp())
+        .resolve(&mut mem, W, H, false, Some((rgba(clear), 0)))
+        .resolve(&mut mem, W, H, true, None)
+        .vertex_fetch(0, DEST, 12)
+        .draw_auto(PRIM_RECT_LIST, 3);
+    let report = run(&mut d, &s, &mut mem);
+    assert_eq!((report.draws, report.resolves), (1, 2), "{report:?}");
+    let t = &report.timings;
+    assert_eq!((t.writebacks, t.kept_windows), (0, 1), "{report:?}");
+    assert_eq!(mem.data[DEST as usize..][..48], old[..]);
+    let img = d.read_render_target(COLOR_KEY, 0, 0, W, H).unwrap();
+    assert_eq!(px(&img, W, 40, 40), clear);
+}
+
 /// A draw with the same constants as the one before it in the batch binds
 /// that block again; one whose pixel constant changed stages its own, and
 /// each draw shows its own colour.

@@ -410,7 +410,7 @@ impl DrawStats {
              pipelines {:.0} (and {:.0} on worker threads); per {per}: {} draws ({} more skipped waiting for pipelines, {} consts reused, {} group-0 binds, {} indices reused, {} texture sets reused = {:.0}%, {} of them the last draw's), {} shader loads, \
              {} resolves, {} submits ({} resolve, {} transfer, {} decode, {} flush/other), {} transfers ({} passes, {} set up), {} render passes (ended by: {}), {} compute passes, {} clear passes, {} write-backs, readback {:.1} MB, \
              hashed {:.1} MB (kept resolves {:.1} MB), {} textures uploaded ({:.1} MB, {} evicted before, {:.1} decoded on the gpu), \
-             {} evicted, {} from kept resolves, {} pipelines created; guest data {:.1} MB ({} windows reused, {:.1} MB); \
+             {} evicted, {} from kept resolves, {} pipelines created; guest data {:.1} MB ({} windows reused, {:.1} MB, {} parts from kept resolves); \
              uploads by format: rgba8 {}, bc {}, f16 {}, f32 {}, other {}; \
              ring commands per {per}: {} register writes ({} dwords, {:.1} writes per draw), {} shader loads, \
              {} memory writes, {} draws, {} other; \
@@ -484,6 +484,7 @@ impl DrawStats {
             mb(t.guest_bytes),
             t.windows_reused / n,
             mb(t.reused_bytes),
+            t.kept_windows / n,
             by(0),
             by(1),
             by(2),
@@ -1191,6 +1192,7 @@ mod tests {
         s.t.submits_by_site = [88, 38, 34, 120];
         s.t.windows_reused = 900;
         s.t.reused_bytes = 3_000_000;
+        s.t.kept_windows = 8;
         s.t.uploads_by_format = [(600, 200_000_000), (40, 8_000_000), (6, 0), (0, 0), (0, 0)];
         for c in [
             Command::WriteRegisters {
@@ -1235,7 +1237,7 @@ mod tests {
             "6 transfers (30 passes, 0 set up), 250 render passes (ended by: key 150, flush 4, clear 0, transfer 20, resolve 50, decode 25, copy 1, present 0, target clear 0), 90 compute passes, 45 clear passes, 7 write-backs,",
             "readback 40.0 MB",
             "140 submits (44 resolve, 19 transfer, 17 decode, 60 flush/other)",
-            "guest data 4.5 MB (450 windows reused, 1.5 MB)",
+            "guest data 4.5 MB (450 windows reused, 1.5 MB, 4 parts from kept resolves)",
             "write watch 1.5 ms per frame on the gpu thread",
             "evicted before, 2.5 decoded on the gpu),",
             "rgba8 300 (100.0 MB), bc 20 (4.0 MB), f16 3 (0.0 MB), f32 0 (0.0 MB), other 0",

@@ -634,6 +634,9 @@ pub struct Timings {
     /// guest bytes of their windows.
     pub windows_reused: u32,
     pub reused_bytes: u64,
+    /// Vertex window parts copied on the GPU from a kept resolve that
+    /// wrote them (a frame's particle states), instead of a write-back.
+    pub kept_windows: u32,
     /// Draws whose constants block equals the last one staged in the same
     /// batch, bound from there instead of staged again.
     pub consts_reused: u32,
@@ -733,6 +736,7 @@ impl std::ops::AddAssign<&Timings> for Timings {
         }
         self.windows_reused += t.windows_reused;
         self.reused_bytes += t.reused_bytes;
+        self.kept_windows += t.kept_windows;
         self.consts_reused += t.consts_reused;
         self.group0_binds += t.group0_binds;
         self.indices_reused += t.indices_reused;
@@ -5330,6 +5334,22 @@ impl Drawer {
         true
     }
 
+    /// The kept resolve a draw copies its vertex data `[lo, hi)` from on
+    /// the GPU instead of a write-back and its wait: one that holds all of
+    /// it and has bytes there no write-back brought to guest memory yet,
+    /// while its other bytes still match guest memory (else `None`: sync
+    /// and read guest memory). A game drawing particles it simulated into
+    /// a resolve each frame otherwise waits on the GPU every frame.
+    fn kept_vertices(&mut self, mem: &Tracked, lo: u64, hi: u64) -> Option<usize> {
+        let i = self.mirrors.iter().position(|m| {
+            m.lo <= lo && hi <= m.hi && m.dirty.iter().any(|&(a, b)| a < hi && lo < b)
+        })?;
+        let align = wgpu::COPY_BUFFER_ALIGNMENT;
+        let aligned =
+            (lo - self.mirrors[i].lo).is_multiple_of(align) && (hi - lo).is_multiple_of(align);
+        (aligned && self.matches(i, mem, lo, hi)).then_some(i)
+    }
+
     /// Writes back to guest memory every kept resolve over `[lo, hi)` that
     /// has unwritten bytes, before the drawer reads or writes that range
     /// itself. One GPU wait for all of them.
@@ -7432,7 +7452,9 @@ impl Drawer {
             rebase[k as usize] = ((lo + at[p]) as i64 - parts[p].0 as i64) as i32 / 4;
         }
         for &(lo, hi) in &parts {
-            self.sync(mem, lo, hi)?;
+            if self.kept_vertices(mem, lo, hi).is_none() {
+                self.sync(mem, lo, hi)?;
+            }
         }
         Ok((parts, lo as u32, rebase, None))
     }
@@ -7717,7 +7739,7 @@ impl Drawer {
     /// The texture of `fetch` decoded on the GPU from a kept resolve holding
     /// all of its guest bytes `[addr, end)`, as [`Self::guest_texture`]
     /// would decode them; `None` for the guest path. Only tiled 2D
-    /// k_8_8_8_8 layouts that host as `Rgba8Unorm`, k_32_FLOAT,
+    /// k_8_8_8_8 layouts that host as `Rgba8Unorm`, k_32_FLOAT, k_32_32_FLOAT,
     /// k_16_16_FLOAT, k_16_16_16_16_FLOAT and the depth formats k_24_8 and k_24_8_FLOAT
     /// (any endian, swizzle and resolve format, as the bytes are the
     /// guest's) are decoded here. Mip levels before the packed tail, up to
@@ -7748,6 +7770,8 @@ impl Drawer {
             (F::K32Float, H::Rgba16Float) => (Some(1), 4, 8),
             (F::K16_16_16_16Float, H::Rgba16Float) => (Some(2), 8, 8),
             (F::K16_16Float, H::Rgba16Float) => (Some(7), 4, 8),
+            (F::K32_32Float, H::Rgba32Float) => (Some(8), 8, 16),
+            (F::K32_32Float, H::Rgba16Float) => (Some(9), 8, 8),
             (F::K24_8, H::Rgba32Float) => (Some(3), 4, 16),
             (F::K24_8, H::Rgba16Float) => (Some(4), 4, 8),
             (F::K24_8Float, H::Rgba32Float) => (Some(5), 4, 16),
@@ -7828,8 +7852,12 @@ impl Drawer {
         // xe_tfetch_size (the guest's size) need no change. A texture too
         // large for the host at the scale stays at the guest's size.
         let fits = w * self.scale <= self.max_dim && h * self.scale <= self.max_dim;
+        // Two-float surfaces hold data (a frame's particle states, also read
+        // as vertices), not colours: decoded at the guest's size, as the
+        // guest path did.
+        let data = matches!(mode, Some(8 | 9));
         let bands = match levels.len() {
-            1 if fits => self.scaled_bands(i, (addr, pitch, guest_bytes), w, h),
+            1 if fits && !data => self.scaled_bands(i, (addr, pitch, guest_bytes), w, h),
             _ => Vec::new(),
         };
         let scale = if bands.is_empty() { 1 } else { self.scale };
@@ -8935,7 +8963,9 @@ impl Drawer {
             (kept_window, kept_consts, kept_floats, kept_index) = (None, None, [None; 2], None);
         }
         if let (Some(((lo, hi, _), _)), None) = (staged, kept_window) {
-            self.sync(mem, lo, hi)?;
+            if self.kept_vertices(mem, lo, hi).is_none() {
+                self.sync(mem, lo, hi)?;
+            }
             read = vec![(lo, hi)];
         }
         if kept_window.is_none() {
@@ -8961,12 +8991,24 @@ impl Drawer {
                 // area; the parts after the first end the window's binding.
                 let mut first_last = None;
                 for &(lo, hi) in &read {
-                    let Some(s) = self.push((hi - lo) as usize, |b| mem.read_into(lo as u32, b))
-                    else {
+                    let kept = self.kept_vertices(mem, lo, hi);
+                    // A kept part is zeros here, then copied from the kept
+                    // resolve after the batch's upload of them.
+                    let Some(s) = self.push((hi - lo) as usize, |b| {
+                        kept.is_some() || mem.read_into(lo as u32, b)
+                    }) else {
                         return unsupported(format!(
                             "vertex data at 0x{lo:08X}..0x{hi:08X} not readable"
                         ));
                     };
+                    if let Some(i) = kept {
+                        // In the batch before the draw's pass, which a copy ends.
+                        self.end_pass(PassEnd::Copy);
+                        let (m, arena) = (&self.mirrors[i], self.arena.as_ref().expect("staged"));
+                        let batch = Batch::of(&mut self.batch, &self.device);
+                        (batch.enc).copy_buffer_to_buffer(&m.buf, lo - m.lo, arena, s.0, hi - lo);
+                        self.timings.kept_windows += 1;
+                    }
                     first_last = Some((first_last.map_or(s, |(f, _)| f), s));
                 }
                 let (first, last) = first_last.unwrap_or_else(|| {
