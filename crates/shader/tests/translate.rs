@@ -231,7 +231,12 @@ fn pixel_shader_texture_fetch() {
         &t,
         "let size = xe_tfetch_size(xe_fetch(8u)[0u], xe_fetch(8u)[3u]);",
     );
-    has(&t, "let uv = r[0].yx + vec2<f32>(0.5f, -1.0f) / size;");
+    // The offset counts host texels when the host holds the texture scaled.
+    has(
+        &t,
+        "let tsize = xe_host_texels(size, textureDimensions(tex5));",
+    );
+    has(&t, "let uv = r[0].yx + vec2<f32>(0.5f, -1.0f) / tsize;");
     // Slot 5's dword 4 is fetch dword 34: fetch[8][2].
     has(
         &t,

@@ -2489,6 +2489,11 @@ pub struct Drawer {
     spare_scaled: Spares<u64, wgpu::Buffer>,
     /// Buffers made for [`Scaled`] copies so far, spares aside.
     scaled_buffers: u64,
+    /// Times [`MIRROR_LIMIT`] dropped every kept resolve, and the kept
+    /// resolves dropped so, for the run log.
+    limit_drops: [u64; 2],
+    /// Memo entries [`Drawer::forget_dropped_kept`] dropped so far.
+    kept_forgotten: u64,
     /// Swaps under [`Drawer::sharp_front`] at a scale above 1: from a
     /// scaled copy, and at guest size because no kept resolve held the
     /// front buffer, because the CPU wrote it since, or because no scaled
@@ -4053,6 +4058,8 @@ impl Drawer {
             scaled_clock: 0,
             spare_scaled: Spares::new(SPARE_SCALED, SPARE_SCALED_BYTES),
             scaled_buffers: 0,
+            limit_drops: [0; 2],
+            kept_forgotten: 0,
             sharp_frames: [0; 4],
             decode_in_batch: std::env::var("XENON_DECODE_IN_BATCH").as_deref() != Ok("0"),
             late: None,
@@ -4666,11 +4673,13 @@ impl Drawer {
             .map(|c| c.buf.size())
             .collect();
         let [hit, not_kept, written, no_copy] = self.sharp_frames;
+        let [limits, limit_dropped] = self.limit_drops;
         format!(
-            ", scaled resolves {} MB in {} ({} buffers made), frames {hit} scaled, at guest size {not_kept} not kept, {written} written by the CPU, {no_copy} no scaled copy",
+            ", scaled resolves {} MB in {} ({} buffers made), frames {hit} scaled, at guest size {not_kept} not kept, {written} written by the CPU, {no_copy} no scaled copy, kept textures forgotten after their kept resolve went {}, kept resolves dropped at the limit {limit_dropped} in {limits} times",
             copies.iter().sum::<u64>() >> 20,
             copies.len(),
             self.scaled_buffers,
+            self.kept_forgotten,
         )
     }
 
@@ -4955,6 +4964,7 @@ impl Drawer {
         let t = Instant::now();
         let replay = self.replays;
         (self.texture_groups).retain(|_, &mut (_, used)| used + 1 >= replay);
+        self.forget_dropped_kept();
         self.prune_texture_sets();
         // Its group may be one of those; it cannot bind in the next replay.
         self.last_texture_set = None;
@@ -5494,6 +5504,10 @@ impl Drawer {
         // dropped, not the least recently used; track use if a capture
         // keeps more than 256 MB of resolve destinations.
         let all = total + (b - a) > MIRROR_LIMIT;
+        if all {
+            self.limit_drops[0] += 1;
+            self.limit_drops[1] += self.mirrors.len() as u64;
+        }
         // With write-back, the blocks the resolve covers are hashed when
         // it writes them back.
         let skip = self.skip_resolve_writeback;
@@ -7422,6 +7436,29 @@ impl Drawer {
         for flag in self.texture_set_flags.remove(c).into_iter().flatten() {
             flag.store(false, Ordering::Relaxed);
             self.texture_sets_stale = true;
+        }
+    }
+
+    /// Drops the memo entries of kept-resolve textures (no cache key) whose
+    /// kept resolve is gone: merged into another, written back, dropped at
+    /// [`MIRROR_LIMIT`] or after a CPU write. Their guest bytes did not
+    /// change, but each one held its texture (tens of MB at a drawing scale
+    /// above 1) and the sets using it until the memo was trimmed; looked up
+    /// again, the texture comes from the kept resolve that holds the bytes
+    /// now. Every drop path is covered by sweeping once per replay.
+    fn forget_dropped_kept(&mut self) {
+        let live: Vec<wgpu::TextureView> = (self.mirrors.iter())
+            .flat_map(|m| m.views.values())
+            .map(|k| k.view.clone())
+            .collect();
+        let gone: Vec<[u32; 6]> = (self.texture_memo.iter())
+            .filter(|(_, m)| m.key.is_none() && !live.contains(&m.view))
+            .map(|(c, _)| *c)
+            .collect();
+        self.kept_forgotten += gone.len() as u64;
+        for c in gone {
+            self.texture_memo.remove(&c);
+            self.drop_texture_sets_of(&c);
         }
     }
 
