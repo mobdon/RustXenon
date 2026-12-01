@@ -30,6 +30,10 @@ pub static RAISED: AtomicU32 = AtomicU32::new(0);
 /// Vertical blanks so far: the value counter fences write.
 pub static VBLANKS: AtomicU32 = AtomicU32::new(0);
 
+/// How long a ring wait blocks before the log says what it waits on: well
+/// past a frame or a loading hitch, well before the 3 s stall report.
+const WAIT_REPORT_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// GPU (physical) address to guest address, in the 0xA0000000 view.
 pub fn gpu_to_cpu(a: u32) -> u32 {
     0xA000_0000 | (a & 0x1FFF_FFFF)
@@ -609,12 +613,17 @@ impl Gpu {
     }
 
     fn holds(&self, rt: &Runtime, w: &WaitRegMem) -> bool {
-        let v = if w.memory {
+        w.matches(self.polled(rt, w))
+    }
+
+    /// The value `w` compares: the word at its memory address, or the
+    /// register in the recorder's register file.
+    fn polled(&self, rt: &Runtime, w: &WaitRegMem) -> u32 {
+        if w.memory {
             load(rt, w.poll_addr, w.endian)
         } else {
             self.rec.regs.get(w.poll_addr)
-        };
-        w.matches(v)
+        }
     }
 
     /// Runs the ring from `rptr` to `wptr`; returns the new read pointer.
@@ -762,7 +771,31 @@ impl Gpu {
                 }
             }
             Command::WaitRegMem(w) => {
-                while !self.holds(rt, w) {
+                let since = std::time::Instant::now();
+                let mut reported = false;
+                loop {
+                    let value = self.polled(rt, w);
+                    if w.matches(value) {
+                        break;
+                    }
+                    if !reported && since.elapsed() >= WAIT_REPORT_AFTER {
+                        reported = true;
+                        // Registers come from the ring alone (`polled`): a
+                        // value only the CPU or the host writes never ends
+                        // a register wait, and the line says so.
+                        let source = if w.memory {
+                            ""
+                        } else {
+                            "; registers are read from the ring's own writes, not the CPU's or the host's"
+                        };
+                        capture::note(
+                            "gpu",
+                            &format!(
+                                "ring wait blocked over {} s on {w}; last read 0x{value:08X}{source}",
+                                WAIT_REPORT_AFTER.as_secs()
+                            ),
+                        );
+                    }
                     WAIT_ON.store(w.poll_addr, Ordering::Relaxed);
                     STATE.store(2, Ordering::Relaxed);
                     idle(self);
@@ -1497,6 +1530,38 @@ mod tests {
             logged("[gpu] ring span skipped: ring pointers read=70 write=2"),
             "{:?}",
             crate::tail()
+        );
+    }
+
+    /// A ring wait still blocked after [`WAIT_REPORT_AFTER`] logs its
+    /// condition and the value it read; it ends once the value comes.
+    #[test]
+    fn a_blocked_wait_says_what_it_waits_on() {
+        use xenon_gpu::pm4::{build::type3, PM4_WAIT_REG_MEM};
+        const FENCE: u32 = 0x2340;
+        // Memory poll (bit 4), function 3 (==) for 7, all bits; the fence
+        // big-endian (8in32 in the poll address's low two bits), as the
+        // CPU writes it.
+        let words = type3(PM4_WAIT_REG_MEM, &[0x13, FENCE | 2, 7, !0, 0]);
+        let rt = runtime_with_ring(&words);
+        rt.mem.write_u32(gpu_to_cpu(FENCE), 5);
+        let line = "ring wait blocked over 2 s on memory 0x00002340 (E8in32) & 0xFFFFFFFF == 0x00000007; last read 0x00000005";
+        let give_up = std::time::Instant::now() + 5 * WAIT_REPORT_AFTER;
+        let mut idle = |_: &mut Gpu| {
+            if logged(line) {
+                rt.mem.write_u32(gpu_to_cpu(FENCE), 7);
+            }
+            assert!(
+                std::time::Instant::now() < give_up,
+                "no report: {:?}",
+                crate::tail()
+            );
+        };
+        let end = words.len() as u32;
+        let mut g = Gpu::default();
+        assert_eq!(
+            g.run_ring(&rt, TEST_RING, TEST_RING_WORDS, 0, end, &mut idle),
+            end
         );
     }
 
