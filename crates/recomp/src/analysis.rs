@@ -277,28 +277,44 @@ struct Dispatch {
     base: u32,
     /// Entry shift (`Computed`).
     shift: u32,
+    /// Where the index came from; the bounds check must be on the same value.
+    index: Origin,
+}
+
+/// Where a switch index came from, to tie it to its bounds check.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    /// A register not written since the last branch.
+    Reg(u32),
+    /// Computed by this instruction (destination field cleared): an `addi`
+    /// of an untouched register, or a load. The bounds check compares a
+    /// register computed the same way.
+    Def(u32),
+    /// A constant set on one path in; no bounds check can be about it.
+    Other,
 }
 
 /// A register's value as far as [`match_table`] follows it.
 #[derive(Clone, Copy)]
 enum Val {
-    /// Not written since the last branch, or that plus a constant: the
-    /// switch index.
-    Index,
+    /// The switch index.
+    Index(Origin),
     /// From `lis`/`addi`/`li`. A small one may also be the index, set on one
     /// path into the dispatch.
     Const(u32),
     /// `index << n`
-    Scaled(u32),
+    Scaled(u32, Origin),
     /// A table entry of `size` bytes, read with the index scaled to its size.
     Entry {
         size: u32,
         table: u32,
+        index: Origin,
     },
     /// A byte entry shifted left.
     Shifted {
         table: u32,
         shift: u32,
+        index: Origin,
     },
     /// An entry added to a code base: a complete offset dispatch.
     Offset {
@@ -306,6 +322,7 @@ enum Val {
         table: u32,
         base: u32,
         shift: u32,
+        index: Origin,
     },
     Unknown,
 }
@@ -316,16 +333,37 @@ const DISPATCH_WINDOW: u32 = 16;
 /// A register's value and the first instruction that built its address part
 /// (`u32::MAX` for the index, which the bounds check is about).
 type Tracked = (Val, u32);
-const INDEX: Tracked = (Val::Index, u32::MAX);
+
+fn index(o: Origin) -> Tracked {
+    (Val::Index(o), u32::MAX)
+}
+
+/// `w` with its destination (rt) field cleared, to compare how two registers
+/// were computed.
+fn def_key(w: u32) -> u32 {
+    w & !(31 << 21)
+}
+
+/// Compares, and stores without update: they write no register.
+fn writes_no_register(w: u32) -> bool {
+    matches!(op(w), 10 | 11 | 36 | 38 | 44 | 52 | 54) || (op(w) == 31 && matches!(xo(w), 0 | 32))
+}
 
 /// `lwzx`/`lhzx`/`lbzx` at `a` from a constant table with the index scaled
 /// to the entry size.
-fn table_entry(table: Tracked, index: Tracked, size: u32, a: u32) -> Option<Tracked> {
-    let entry = match (table.0, index.0, size) {
-        (Val::Const(table), Val::Scaled(2), 4)
-        | (Val::Const(table), Val::Scaled(1), 2)
-        | (Val::Const(table), Val::Index | Val::Const(_), 1) => Val::Entry { size, table },
+fn table_entry(table: Tracked, idx: Tracked, size: u32, a: u32) -> Option<Tracked> {
+    let Val::Const(table_at) = table.0 else {
+        return None;
+    };
+    let index = match (idx.0, size) {
+        (Val::Scaled(2, o), 4) | (Val::Scaled(1, o), 2) | (Val::Index(o), 1) => o,
+        (Val::Const(_), 1) => Origin::Other,
         _ => return None,
+    };
+    let entry = Val::Entry {
+        size,
+        table: table_at,
+        index,
     };
     Some((entry, table.1.min(a)))
 }
@@ -335,10 +373,22 @@ fn offset_target(base: Tracked, entry: Tracked, a: u32) -> Option<Tracked> {
     let Val::Const(code) = base.0 else {
         return None;
     };
-    let (kind, table, shift) = match entry.0 {
-        Val::Entry { size: 1, table } => (TableKind::ByteOffset, table, 0),
-        Val::Entry { size: 2, table } => (TableKind::ShortOffset, table, 0),
-        Val::Shifted { table, shift } => (TableKind::Computed, table, shift),
+    let (kind, table, shift, index) = match entry.0 {
+        Val::Entry {
+            size: 1,
+            table,
+            index,
+        } => (TableKind::ByteOffset, table, 0, index),
+        Val::Entry {
+            size: 2,
+            table,
+            index,
+        } => (TableKind::ShortOffset, table, 0, index),
+        Val::Shifted {
+            table,
+            shift,
+            index,
+        } => (TableKind::Computed, table, shift, index),
         _ => return None,
     };
     let val = Val::Offset {
@@ -346,6 +396,7 @@ fn offset_target(base: Tracked, entry: Tracked, a: u32) -> Option<Tracked> {
         table,
         base: code,
         shift,
+        index,
     };
     Some((val, base.1.min(entry.1).min(a)))
 }
@@ -363,19 +414,20 @@ fn match_table(img: &Image, mtctr: u32) -> Option<Dispatch> {
         }
     }
     let unknown = |a: u32| (Val::Unknown, a);
-    let mut regs = [INDEX; 32];
+    let mut regs: [Tracked; 32] = std::array::from_fn(|r| index(Origin::Reg(r as u32)));
     for a in (from..mtctr).step_by(4) {
         let w = img.u32(a)?;
         let (d, s, b) = (rt(w) as usize, ra(w) as usize, ((w >> 11) & 31) as usize);
         let (dst, val) = match op(w) {
-            _ if w == NOP => continue,
+            _ if w == NOP || writes_no_register(w) => continue,
             15 if s == 0 => (d, (Val::Const(simm(w) << 16), a)),
             // lwz/lbz/lhz: unoptimized code reloads the index after its bounds check.
-            32 | 34 | 40 => (d, INDEX),
+            32 | 34 | 40 => (d, index(Origin::Def(def_key(w)))),
             14 => match regs[s] {
                 _ if s == 0 => (d, (Val::Const(simm(w)), a)),
                 (Val::Const(c), first) => (d, (Val::Const(c.wrapping_add(simm(w))), first)),
-                (Val::Index, _) => (d, INDEX),
+                (Val::Index(Origin::Reg(_)), _) => (d, index(Origin::Def(def_key(w)))),
+                (Val::Index(_), _) => (d, index(Origin::Other)),
                 _ => (d, unknown(a)),
             },
             // rlwinm: the source is the rt field, the destination the ra field.
@@ -383,15 +435,30 @@ fn match_table(img: &Image, mtctr: u32) -> Option<Dispatch> {
                 let (sh, mb, me) = (b as u32, (w >> 6) & 31, (w >> 1) & 31);
                 let val = match regs[d] {
                     _ if mb != 0 || me != 31 - sh => unknown(a),
-                    (Val::Index, _) if sh == 0 => INDEX,
-                    (Val::Index | Val::Const(_), _) => (Val::Scaled(sh), u32::MAX),
-                    (Val::Entry { size: 1, table }, first) => {
-                        (Val::Shifted { table, shift: sh }, first)
-                    }
+                    (Val::Index(o), _) if sh == 0 => index(o),
+                    (Val::Index(o), _) => (Val::Scaled(sh, o), u32::MAX),
+                    (Val::Const(_), _) => (Val::Scaled(sh, Origin::Other), u32::MAX),
+                    (
+                        Val::Entry {
+                            size: 1,
+                            table,
+                            index,
+                        },
+                        first,
+                    ) => (
+                        Val::Shifted {
+                            table,
+                            shift: sh,
+                            index,
+                        },
+                        first,
+                    ),
                     _ => unknown(a),
                 };
                 (s, val)
             }
+            // mr (or rA, rS, rS): a copy.
+            31 if xo(w) == 444 && d == b => (s, regs[d]),
             31 if s != 0 && matches!(xo(w), 23 | 279 | 87) => {
                 let size = match xo(w) {
                     23 => 4,
@@ -407,9 +474,6 @@ fn match_table(img: &Image, mtctr: u32) -> Option<Dispatch> {
                     .or_else(|| offset_target(regs[b], regs[s], a));
                 (d, val.unwrap_or(unknown(a)))
             }
-            // Compares and stores without update write no register.
-            10 | 11 | 36 | 38 | 44 | 52 | 54 => continue,
-            31 if matches!(xo(w), 0 | 32) => continue,
             _ => {
                 regs[d] = unknown(a);
                 regs[s] = unknown(a);
@@ -419,14 +483,19 @@ fn match_table(img: &Image, mtctr: u32) -> Option<Dispatch> {
         regs[dst] = val;
     }
     let (val, start) = regs[rt(img.u32(mtctr)?) as usize];
-    let (kind, table, base, shift) = match val {
-        Val::Entry { size: 4, table } => (TableKind::Absolute, table, 0, 0),
+    let (kind, table, base, shift, index) = match val {
+        Val::Entry {
+            size: 4,
+            table,
+            index,
+        } => (TableKind::Absolute, table, 0, 0, index),
         Val::Offset {
             kind,
             table,
             base,
             shift,
-        } => (kind, table, base, shift),
+            index,
+        } => (kind, table, base, shift, index),
         _ => return None,
     };
     Some(Dispatch {
@@ -435,12 +504,58 @@ fn match_table(img: &Image, mtctr: u32) -> Option<Dispatch> {
         table,
         base,
         shift,
+        index,
     })
 }
 
+/// The register `w` writes: the ra field for rlwinm, the logical immediates
+/// and the logical/shift X-forms, the rt field otherwise.
+fn dest(w: u32) -> Option<u32> {
+    match op(w) {
+        _ if writes_no_register(w) => None,
+        21 | 24..=29 => Some(ra(w)),
+        31 if matches!(
+            xo(w),
+            24 | 26 | 28 | 60 | 124 | 284 | 316 | 412 | 444 | 476 | 536 | 792 | 824 | 922 | 954
+        ) =>
+        {
+            Some(ra(w))
+        }
+        _ => Some(rt(w)),
+    }
+}
+
+/// `mr to, from` (or to, from, from).
+fn is_mr(w: u32, to: u32, from: u32) -> bool {
+    op(w) == 31 && xo(w) == 444 && ra(w) == to && rt(w) == from && (w >> 11) & 31 == from
+}
+
+/// Whether register `reg`, compared at `cmp`, holds the switch index.
+fn checks_index(img: &Image, reg: u32, cmp: u32, index: Origin) -> bool {
+    // The last instruction before the compare (same block, a few words) that writes `r`.
+    let last_def = |r: u32| {
+        (1..=8)
+            .map_while(|k| img.u32(cmp.checked_sub(4 * k)?))
+            .take_while(|&w| !matches!(op(w), 16 | 18 | 19))
+            .find(|&w| dest(w) == Some(r))
+    };
+    match index {
+        // The same register, or one copied from the other before the compare.
+        Origin::Reg(r) => {
+            r == reg
+                || last_def(r).is_some_and(|w| is_mr(w, r, reg))
+                || last_def(reg).is_some_and(|w| is_mr(w, reg, r))
+        }
+        // The compared register was computed the same way.
+        Origin::Def(key) => last_def(reg).is_some_and(|w| def_key(w) == key),
+        Origin::Other => false,
+    }
+}
+
 /// Case count, index register and default from the bounds check before
-/// `pattern`: `cmplwi crN, rI, max` then `bgt crN, default` (or `ble`).
-fn bounds(img: &Image, pattern: u32) -> Option<(usize, u8, Option<u32>)> {
+/// `pattern`: `cmplwi crN, rI, max` then `bgt crN, default` (or `ble`), with
+/// rI holding `index`.
+fn bounds(img: &Image, pattern: u32, index: Origin) -> Option<(usize, u8, Option<u32>)> {
     let mut cr = None;
     let mut default = None;
     for k in 1..=32 {
@@ -457,7 +572,8 @@ fn bounds(img: &Image, pattern: u32) -> Option<(usize, u8, Option<u32>)> {
                 }
             }
             Some(c) if op(w) == 10 && rt(w) == c << 2 => {
-                return Some(((w & 0xFFFF) as usize + 1, ra(w) as u8, default));
+                return checks_index(img, ra(w), a, index)
+                    .then(|| ((w & 0xFFFF) as usize + 1, ra(w) as u8, default));
             }
             _ => {}
         }
@@ -526,7 +642,7 @@ fn find_tables(img: &Image, hooks: &Hooks, a: &mut Analysis) {
         let Some(d) = match_table(img, mtctr) else {
             continue;
         };
-        let (count, index_reg, default) = match bounds(img, d.start) {
+        let (count, index_reg, default) = match bounds(img, d.start, d.index) {
             Some((c, r, default)) => (c, Some(r), default),
             None => match (d.kind == TableKind::Absolute && d.table == pc + 4)
                 .then(|| inline_count(img, pc))
@@ -858,6 +974,8 @@ mod tests {
         0x2800_0000 | cr << 23 | r << 16 | v
     }
     const MTCTR_R0: u32 = 0x7C09_03A6;
+    /// lwz r11, 0xa4(r1)
+    const LWZ_R11_SLOT: u32 = 0x8161_00A4;
 
     fn starts(a: &Analysis) -> Vec<(u32, u32, Source)> {
         a.functions
@@ -950,10 +1068,15 @@ mod tests {
         newer: bool,
     ) -> (Vec<u32>, Vec<u8>, usize) {
         let table = RDATA;
-        let mut code = vec![cmplwi(6, 11, 2), bc(12, 25, 1, 0)]; // bgt cr6, default (patched)
+        // The newer Absolute form reloads the index from the stack slot the
+        // bounds check read it from.
+        let reload = newer && kind == TableKind::Absolute;
+        let mut code = if reload { vec![LWZ_R11_SLOT] } else { vec![] };
+        let bgt = code.len() + 1;
+        code.extend([cmplwi(6, 11, 2), bc(12, 25, bgt, 0)]); // bgt cr6, default (patched)
         let tbl = match kind {
             TableKind::Absolute if newer => vec![
-                0x8161_00A4, // lwz r11, 0xa4(r1): the index reloaded
+                LWZ_R11_SLOT,
                 lis(12, table),
                 rlwinm(0, 11, 2),
                 addi(12, table),
@@ -1036,7 +1159,7 @@ mod tests {
         }
         let default = code.len();
         code.push(BLR);
-        code[1] = bc(12, 25, 1, default);
+        code[bgt] = bc(12, 25, bgt, default);
         let rdata = match kind {
             TableKind::Absolute => cases.iter().flat_map(|&c| at(c).to_be_bytes()).collect(),
             TableKind::Computed => cases.iter().map(|&c| ((c * 4) >> 2) as u8).collect(),
@@ -1113,6 +1236,51 @@ mod tests {
             let a = analyze(&image(&code, &[0; 16]), &Hooks::default());
             assert!(a.jump_tables.is_empty(), "{seq:x?}");
             assert!(a.problems.is_empty(), "{:?}", a.problems);
+        }
+    }
+
+    /// A bounds check on another register says nothing about the lookup's
+    /// index: no table from it (the case count would be someone else's).
+    #[test]
+    fn bounds_check_must_be_on_the_index() {
+        let (mut code, rdata, bctr) = switch(TableKind::Absolute);
+        assert_eq!(code[0], cmplwi(6, 11, 2));
+        code[0] = cmplwi(6, 10, 2);
+        let a = analyze(&image(&code, &rdata), &Hooks::default());
+        assert!(!a.jump_tables.contains_key(&at(bctr)));
+        assert!(
+            a.problems
+                .iter()
+                .any(|p| p.contains("without a bounds check")),
+            "{:?}",
+            a.problems
+        );
+
+        // A copy made before the compare ties the two registers:
+        // mr r10,r11; cmplwi cr6,r11,1; bgt; lis; addi; slwi r0,r10,2; lwzx; mtctr; bctr.
+        for copy in [true, false] {
+            let mut code = vec![
+                if copy { x(444, 11, 10, 11) } else { NOP },
+                cmplwi(6, 11, 1),
+                bc(12, 25, 2, 13),
+                lis(12, RDATA),
+                addi(12, RDATA),
+                rlwinm(0, 10, 2),
+                x(23, 0, 12, 0),
+                MTCTR_R0,
+                BCTR,
+            ];
+            code.extend([NOP, BLR, NOP, BLR, BLR]);
+            let rdata: Vec<u8> = [at(9), at(11)]
+                .iter()
+                .flat_map(|t| t.to_be_bytes())
+                .collect();
+            let a = analyze(&image(&code, &rdata), &Hooks::default());
+            assert_eq!(
+                a.jump_tables.get(&at(8)).map(|t| t.targets.clone()),
+                copy.then(|| vec![at(9), at(11)]),
+                "copy {copy}"
+            );
         }
     }
 
