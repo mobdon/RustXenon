@@ -219,10 +219,10 @@ fn pages(bytes: u64) -> u32 {
 }
 
 /// (statistics out): memory use in the console's layout, from the host's
-/// heaps. The record's size word must be set first. Everything the title
-/// holds counts against the console's physical memory (virtual memory,
-/// physical memory, pool and the image), as on the console, so a title
-/// that sizes its caches from what is left sees a console's numbers.
+/// heaps. The record's size word must be set first. The title's physical
+/// memory, pool and image count against the console's physical memory, so
+/// a title that sizes its caches from what is left sees close to a
+/// console's numbers; virtual memory does not (see below).
 pub fn mm_query_statistics(rt: &Runtime, c: &mut Context) {
     let p = arg(rt, c, 0);
     if p == 0 || rt.mem.read_u32(p) != STATISTICS_BYTES {
@@ -233,11 +233,19 @@ pub fn mm_query_statistics(rt: &Runtime, c: &mut Context) {
     let (virt, phys, pool) = (used(&kx.virt), used(&kx.phys), used(&kx.pool));
     let image = pages(rt.mem.read_u32(kx.module + 0x20).into());
     let total = pages((PHYS.1 - PHYS.0).into());
-    let title_pages = pages(virt) + pages(phys) + pages(pool) + image;
+    // shortcut: the host keeps no commit state (a reservation takes its
+    // whole range from the virtual heap and a decommit does nothing), so
+    // the virtual heap measures reserved address space, and counting it
+    // here would leave a title that reserves large ranges up front with no
+    // available pages. It is left out, which over-reports what is left;
+    // that is harmless while the virtual heap is separate from the 512 MB
+    // physical heap. Track committed pages in nt_allocate_virtual_memory
+    // if a title is seen to size itself from its committed virtual memory.
+    let title_pages = pages(phys) + pages(pool) + image;
     // The host's kernel runs outside guest memory; what it keeps in the
     // pool is counted with the title's pool. Stacks come from the virtual
-    // heap and count there; there is no title heap, page table or file
-    // cache in guest memory, and no system process.
+    // heap and are left out with it; there is no title heap, page table or
+    // file cache in guest memory, and no system process.
     let kernel_pages = 0;
     let title = [
         total.saturating_sub(title_pages),
@@ -248,6 +256,7 @@ pub fn mm_query_statistics(rt: &Runtime, c: &mut Context) {
         0,
         image,
         0,
+        // Reserved pages too, for want of commit state (see above).
         pages(virt),
         0,
         0,

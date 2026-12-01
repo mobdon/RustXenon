@@ -1581,6 +1581,20 @@ fn memory_statistics_follow_the_heaps() {
     call(rt, &mut c, memory::mm_free_physical_memory, &[0, a]);
     assert_eq!(during, (before.0 - 3, before.1 + 3));
     assert_eq!(query(&mut c), before);
+    // A large reservation (MEM_RESERVE, nothing committed) uses no
+    // physical memory: the available pages stay as they were.
+    let (base, size) = (0x4_1000, 0x4_1004);
+    rt.mem.write_u32(base, 0);
+    rt.mem.write_u32(size, 0x2000_0000);
+    let args = [base as u64, size as u64, 0x2000, 4];
+    assert_eq!(
+        call(rt, &mut c, memory::nt_allocate_virtual_memory, &args),
+        0
+    );
+    let reserved = query(&mut c);
+    let args = [base as u64, size as u64, 0x8000];
+    assert_eq!(call(rt, &mut c, memory::nt_free_virtual_memory, &args), 0);
+    assert_eq!(reserved, before);
 }
 
 #[test]
