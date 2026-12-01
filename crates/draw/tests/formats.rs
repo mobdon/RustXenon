@@ -1594,6 +1594,57 @@ fn fixed16_target_multiply_blend_scales_the_value() {
     assert_eq!(shorts(&texel(&raw, W, 8, 40, 40)), [0x0800; 4]);
 }
 
+/// A k_16_16_16_16 target cleared through a 4x MSAA view at half its
+/// pitch (the same EDRAM tiles; how a light buffer is cleared) takes the
+/// clear texel for texel, where it kept its older value (2.0, 0x0800)
+/// before: the view's 0.5, 0.25, 1 and 0.75.
+#[test]
+fn fixed16_target_takes_the_half_pitch_msaa_clear() {
+    use xenon_draw::formats::DEST_16_16_16_16;
+    let Some(mut d) = drawer() else { return };
+    if !d.snorm16() {
+        eprintln!("SKIP: the host cannot render into 16-bit snorm");
+        return;
+    }
+    const MSAA_4X: u32 = 2 << 16;
+    let mut mem = memory();
+    mem.write_words(VERTS, &corner_triangle(128.0));
+    let mut s = Stream::default();
+    s.setup()
+        .regs(RB_COLOR_INFO, &[RT_16_16_16_16 << 16])
+        .shader(false, &vs_color())
+        .shader(true, &ps_const())
+        .vertex_fetch(0, VERTS, 12);
+    c0(&mut s, [2.0; 4]).draw_auto(PRIM_TRI_LIST, 3);
+    s.regs(RB_SURFACE_INFO, &[(W / 2) | MSAA_4X]);
+    c0(&mut s, [0.5, 0.25, 1.0, 0.75]).draw_auto(PRIM_TRI_LIST, 3);
+    // Back at pitch W, a resolve reads the target.
+    s.regs(RB_SURFACE_INFO, &[W]).resolve_with(
+        &mut mem,
+        (W, H),
+        COPY_CONVERT,
+        (DEST, W | (H << 16), dest_info(DEST_16_16_16_16, 0, false)),
+        [0; 3],
+    );
+    let report = run(&mut d, &s, &mut mem);
+    assert_eq!((report.draws, report.resolves), (2, 1), "{report:?}");
+    assert!(report.unsupported.is_empty(), "{report:?}");
+    assert!(
+        !report.warnings.iter().any(|w| w.contains("aliases")),
+        "{report:?}"
+    );
+    let raw = d
+        .read_render_target_raw(key(TargetFormat::Rgba16Fixed), 0, 0, W, H)
+        .unwrap();
+    for (x, y) in [(2, 2), (W - 1, H - 1)] {
+        assert_eq!(
+            shorts(&texel(&raw, W, 8, x, y)),
+            [0x0200, 0x0100, 0x0400, 0x0300],
+            "({x}, {y}) {report:?}"
+        );
+    }
+}
+
 /// k_16_16_FLOAT as Rg16Float: a clear writes the two halves of
 /// RB_COLOR_CLEAR, a resolve to 16_16_FLOAT copies them, one to 8_8_8_8
 /// (GPU) gets blue and alpha 0 (Xenia unpacks only red and green).

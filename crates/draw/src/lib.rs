@@ -1631,11 +1631,12 @@ fn edram_range(k: RenderTargetKey, rows: u32, msaa: u32) -> (u32, u32) {
 }
 
 /// Whether the EDRAM word of a target of format `a` can be transferred to
-/// one of format `b`: between k_8_8_8_8 colour, kD24S8 and kD24FS8, and
-/// between k_2_10_10_10 and k_2_10_10_10_FLOAT.
-// shortcut: other colour formats (k_32_FLOAT, 16_16, ...) are not
-// transferred, only reported; add their word conversions to transfer.wgsl
-// when a capture aliases them.
+/// one of format `b`: between k_8_8_8_8 colour, kD24S8 and kD24FS8,
+/// between k_2_10_10_10 and k_2_10_10_10_FLOAT, and from a k_16_16 or
+/// k_16_16_16_16 target to its own format at another pitch or sample count.
+// shortcut: other colour formats (k_32_FLOAT, 16_16 to 16_16_16_16, ...)
+// are not transferred, only reported; add their word conversions to
+// transfer.wgsl when a capture aliases them.
 fn transferable(a: TargetFormat, b: TargetFormat) -> bool {
     let word = |f: TargetFormat| f == TargetFormat::Rgba8 || f.is_depth();
     // 2_10_10_10 and its 7e3 float form: one 10:10:10:2 word, which games
@@ -1643,7 +1644,11 @@ fn transferable(a: TargetFormat, b: TargetFormat) -> bool {
     // shortcut: only between the two formats, not 7e3 to 7e3 at another
     // pitch or sample count; widen when a capture needs that resample.
     let ten = |f: TargetFormat| matches!(f, TargetFormat::Rgb10a2 | TargetFormat::Float7e3);
-    (word(a) && word(b)) || (ten(a) && ten(b) && a != b)
+    // A fixed-point target cleared through a 4x MSAA view at half its
+    // pitch (one clear rectangle for most of a light buffer) must see the
+    // clear: the texel copies as it is.
+    let fixed16_resample = a == b && a.is_snorm16();
+    (word(a) && word(b)) || (ten(a) && ten(b) && a != b) || fixed16_resample
 }
 
 /// Whether colour targets `a` and `b`, each with its msaa_samples, are one
@@ -6966,11 +6971,12 @@ impl Drawer {
             ("transfer_20e4", if float20e4 { 1.0 } else { 0.0 }),
             ("transfer_bit", f64::from(bit)),
         ];
-        // transfer.wgsl's word layouts; Rgba16Float only hosts 7e3 here
-        // (`transferable`).
+        // transfer.wgsl's word layouts; Rgba16Float only hosts 7e3 here,
+        // and snorm16 only goes to its own format (`transferable`).
         let word = |f: wgpu::TextureFormat| match f {
             wgpu::TextureFormat::Rgb10a2Unorm => 1.0,
             wgpu::TextureFormat::Rgba16Float => 2.0,
+            wgpu::TextureFormat::Rg16Snorm | wgpu::TextureFormat::Rgba16Snorm => 3.0,
             _ => 0.0,
         };
         let color_constants = [("src_word", word(src)), ("dst_word", word(dst))];
