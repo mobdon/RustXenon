@@ -4,6 +4,10 @@
 
 use super::*;
 
+/// Name of a render client's host thread, before the client's number: the
+/// thread report reads it to say what the thread runs.
+pub const AUDIO_THREAD_PREFIX: &str = "audio-";
+
 /// (callback record, driver out). The record holds the callback and its
 /// argument. The callback asks the title for the next 256-sample frame;
 /// it runs on a thread of its own at the console's rate (48 kHz / 256, one
@@ -21,7 +25,9 @@ pub fn x_audio_register_render_driver_client(rt: &Runtime, c: &mut Context) {
         let ticks = !TICKING.swap(true, Ordering::Relaxed);
         let rt = crate::runtime();
         std::thread::Builder::new()
-            .name(format!("audio-{n}"))
+            .name(format!("{AUDIO_THREAD_PREFIX}{n}"))
+            // It runs the title's render callback.
+            .stack_size(xenon_rt::runtime::THREAD_STACK)
             .spawn(move || {
                 let (base, _) = super::threads::new_context(&rt, 64 << 10);
                 let period = std::time::Duration::from_nanos(5_333_333);

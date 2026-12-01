@@ -6,6 +6,8 @@
 
 //! The typed commands the recorder produces.
 
+use std::fmt;
+
 use crate::regs::{self, RegisterFile};
 use crate::xenos::{sign_extend, CopyCommand, Endian, IndexFormat, PrimitiveType, VertexFetch};
 
@@ -200,6 +202,31 @@ impl WaitRegMem {
             7 => true,
             _ => false,
         }
+    }
+}
+
+/// [`WaitRegMem::matches`]' compare functions, by `function`.
+const COMPARE_NAMES: [&str; 8] = ["never", "<", "<=", "==", "!=", ">=", ">", "always"];
+
+/// The condition the wait polls for, e.g. `memory 0x00012340 (E8in32) &
+/// 0xFFFFFFFF == 0x00000001`, for a log line about a wait that does not end.
+impl fmt::Display for WaitRegMem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.memory {
+            write!(f, "memory 0x{:08X} ({:?})", self.poll_addr, self.endian)?;
+        } else {
+            write!(f, "register 0x{:04X}", self.poll_addr)?;
+        }
+        // Only functions 0..=7 come from the packet's 3-bit field; any other
+        // never matches, as "never" does.
+        let compare = COMPARE_NAMES
+            .get(self.function as usize)
+            .unwrap_or(&COMPARE_NAMES[0]);
+        write!(
+            f,
+            " & 0x{:08X} {compare} 0x{:08X}",
+            self.mask, self.reference
+        )
     }
 }
 

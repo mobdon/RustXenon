@@ -261,8 +261,12 @@ pub fn nt_set_timer_ex(rt: &Runtime, c: &mut Context) {
     let KObj::Timer(e, gen) = &*o else {
         return ret(c, STATUS_INVALID_HANDLE);
     };
-    if arg(rt, c, 2) != 0 {
-        eprintln!("[kernel] timer completion routines are not run");
+    let routine = arg(rt, c, 2);
+    if routine != 0 {
+        super::gpu::capture::note(
+            "kernel",
+            &format!("timer completion routine {routine:#x} not run"),
+        );
     }
     let mine = gen.fetch_add(1, Ordering::SeqCst) + 1;
     e.reset();
@@ -297,16 +301,22 @@ pub fn nt_cancel_timer(rt: &Runtime, c: &mut Context) {
     ret(c, STATUS_SUCCESS);
 }
 
+/// The highest dispatcher header type (a synchronization timer). A header
+/// with a higher type byte is no dispatcher object.
+const LAST_DISPATCHER_TYPE: u8 = 9;
+
 /// What a stall report says about the guest object at `a`: its kind and
-/// state, and for a lock the thread holding it.
+/// state, for a lock the thread holding it, and the header's type byte.
+/// Any type byte becomes an object (see [`from_header`]), so a wait on a
+/// pointer to something else shows here as a type no dispatcher has.
 pub fn describe(rt: &Runtime, a: u32) -> String {
     let held = |m: &CriticalSection| match m.owner() {
         Some(id) => format!("held by {}", crate::thread_name(id)),
         None => "free".into(),
     };
     let set = |e: &Event| if e.is_set() { "set" } else { "not set" };
-    match rt.find_object::<KObj>(a).as_deref() {
-        None => "no host object".into(),
+    let state = match rt.find_object::<KObj>(a).as_deref() {
+        None => return "no host object".into(),
         Some(KObj::Event(e)) => format!("event, {}", set(e)),
         Some(KObj::Thread(e)) => {
             format!("thread, {}", if e.is_set() { "ended" } else { "running" })
@@ -315,7 +325,15 @@ pub fn describe(rt: &Runtime, a: u32) -> String {
         Some(KObj::Semaphore(s)) => format!("semaphore, count {}", s.count()),
         Some(KObj::Mutant(m)) => format!("mutant, {}", held(m)),
         Some(KObj::Section(m)) => format!("critical section, {}", held(m)),
-    }
+    };
+    // Read only where a host object is: the guest used that memory as one.
+    let ty = rt.mem.read_u8(a);
+    let odd = if ty > LAST_DISPATCHER_TYPE {
+        " (no dispatcher object has it)"
+    } else {
+        ""
+    };
+    format!("{state}, header type {ty:#04x}{odd}")
 }
 
 /// Waits for one object: STATUS_SUCCESS or STATUS_TIMEOUT.
@@ -613,6 +631,8 @@ pub fn interlocked_pop_entry_slist(rt: &Runtime, c: &mut Context) {
 // ---- spin locks and interrupt levels -----------------------------------------
 
 /// Spin locks are a guest word holding the owner (its control region).
+/// Waiting for a lock this control region already holds would spin for
+/// ever, so that stops instead.
 fn spin(rt: &Runtime, c: &Context, a: u32, once: bool) -> bool {
     let me = c.r[13] as u32;
     loop {
@@ -622,6 +642,14 @@ fn spin(rt: &Runtime, c: &Context, a: u32, once: bool) -> bool {
         if once {
             return false;
         }
+        // A DPC runs at insert time on its inserter's control region (see
+        // ke_insert_queue_dpc), the likely way to get here.
+        assert!(
+            rt.mem.read_u32(a) != me,
+            "spin lock {a:#010x} taken again by the thread holding it (control region \
+             {me:#010x}), which would spin for ever; a DPC routine run at insert time \
+             takes a lock its inserter holds?"
+        );
         std::hint::spin_loop();
         std::thread::yield_now();
     }

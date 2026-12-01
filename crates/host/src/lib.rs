@@ -28,6 +28,7 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+use xenon_rt::runtime::GUEST_THREAD_PREFIX;
 use xenon_rt::{Context, GuestMemory, Runtime};
 
 /// Guest address space: the whole 32-bit range (pages are only touched
@@ -132,17 +133,20 @@ pub fn ms() -> u32 {
     START.get_or_init(Instant::now).elapsed().as_millis() as u32
 }
 
-/// One line per guest thread: its last import and how long ago, and its
-/// last call target.
+/// One line per guest thread: which one it is, its last import and how long
+/// ago, and its last call target. Then the guest threads that never called
+/// the kernel, which have no activity to show.
 fn activity_report() {
     let now = ms();
     // Copied out: describing a lock owner looks the list up again.
     let all: Vec<_> = ACTIVITY.lock().unwrap().clone();
+    let guests = guest_summaries();
     for (name, _, a) in all.iter() {
         let imp = a.import.load(Ordering::Relaxed);
         let what = kernel::import_name(imp).unwrap_or_else(|| "-".into());
         log(&format!(
-            "  {name:<10} last import {what}({:#x}) {} ms ago, last call {:#010x}",
+            "  {name:<10}{} last import {what}({:#x}) {} ms ago, last call {:#010x}",
+            in_brackets(&thread_label(name, &guests)),
             a.arg0.load(Ordering::Relaxed),
             now.saturating_sub(a.at_ms.load(Ordering::Relaxed)),
             a.call.load(Ordering::Relaxed)
@@ -173,6 +177,86 @@ fn activity_report() {
             log(&format!("             returns to {}", bt.join(" ")));
         }
     }
+    let hosts: Vec<&str> = all.iter().map(|e| e.0.as_str()).collect();
+    for g in silent_guests(&guests, &hosts) {
+        log(&format!(
+            "  {GUEST_THREAD_PREFIX}{:<4} ({}) no kernel call yet: suspended since it was \
+             created, or running without one",
+            g.id,
+            guest_label(g)
+        ));
+    }
+}
+
+/// The guest threads as [`thread_label`] reads them; none while the kernel
+/// is not installed or its thread table stays locked.
+fn guest_summaries() -> Vec<kernel::threads::Summary> {
+    // The kernel is installed before RT is set.
+    RT.get()
+        .and_then(|rt| kernel::threads::summaries(rt))
+        .unwrap_or_default()
+}
+
+/// The runtime id of a guest thread's host thread `host`.
+fn guest_id(host: &str) -> Option<u32> {
+    host.strip_prefix(GUEST_THREAD_PREFIX)?.parse().ok()
+}
+
+/// Who host thread `host` is, for the thread report and the stop line: a
+/// guest thread (see [`guest_label`]), or what a host thread that runs
+/// guest callbacks runs. Empty for other host threads.
+fn thread_label(host: &str, guests: &[kernel::threads::Summary]) -> String {
+    if let Some(id) = guest_id(host) {
+        return guests
+            .iter()
+            .find(|g| g.id == id)
+            .map_or_else(|| format!("guest thread {id}"), guest_label);
+    }
+    let role = match host {
+        kernel::video::GPU_THREAD => {
+            "runs the graphics interrupt callback for the command processor"
+        }
+        kernel::video::VBLANK_THREAD => {
+            "runs the graphics interrupt callback for the vertical blank"
+        }
+        h if h.starts_with(kernel::audio::AUDIO_THREAD_PREFIX) => "runs the audio render callback",
+        _ => "",
+    };
+    role.into()
+}
+
+/// A guest thread's id, entry, the name the title gave it and whether it
+/// ended.
+fn guest_label(g: &kernel::threads::Summary) -> String {
+    let name = g.name.as_ref().map_or(String::new(), |n| format!(" {n:?}"));
+    let ended = if g.ended { ", ended" } else { "" };
+    format!(
+        "guest thread {}{name}, entry {:#010x}{ended}",
+        g.id, g.entry
+    )
+}
+
+/// ` (label)`, or nothing for an empty label.
+fn in_brackets(label: &str) -> String {
+    if label.is_empty() {
+        String::new()
+    } else {
+        format!(" ({label})")
+    }
+}
+
+/// The running guest threads with no host thread among `hosts` (the
+/// threads with activity): those that never called the kernel. Id 0 is a
+/// thread still being created.
+fn silent_guests<'a>(
+    guests: &'a [kernel::threads::Summary],
+    hosts: &[&str],
+) -> Vec<&'a kernel::threads::Summary> {
+    guests
+        .iter()
+        .filter(|g| g.id != 0 && !g.ended)
+        .filter(|g| !hosts.iter().any(|&h| guest_id(h) == Some(g.id)))
+        .collect()
 }
 
 /// Return addresses found by walking the guest stack's back chain from the
@@ -790,7 +874,7 @@ pub fn run(sha256: &str, regs: &[fn(&mut Runtime)]) -> ExitCode {
     for r in regs {
         r(&mut rt);
     }
-    kernel::install(
+    let stand_ins = kernel::install(
         &mut rt,
         &kernel::Setup {
             file: &file,
@@ -801,6 +885,9 @@ pub fn run(sha256: &str, regs: &[fn(&mut Runtime)]) -> ExitCode {
             net,
         },
     );
+    for line in stand_ins {
+        log(&line);
+    }
     // After the kernel: the hook needs the thunk range.
     install_trace(&mut rt);
     vehicle::install(&mut rt, sha256);
@@ -834,7 +921,7 @@ pub fn run(sha256: &str, regs: &[fn(&mut Runtime)]) -> ExitCode {
 
     let t0 = Instant::now();
     let mut last = 0;
-    let mut stalled = 0;
+    let mut stalled = 0u32;
     while t0.elapsed() < Duration::from_secs(seconds) {
         std::thread::sleep(Duration::from_secs(1));
         let swaps = kernel::k().swaps.load(Ordering::Relaxed);
@@ -850,9 +937,9 @@ pub fn run(sha256: &str, regs: &[fn(&mut Runtime)]) -> ExitCode {
             stalled += 1;
             // A stall with memory to spare is a wait, not exhaustion: say
             // where each thread is.
-            if stalled == 3 {
+            if stall_report_due(stalled) {
                 log(&format!(
-                    "no new frames for 3 s; command processor state {}, last unmet wait on {:#x}, {} rounds, {} interrupts; threads:",
+                    "no new frames for {stalled} s; command processor state {}, last unmet wait on {:#x}, {} rounds, {} interrupts; threads:",
                     kernel::gpu::STATE.load(Ordering::Relaxed),
                     kernel::gpu::WAIT_ON.load(Ordering::Relaxed),
                     kernel::gpu::ROUNDS.load(Ordering::Relaxed),
@@ -867,6 +954,18 @@ pub fn run(sha256: &str, regs: &[fn(&mut Runtime)]) -> ExitCode {
     }
     report();
     ExitCode::SUCCESS
+}
+
+/// Seconds without a new frame before the first stall report.
+const STALL_REPORT_FIRST: u32 = 3;
+
+/// Whether a stall of `stalled` seconds gets a thread report: at
+/// [`STALL_REPORT_FIRST`] seconds, then each time the stall has doubled
+/// (6, 12, 24 s ...). A later report shows whether the threads moved, as
+/// when a stall during loading hides a later deadlock, and doubling keeps a
+/// long stall from filling the log.
+fn stall_report_due(stalled: u32) -> bool {
+    stalled % STALL_REPORT_FIRST == 0 && (stalled / STALL_REPORT_FIRST).is_power_of_two()
 }
 
 /// The system allocator, counting the bytes Rust code holds, so the run
@@ -975,11 +1074,13 @@ fn host_rss() -> Option<u64> {
 }
 
 /// Stops the run: the reason, this thread's last calls and guest return
-/// addresses, then the full report (every thread). Never returns.
+/// addresses, then the guest functions on its host stack and the full
+/// report (every thread). Never returns.
 fn stop(why: &str) -> ! {
     claim_stop(101);
     let name = std::thread::current().name().unwrap_or("?").to_string();
-    log(&format!("STOP in {name}: {why}"));
+    let label = in_brackets(&thread_label(&name, &guest_summaries()));
+    log(&format!("STOP in {name}{label}: {why}"));
     log(&format!(
         "recent calls: {}",
         hex_list(&MINE.with(|m| m.recent()))
@@ -1000,19 +1101,135 @@ fn stop(why: &str) -> ! {
             ));
         }
     }
+    // Captured here, on the stopping thread (for a wild access on Linux,
+    // on the small signal stack the fault handler runs on; the rt crate's
+    // guard test checks a capture fits there). Named on a thread of its own,
+    // since naming reads the program's symbols, which can be slow.
+    let host_stack = std::backtrace::Backtrace::force_capture();
     // Taken before the report, whose lines would push these off the screen.
     let mut lines = tail();
     lines.push("The full report follows in rustxenon-play.log.".into());
     // The kernel is installed before RT is set; without it there is
-    // nothing to report.
+    // nothing to report. Each part has its own time limit, so slow symbol
+    // loading cannot cost the report its time.
     if RT.get().is_some() {
-        report();
+        let guest_functions = stop_step(
+            "naming the guest functions on the host stack",
+            "still loading the program's symbols",
+            move || guest_frames_line(&host_stack.to_string()),
+        );
+        if let Some(line) = guest_functions {
+            log(&line);
+        }
+        stop_step(
+            "the report",
+            "waiting on a lock the stopped thread holds (its last line above shows where)",
+            report,
+        );
     }
     show(101, lines)
 }
 
+/// Most generated guest functions a stop lists from the host stack.
+const GUEST_FRAMES_SHOWN: usize = 32;
+
+/// The stop's line of generated guest functions found in `backtrace`, the
+/// text of the stopping thread's host backtrace. Each guest function is a
+/// host function named by its address and calls the next through the
+/// runtime, so this is the exact guest call chain even where the guest
+/// stack walk is stale (code that called no import since) or impossible.
+fn guest_frames_line(backtrace: &str) -> String {
+    let frames = guest_frames(backtrace);
+    if frames.is_empty() {
+        "guest functions on the host stack: none found (no recompiled code ran on this \
+         thread, or the program has no symbol names for it)"
+            .into()
+    } else {
+        format!(
+            "guest functions on the host stack, newest first: {}",
+            frames.join(" ")
+        )
+    }
+}
+
+/// The generated guest functions in a host backtrace's text, newest first
+/// and at most [`GUEST_FRAMES_SHOWN`]: `f_` and eight hex digits (a guest
+/// address), maybe with the suffix of a split part (`_p1`) or a setjmp
+/// body (`_at`).
+pub fn guest_frames(backtrace: &str) -> Vec<&str> {
+    // Frame lines read "<n>: <path>::<name>"; source lines read "at <file>".
+    backtrace
+        .lines()
+        .filter_map(|l| l.trim_start().split_once(": "))
+        .filter_map(|(_, symbol)| symbol.rsplit("::").next())
+        .filter(|name| is_guest_function(name))
+        .take(GUEST_FRAMES_SHOWN)
+        .collect()
+}
+
+/// Whether `name` is a generated guest function's (see [`guest_frames`]).
+fn is_guest_function(name: &str) -> bool {
+    const ADDRESS_DIGITS: usize = 8;
+    let Some(rest) = name.strip_prefix("f_") else {
+        return false;
+    };
+    let digits = |s: &str, hex: bool| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_digit() || hex && matches!(b, b'a'..=b'f'))
+    };
+    let (Some(address), Some(suffix)) = (rest.get(..ADDRESS_DIGITS), rest.get(ADDRESS_DIGITS..))
+    else {
+        return false;
+    };
+    let part = |s: &str| s.strip_prefix("_p").is_some_and(|n| digits(n, false));
+    digits(address, true) && (suffix.is_empty() || suffix == "_at" || part(suffix))
+}
+
+/// Longest a stop waits for each part of its report. The report reads
+/// state behind many locks, and the panic hook runs before unwinding frees
+/// the ones the stopping thread holds: waiting on one of those would keep
+/// the stop screen and the exit away for good.
+const STOP_REPORT_WAIT: Duration = Duration::from_secs(5);
+
+/// Runs `f` on a thread of its own and waits at most `limit` for its
+/// result: `None` if it did not finish (the thread is left behind and its
+/// result dropped), an error if no thread could be started.
+fn run_within<T: Send + 'static>(
+    limit: Duration,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> std::io::Result<Option<T>> {
+    let (done, wait) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("stop-report".into())
+        .spawn(move || {
+            let _ = done.send(f());
+        })?;
+    Ok(wait.recv_timeout(limit).ok())
+}
+
+/// One part of a stop's report, `what`, run with [`run_within`] and
+/// [`STOP_REPORT_WAIT`]: its result, or `None` after a line that says why
+/// there is none. `likely` says what a part that runs out of time is
+/// likely doing.
+fn stop_step<T: Send + 'static>(
+    what: &str,
+    likely: &str,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let why = match run_within(STOP_REPORT_WAIT, f) {
+        Ok(Some(result)) => return Some(result),
+        Ok(None) => format!(
+            "{what} did not finish within {} s, likely {likely}; going on without it",
+            STOP_REPORT_WAIT.as_secs()
+        ),
+        Err(e) => format!("could not start {what}: {e}"),
+    };
+    log(&why);
+    None
+}
+
 fn report() {
-    kernel::audio::finish_wav();
     let kx = kernel::k();
     log(&format!(
         "frames presented: {}",
@@ -1040,9 +1257,12 @@ fn report() {
     activity_report();
     let calls = kernel::call_report();
     log(&format!("imports called: {} distinct", calls.len()));
-    for (n, c) in calls.iter().take(40) {
+    for (n, c) in &calls {
         log(&format!("  {c:>10} {n}"));
     }
+    // Last: it may still mix what is queued, and everything above matters
+    // more to a stop.
+    kernel::audio::finish_wav();
 }
 
 /// `XENON_MEMWATCH=<hex addr>:<hex len>`: polls a guest range every
@@ -1221,6 +1441,115 @@ mod tests {
             super::MINE.with(|m| m.wait.load(super::Ordering::Relaxed)),
             0
         );
+    }
+
+    /// A stop report stuck on a lock is left behind after the wait, so the
+    /// stop still reaches its screen and exit; one that finishes hands back
+    /// its result.
+    #[test]
+    fn a_report_stuck_on_a_held_lock_is_left_behind() {
+        use std::time::{Duration, Instant};
+        static HELD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let held = HELD.lock().unwrap();
+        let wait = Duration::from_millis(100);
+        let t = Instant::now();
+        let stuck = super::run_within(wait, || drop(HELD.lock()));
+        assert!(matches!(stuck, Ok(None)), "{stuck:?}");
+        assert!(t.elapsed() >= wait && t.elapsed() < 20 * wait);
+        drop(held);
+        let done = super::run_within(Duration::from_secs(10), || 7);
+        assert!(matches!(done, Ok(Some(7))), "{done:?}");
+    }
+
+    /// Generated functions are picked out of a backtrace's frame lines,
+    /// with their part and setjmp suffixes, and nothing that only looks
+    /// like one. (tests/kernel.rs checks a real backtrace.)
+    #[test]
+    fn guest_frames_keeps_only_generated_functions_newest_first() {
+        let text = "   0: std::backtrace::Backtrace::force_capture
+             at /rustc/library/std/src/backtrace.rs:312:13
+   1: game_code_2::f_82001234_p2
+             at ./gen/game_code_2/src/lib.rs:10:5
+   2: game_code_2::f_82001234
+   3: game_code_0::f_8200abcd_at
+   4: game_code_0::f_8200abcd::{{closure}}
+   5: other::f_8200abc
+   6: other::f_8200ABCD
+   7: other::f_8200abcd_q1
+   8: other::f_8200abcd_p
+   9: other::xf_8200abcd
+  10: xenon_rt::runtime::Runtime::call_fast
+  11: game_code_1::f_82000010";
+        assert_eq!(
+            super::guest_frames(text),
+            ["f_82001234_p2", "f_82001234", "f_8200abcd_at", "f_82000010"]
+        );
+        assert!(super::guest_frames_line(text)
+            .ends_with("newest first: f_82001234_p2 f_82001234 f_8200abcd_at f_82000010"));
+        assert!(super::guest_frames_line("   0: main").contains("none found"));
+        let deep: String = (0..100u32)
+            .map(|i| format!("{i}: g::f_{:08x}\n", 0x8200_0000 + 4 * i))
+            .collect();
+        assert_eq!(super::guest_frames(&deep).len(), super::GUEST_FRAMES_SHOWN);
+    }
+
+    fn summary(id: u32, name: Option<&str>, ended: bool) -> super::kernel::threads::Summary {
+        super::kernel::threads::Summary {
+            id,
+            entry: 0x8200_0000 + id,
+            name: name.map(Into::into),
+            ended,
+        }
+    }
+
+    /// Guest threads are named by id, entry, the title's name and whether
+    /// they ended; the callback threads by what they run; others not at all.
+    #[test]
+    fn thread_labels_say_which_thread_is_which() {
+        use super::thread_label;
+        let guests = [summary(3, Some("Loader"), false), summary(4, None, true)];
+        assert_eq!(
+            thread_label("guest-3", &guests),
+            "guest thread 3 \"Loader\", entry 0x82000003"
+        );
+        assert_eq!(
+            thread_label("guest-4", &guests),
+            "guest thread 4, entry 0x82000004, ended"
+        );
+        // Not in the table (yet, or the table was busy).
+        assert_eq!(thread_label("guest-9", &guests), "guest thread 9");
+        let audio = format!("{}0", super::kernel::audio::AUDIO_THREAD_PREFIX);
+        assert!(thread_label(&audio, &guests).contains("audio render callback"));
+        let gpu = super::kernel::video::GPU_THREAD;
+        assert!(thread_label(gpu, &guests).contains("command processor"));
+        let vblank = super::kernel::video::VBLANK_THREAD;
+        assert!(thread_label(vblank, &guests).contains("vertical blank"));
+        assert_eq!(thread_label("window", &guests), "");
+        assert_eq!(thread_label("guest-x", &guests), "");
+        assert_eq!(super::in_brackets(""), "");
+        assert_eq!(super::in_brackets("gpu"), " (gpu)");
+    }
+
+    /// Threads that never called the kernel are those running with no
+    /// activity row; ended ones and one still being created are left out.
+    #[test]
+    fn silent_guests_are_the_running_ones_without_activity() {
+        let guests = [
+            summary(0, None, false),
+            summary(1, None, false),
+            summary(2, None, false),
+            summary(3, None, true),
+            summary(12, None, false),
+        ];
+        let silent = super::silent_guests(&guests, &["main", "guest-1", "guest-12x", "audio-2"]);
+        let ids: Vec<u32> = silent.iter().map(|g| g.id).collect();
+        assert_eq!(ids, [2, 12]);
+    }
+
+    #[test]
+    fn stall_reports_come_at_three_seconds_then_each_doubling() {
+        let due: Vec<u32> = (0..=100).filter(|&s| super::stall_report_due(s)).collect();
+        assert_eq!(due, [3, 6, 12, 24, 48, 96]);
     }
 
     #[test]

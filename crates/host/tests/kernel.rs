@@ -17,6 +17,14 @@ const TITLE_ID: u32 = 0x1234_5678;
 /// VdGlobalXamDevice (447): slots in the tests' scratch memory.
 const HARDWARE_INFO_SLOT: u32 = 0x5_0F00;
 const XAM_DEVICE_SLOT: u32 = 0x5_0F04;
+/// A variable of a library other than the kernel, which the host leaves
+/// as the loader wrote it.
+const OTHER_LIBRARY: &str = "other.xex";
+const OTHER_VARIABLE_SLOT: u32 = 0x5_0F08;
+/// A kernel function thunk the host has no function for. No test calls
+/// it: it would stop the process.
+const MISSING_THUNK: u32 = 0x8200_0400;
+const MISSING_ORDINAL: u16 = u16::MAX;
 
 /// A kernel variable import of the test image.
 fn variable(ordinal: u16, address: u32) -> Import {
@@ -62,6 +70,8 @@ fn thread_entry(rt: &Runtime, c: &mut Context) {
 struct Env {
     rt: Arc<Runtime>,
     game: std::path::PathBuf,
+    /// The lines [`kernel::install`] gave for the start-up log.
+    stand_ins: Vec<String>,
 }
 
 /// The shared kernel, held by one test at a time: tests count and free
@@ -105,6 +115,18 @@ fn shared_env() -> &'static Env {
             imports: vec![
                 variable(342, HARDWARE_INFO_SLOT),
                 variable(447, XAM_DEVICE_SLOT),
+                Import {
+                    library: OTHER_LIBRARY.into(),
+                    ordinal: 1,
+                    address: OTHER_VARIABLE_SLOT,
+                    thunk: false,
+                },
+                Import {
+                    library: "xboxkrnl.exe".into(),
+                    ordinal: MISSING_ORDINAL,
+                    address: MISSING_THUNK,
+                    thunk: true,
+                },
             ],
             exception_table: vec![],
         };
@@ -127,7 +149,8 @@ fn shared_env() -> &'static Env {
         rt.set_override(THREAD_ENTRY, thread_entry);
         rt.set_override(QUICK_ENTRY, quick_entry);
         rt.set_override(DPC_ENTRY, dpc_entry);
-        kernel::install(
+        rt.set_override(NAMING_ENTRY, naming_entry);
+        let stand_ins = kernel::install(
             &mut rt,
             &Setup {
                 file: &file,
@@ -140,7 +163,11 @@ fn shared_env() -> &'static Env {
         );
         let rt = rt.share();
         xenon_host::set_runtime(rt.clone());
-        Env { rt, game }
+        Env {
+            rt,
+            game,
+            stand_ins,
+        }
     })
 }
 
@@ -289,6 +316,26 @@ fn threads_events_and_tls() {
         0x1234,
         "TLS value read back in the thread"
     );
+}
+
+/// A context that runs a callback (audio, interrupts) is no thread of the
+/// thread table, yet its dynamic TLS slots keep what it stores.
+#[test]
+fn callback_contexts_keep_their_tls() {
+    let e = env();
+    let rt = &e.rt;
+    let mut c = thread_ctx(rt);
+    let slot = call(rt, &mut c, threads::ke_tls_alloc, &[]);
+    assert_ne!(slot, u64::from(u32::MAX), "a free slot");
+    assert_eq!(
+        call(rt, &mut c, threads::ke_tls_set_value, &[slot, 0x5678]),
+        1
+    );
+    assert_eq!(call(rt, &mut c, threads::ke_tls_get_value, &[slot]), 0x5678);
+    // Another context's slot is its own.
+    let mut other = thread_ctx(rt);
+    assert_eq!(call(rt, &mut other, threads::ke_tls_get_value, &[slot]), 0);
+    call(rt, &mut c, threads::ke_tls_free, &[slot]);
 }
 
 #[test]
@@ -1079,7 +1126,10 @@ fn stall_report_names_the_lock_holder() {
     let cs = 0x3_2000u64;
     let mut c = ctx(0x1_C000);
     call(rt, &mut c, objects::rtl_initialize_critical_section, &[cs]);
-    assert_eq!(objects::describe(rt, cs as u32), "critical section, free");
+    assert_eq!(
+        objects::describe(rt, cs as u32),
+        "critical section, free, header type 0x01"
+    );
     let rt2 = rt.clone();
     std::thread::Builder::new()
         .name("holder".into())
@@ -1094,9 +1144,21 @@ fn stall_report_names_the_lock_holder() {
         .unwrap();
     assert_eq!(
         objects::describe(rt, cs as u32),
-        "critical section, held by holder"
+        "critical section, held by holder, header type 0x01"
     );
     assert_eq!(objects::describe(rt, 0x3_2100), "no host object");
+    // A wait on a pointer to something else (here a code address, as the
+    // first word of a vtable holds) makes an event of it; the report shows
+    // the type byte no dispatcher object has.
+    let not_an_object = 0x3_2200;
+    rt.mem.write_u32(not_an_object, 0x8200_1234);
+    // The signal word, which the report reads as the event's state.
+    rt.mem.write_u32(not_an_object + 4, 0);
+    objects::get(rt, not_an_object);
+    assert_eq!(
+        objects::describe(rt, not_an_object),
+        "event, not set, header type 0x82 (no dispatcher object has it)"
+    );
 }
 
 #[test]
@@ -2526,4 +2588,217 @@ fn hardware_info_has_six_processors_and_no_flags() {
     let device = rt.mem.read_u32(XAM_DEVICE_SLOT);
     assert_ne!(device, 0);
     assert_eq!(rt.mem.read_u32(device), 0);
+}
+
+/// Each import the host only stands in for is named in the line of its
+/// kind: a function it has none for, a kernel variable it does not know,
+/// a variable of another library. Known imports are in none.
+#[test]
+fn install_names_each_stand_in_by_kind() {
+    let e = env();
+    assert_eq!(
+        e.stand_ins,
+        [
+            format!(
+                "[kernel] imports with no host function (each stops the run when called): xboxkrnl#{MISSING_ORDINAL}"
+            ),
+            "[kernel] kernel variables given a zeroed block: xboxkrnl#447".to_string(),
+            format!("[kernel] variables of other libraries left unwritten: {OTHER_LIBRARY}#1"),
+        ]
+    );
+}
+
+/// With a heap's lock held (as by a thread stopped while allocating), the
+/// memory line names that heap busy instead of waiting for it.
+#[test]
+fn usage_line_names_a_held_heap_instead_of_waiting() {
+    let _e = env();
+    let held = kernel::k().virt.lock().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(kernel::k().usage_line()));
+    let line = rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the line waited for the held lock");
+    assert!(line.starts_with("virtual busy, physical "), "{line}");
+    drop(held);
+    let line = kernel::k().usage_line();
+    assert!(
+        line.starts_with("virtual ") && !line.contains("busy"),
+        "{line}"
+    );
+}
+
+/// A spin lock taken again on the control region that holds it (a DPC run
+/// at insert time on its inserter's) stops with a message instead of
+/// spinning for ever; a try on it just fails.
+#[test]
+fn spin_lock_taken_again_by_its_holder_stops() {
+    let e = env();
+    let rt = e.rt.clone();
+    let lock = 0x5_0300u32;
+    let mut c = ctx(0x5_8000);
+    c.r[13] = 0x5_0400;
+    rt.mem.write_u32(lock, 0);
+    call(&rt, &mut c, objects::kf_acquire_spin_lock, &[lock as u64]);
+    let tried = call(
+        &rt,
+        &mut c,
+        objects::ke_try_to_acquire_spin_lock_at_raised_irql,
+        &[lock as u64],
+    );
+    assert_eq!(tried, 0, "a try on a held lock fails without stopping");
+    // On a thread of its own, so the test fails instead of hanging if the
+    // second acquire spins.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut again = c.clone();
+    let rt2 = rt.clone();
+    std::thread::spawn(move || {
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            call(
+                &rt2,
+                &mut again,
+                objects::kf_acquire_spin_lock,
+                &[lock as u64],
+            )
+        }));
+        let _ = tx.send(r.err().and_then(|p| p.downcast::<String>().ok()));
+    });
+    let stopped = rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the second acquire spun instead of stopping")
+        .expect("the second acquire returned instead of stopping");
+    assert!(
+        stopped.contains("spin lock 0x00050300 taken again"),
+        "{stopped}"
+    );
+    call(&rt, &mut c, objects::kf_release_spin_lock, &[lock as u64]);
+    assert_eq!(rt.mem.read_u32(lock), 0);
+}
+
+/// Named as the generated code names a guest function, to find in a real
+/// host backtrace.
+#[inline(never)]
+fn f_8200abcd() -> String {
+    std::hint::black_box(std::backtrace::Backtrace::force_capture().to_string())
+}
+
+/// A stop's host backtrace names the generated guest functions on it. In
+/// this binary, not the library's: naming a backtrace loads the symbols,
+/// a large allocation that upsets the library's Rust heap test.
+#[test]
+fn guest_frames_are_found_in_a_real_backtrace() {
+    let text = f_8200abcd();
+    assert_eq!(xenon_host::guest_frames(&text), ["f_8200abcd"], "{text}");
+}
+
+/// Guest entry for the naming test: names its own thread (thread id -1)
+/// with the exception record at r3, then returns.
+const NAMING_ENTRY: u32 = 0x8200_0300;
+fn naming_entry(rt: &Runtime, c: &mut Context) {
+    rtl::rtl_raise_exception(rt, c);
+    c.r[3] = 0;
+}
+
+/// Writes the debugger's "name this thread" exception record at `rec`
+/// (parameters: type 0x1000, name, thread id, flags), the name at `rec + 0x40`.
+fn naming_record(rt: &Runtime, rec: u32, id: u32, name: &str) {
+    rt.mem.write_u32(rec, 0x406D_1388);
+    rt.mem.write_u32(rec + 0x14, 0x1000);
+    rt.mem.write_u32(rec + 0x18, rec + 0x40);
+    rt.mem.write_u32(rec + 0x1C, id);
+    rt.mem.write_u32(rec + 0x20, 0);
+    rt.mem.write_bytes(rec + 0x40, name.as_bytes());
+    rt.mem.write_u8(rec + 0x40 + name.len() as u32, 0);
+}
+
+/// A callback context's thread object has id 0, as has a thread object
+/// that create() is still setting up: a callback that names itself names
+/// neither.
+#[test]
+fn a_callback_naming_itself_names_no_thread() {
+    let e = env();
+    let rt = &e.rt;
+    // The table entry of a thread still being set up (its object is never
+    // read here).
+    let setting_up = 0x7700;
+    let info = threads::ThreadInfo {
+        id: 0,
+        pcr: 0,
+        name: None,
+    };
+    kernel::k().threads.lock().unwrap().insert(setting_up, info);
+    let mut callback = thread_ctx(rt);
+    naming_record(rt, 0x7800, u32::MAX, "Callback");
+    call(rt, &mut callback, rtl::rtl_raise_exception, &[0x7800]);
+    let info = kernel::k().threads.lock().unwrap().remove(&setting_up);
+    assert_eq!(info.unwrap().name, None);
+}
+
+/// The thread report's summary of each guest thread: its entry, the name
+/// the title gave it (by id, or by -1 for the calling thread) and whether
+/// it ended.
+#[test]
+fn named_threads_are_summarised_with_their_entry() {
+    let e = env();
+    let rt = &e.rt;
+    let mut c = ctx(0x1_D000);
+    let summary = |id: u32| {
+        threads::summaries(rt)
+            .expect("thread table free")
+            .into_iter()
+            .find(|s| s.id == id)
+            .unwrap()
+    };
+    // Suspended (flags bit 0), named by another thread through its id.
+    call(
+        rt,
+        &mut c,
+        threads::ex_create_thread,
+        &[0x7400, 0, 0x7404, 0, QUICK_ENTRY as u64, 0, 1],
+    );
+    let (waiting, id) = (rt.mem.read_u32(0x7400), rt.mem.read_u32(0x7404));
+    naming_record(rt, 0x7500, id, "Loader");
+    call(rt, &mut c, rtl::rtl_raise_exception, &[0x7500]);
+    let want = threads::Summary {
+        id,
+        entry: QUICK_ENTRY,
+        name: Some("Loader".into()),
+        ended: false,
+    };
+    assert_eq!(summary(id), want);
+    // A thread that names itself, then ends.
+    naming_record(rt, 0x7600, u32::MAX, "Self");
+    call(
+        rt,
+        &mut c,
+        threads::ex_create_thread,
+        &[0x7408, 0, 0x740C, 0, NAMING_ENTRY as u64, 0x7600, 0],
+    );
+    let (named_self, self_id) = (rt.mem.read_u32(0x7408), rt.mem.read_u32(0x740C));
+    rt.mem.write_u64(0x7410, (-50_000_000i64) as u64);
+    let waited = call(
+        rt,
+        &mut c,
+        objects::nt_wait_for_single_object_ex,
+        &[named_self as u64, 1, 0, 0x7410],
+    );
+    assert_eq!(waited, 0, "the naming thread ended");
+    let ended = summary(self_id);
+    assert_eq!(
+        (ended.entry, ended.name.as_deref(), ended.ended),
+        (NAMING_ENTRY, Some("Self"), true)
+    );
+    // Let the suspended one run to its end too, so no thread is left over.
+    call(rt, &mut c, threads::nt_resume_thread, &[waiting as u64, 0]);
+    let waited = call(
+        rt,
+        &mut c,
+        objects::nt_wait_for_single_object_ex,
+        &[waiting as u64, 1, 0, 0x7410],
+    );
+    assert_eq!(waited, 0, "the resumed thread ended");
+    // The watchers free the stacks just after signalling the objects.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    call(rt, &mut c, objects::nt_close, &[waiting as u64]);
+    call(rt, &mut c, objects::nt_close, &[named_self as u64]);
 }

@@ -385,7 +385,10 @@ pub fn nt_read_file(rt: &Runtime, c: &mut Context) {
         return ret(c, STATUS_INVALID_HANDLE);
     };
     if apc != 0 {
-        eprintln!("[kernel] read completion routine {apc:#x} not run");
+        gpu::capture::note(
+            "kernel",
+            &format!("read completion routine {apc:#x} not run"),
+        );
     }
     let mut f = f.lock().unwrap();
     let at = offset(rt, off, &f);
@@ -591,7 +594,10 @@ pub fn nt_query_information_file(rt: &Runtime, c: &mut Context) {
             56
         }
         _ => {
-            eprintln!("[kernel] file information class {class} not supported");
+            gpu::capture::note(
+                "kernel",
+                &format!("file information class {class} not supported"),
+            );
             return ret(c, STATUS_INVALID_PARAMETER);
         }
     };
@@ -637,7 +643,10 @@ pub fn nt_set_information_file(rt: &Runtime, c: &mut Context) {
             STATUS_SUCCESS
         }
         _ => {
-            eprintln!("[kernel] set file information class {class} not supported");
+            gpu::capture::note(
+                "kernel",
+                &format!("set file information class {class} not supported"),
+            );
             STATUS_INVALID_PARAMETER
         }
     };
@@ -697,7 +706,10 @@ pub fn nt_query_volume_information_file(rt: &Runtime, c: &mut Context) {
             16
         }
         _ => {
-            eprintln!("[kernel] volume information class {class} not supported");
+            gpu::capture::note(
+                "kernel",
+                &format!("volume information class {class} not supported"),
+            );
             return ret(c, STATUS_INVALID_PARAMETER);
         }
     };
@@ -807,7 +819,11 @@ pub fn nt_flush_buffers_file(rt: &Runtime, c: &mut Context) {
 }
 
 pub fn nt_device_io_control_file(rt: &Runtime, c: &mut Context) {
-    eprintln!("[kernel] device control {:#x} refused", arg(rt, c, 5));
+    // Titles retry a refused control, so once per code, not per call.
+    gpu::capture::note(
+        "kernel",
+        &format!("device control {:#x} refused", arg(rt, c, 5)),
+    );
     ret(c, STATUS_NOT_IMPLEMENTED);
 }
 
@@ -896,5 +912,25 @@ mod tests {
         assert_eq!(super::filetime(Ok(super::system_time(ft).unwrap())), ft);
         assert_eq!(super::system_time(0), None);
         assert_eq!(super::system_time(1), None);
+    }
+
+    /// A refused device control reaches the run log (not only stderr),
+    /// once per code however often the title retries it.
+    #[test]
+    fn refused_device_control_is_logged_once_per_code() {
+        use xenon_rt::{Context, GuestMemory, Runtime};
+        // Made up: no real device's control code.
+        const CODE: u64 = 0x7E57_C0DE;
+        let rt = Runtime::new(GuestMemory::new(1 << 16));
+        let mut c = Context::new();
+        for _ in 0..3 {
+            // The control code is the sixth argument (r8).
+            c.r[8] = CODE;
+            super::nt_device_io_control_file(&rt, &mut c);
+            assert_eq!(c.r[3] as u32, super::STATUS_NOT_IMPLEMENTED);
+        }
+        let line = format!("[kernel] device control {CODE:#x} refused");
+        let logged = crate::tail().iter().filter(|l| l.contains(&line)).count();
+        assert_eq!(logged, 1, "{:?}", crate::tail());
     }
 }

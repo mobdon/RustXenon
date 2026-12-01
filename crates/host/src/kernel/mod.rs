@@ -205,21 +205,56 @@ impl Kernel {
         a
     }
 
+    /// Use of the three heaps, for the run log. A heap whose lock stays
+    /// taken reads "busy" (see [`lock_briefly`]).
     pub fn usage_line(&self) -> String {
-        let mb = |h: &Mutex<Heap>| {
-            let (u, p, t) = h.lock().unwrap().usage();
-            format!(
-                "{} {}/{} MB (peak {})",
-                h.lock().unwrap().name,
-                u >> 20,
-                t >> 20,
-                p >> 20
-            )
+        // Named here, not from the heap, so a busy one is named too.
+        let used = |name: &str, h: &Mutex<Heap>, shift: u32, unit: &str| match lock_briefly(h) {
+            Some(h) => {
+                let (u, p, t) = h.usage();
+                format!(
+                    "{name} {}/{} {unit} (peak {})",
+                    u >> shift,
+                    t >> shift,
+                    p >> shift
+                )
+            }
+            None => format!("{name} busy"),
         };
         // The pool is small and leaks there are small, so it is in KB.
-        let (u, p, t) = self.pool.lock().unwrap().usage();
-        let pool = format!("pool {}/{} KB (peak {})", u >> 10, t >> 10, p >> 10);
-        format!("{}, {}, {pool}", mb(&self.virt), mb(&self.phys))
+        format!(
+            "{}, {}, {}",
+            used(VIRT_NAME, &self.virt, 20, "MB"),
+            used(PHYS_NAME, &self.phys, 20, "MB"),
+            used(POOL_NAME, &self.pool, 10, "KB")
+        )
+    }
+}
+
+/// How long a report line waits for a lock before it calls it busy. The
+/// kernel and the mixer hold their locks for well under a millisecond, but
+/// the audio decoder holds its contexts for a whole decode round, FFmpeg
+/// included, so those can read busy in a healthy run.
+const REPORT_LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// How often [`lock_briefly`] tries the lock again within
+/// [`REPORT_LOCK_WAIT`].
+const REPORT_LOCK_RETRY: std::time::Duration = std::time::Duration::from_millis(1);
+
+/// `m` locked, or `None` when it stays taken for [`REPORT_LOCK_WAIT`]. For
+/// report lines: a thread that stops runs the stop report from the panic
+/// hook, before unwinding frees its locks, so a plain `lock` of one it holds
+/// would never return. A poisoned lock is still read.
+pub fn lock_briefly<T>(m: &Mutex<T>) -> Option<std::sync::MutexGuard<'_, T>> {
+    use std::sync::TryLockError;
+    let until = std::time::Instant::now() + REPORT_LOCK_WAIT;
+    loop {
+        match m.try_lock() {
+            Ok(g) => return Some(g),
+            Err(TryLockError::Poisoned(e)) => return Some(e.into_inner()),
+            Err(TryLockError::WouldBlock) if std::time::Instant::now() >= until => return None,
+            Err(TryLockError::WouldBlock) => std::thread::sleep(REPORT_LOCK_RETRY),
+        }
     }
 }
 
@@ -306,6 +341,10 @@ const PAGE: u32 = 0x1000;
 const POOL: (u32, u32) = (0x0010_0000, 0x3F00_0000);
 const VIRT: (u32, u32) = (0x4000_0000, 0x7F00_0000);
 const PHYS: (u32, u32) = (0xA000_0000, 0xC000_0000);
+/// The heaps' names, for the run log.
+const POOL_NAME: &str = "pool";
+const VIRT_NAME: &str = "virtual";
+const PHYS_NAME: &str = "physical";
 
 /// XboxHardwareInfo: 32-bit flags at +0, the processor count (a byte) at
 /// +4, then reserved and boot loader fields.
@@ -314,6 +353,10 @@ const HARDWARE_INFO_PROCESSORS: u32 = 4;
 /// Hardware threads: three cores of two threads each.
 const HARDWARE_THREADS: u8 = 6;
 
+/// Bytes of the zeroed block an imported kernel variable the host does not
+/// know points at.
+const UNKNOWN_VARIABLE_SIZE: u32 = 0x100;
+
 /// The function every unknown import gets: stops with its name.
 fn missing(_: &Runtime, _: &mut Context) {
     let at = crate::last_call();
@@ -321,9 +364,65 @@ fn missing(_: &Runtime, _: &mut Context) {
     panic!("unimplemented import {name} (thunk {at:#010x})");
 }
 
+/// The name of import `ordinal` of `library`, and the host function a
+/// thunk for it gets (`None`: the host has none). An import the tables do
+/// not name is `library#ordinal`, with the library's own name when it is
+/// neither the kernel nor the system library.
+fn import_entry(library: &str, ordinal: u16) -> (String, Option<GuestFn>) {
+    let (tab, short) = match library {
+        "xboxkrnl.exe" => (table::XBOXKRNL, "xboxkrnl"),
+        "xam.xex" => (table::XAM, "xam"),
+        _ => (&[][..], library),
+    };
+    match tab.iter().find(|e| e.0 == ordinal) {
+        Some(e) => (e.1.to_string(), Some(e.2)),
+        None => (format!("{short}#{ordinal}"), None),
+    }
+}
+
+/// Imports the host only stands in for, for the start-up log: a run that
+/// trips over one then names its cause in the first log.
+#[derive(Default)]
+struct StandIns {
+    /// Functions with no host function: they stop when called.
+    missing: Vec<String>,
+    /// Kernel variables the host does not know: a zeroed block.
+    zeroed: Vec<String>,
+    /// Variables of other libraries: their slots keep what the loader
+    /// left there.
+    unwritten: Vec<String>,
+}
+
+impl StandIns {
+    /// One line per kind of stand-in that any import got, names sorted.
+    fn lines(self) -> Vec<String> {
+        [
+            (
+                "imports with no host function (each stops the run when called)",
+                self.missing,
+            ),
+            ("kernel variables given a zeroed block", self.zeroed),
+            (
+                "variables of other libraries left unwritten",
+                self.unwritten,
+            ),
+        ]
+        .into_iter()
+        .filter(|(_, names)| !names.is_empty())
+        .map(|(what, mut names)| {
+            names.sort();
+            format!("[kernel] {what}: {}", names.join(", "))
+        })
+        .collect()
+    }
+}
+
 /// Writes the kernel's guest structures and puts host functions on every
 /// import. Call before [`Runtime::share`].
-pub fn install(rt: &mut Runtime, s: &Setup) {
+///
+/// Returns the run-log lines that name the imports the host only stands in
+/// for (none when it covers them all), for the caller to log once.
+pub fn install(rt: &mut Runtime, s: &Setup) -> Vec<String> {
     let h = xenon_recomp::xex::Header::parse(s.file).expect("executable header");
     // Fixed ranges outside the heaps (no-ops without guarded memory).
     xenon_rt::guard::commit(s.image.base, s.image.data.len() as u32);
@@ -331,7 +430,7 @@ pub fn install(rt: &mut Runtime, s: &Setup) {
     // Audio decoder (XMA) registers, which the title reads directly
     // (first seen in a --guard-memory run); plain memory, as unguarded.
     xenon_rt::guard::commit(audio::REGISTERS, audio::REGISTER_BYTES);
-    let mut pool = Heap::new("pool", POOL.0, POOL.1, 0x10);
+    let mut pool = Heap::new(POOL_NAME, POOL.0, POOL.1, 0x10);
     let mut alloc = |size: u32| pool.alloc(size, 16).unwrap().0;
 
     // The header, as the loader leaves it in memory.
@@ -361,19 +460,19 @@ pub fn install(rt: &mut Runtime, s: &Setup) {
     let mut calls = HashMap::new();
     let mut vars = HashMap::new();
     let mut tsb = 0;
+    let mut stand_ins = StandIns::default();
     for i in &s.image.imports {
-        let (tab, short) = match i.library.as_str() {
-            "xboxkrnl.exe" => (table::XBOXKRNL, "xboxkrnl"),
-            "xam.xex" => (table::XAM, "xam"),
-            _ => (&[][..], "?"),
-        };
-        let found = tab.iter().find(|e| e.0 == i.ordinal);
-        let name = found.map_or(format!("{short}#{}", i.ordinal), |e| e.1.to_string());
+        let (name, host) = import_entry(&i.library, i.ordinal);
         if i.thunk {
-            rt.set_override(i.address, found.map_or(missing as GuestFn, |e| e.2));
+            if host.is_none() {
+                stand_ins.missing.push(name.clone());
+            }
+            rt.set_override(i.address, host.unwrap_or(missing));
             calls.insert(i.address, (name, AtomicU64::new(0)));
         } else if i.library == "xboxkrnl.exe" {
             vars.insert(i.ordinal, i.address);
+        } else {
+            stand_ins.unwritten.push(name);
         }
     }
     // Imported variables: the slot receives the variable's guest address.
@@ -420,7 +519,10 @@ pub fn install(rt: &mut Runtime, s: &Setup) {
             }
             // Object types, monitor data, the global device pointer, the
             // calibration lock: zeroed blocks.
-            _ => alloc(0x100),
+            _ => {
+                stand_ins.zeroed.push(import_entry("xboxkrnl.exe", ord).0);
+                alloc(UNKNOWN_VARIABLE_SIZE)
+            }
         };
         rt.mem.write_u32(slot, a);
     }
@@ -435,8 +537,8 @@ pub fn install(rt: &mut Runtime, s: &Setup) {
         game_dir: s.game_dir.clone(),
         data_dir: s.data_dir.clone(),
         pool: Mutex::new(pool),
-        virt: Mutex::new(Heap::new("virtual", VIRT.0, VIRT.1, 0x1_0000)),
-        phys: Mutex::new(Heap::new("physical", PHYS.0, PHYS.1, 0x1000)),
+        virt: Mutex::new(Heap::new(VIRT_NAME, VIRT.0, VIRT.1, 0x1_0000)),
+        phys: Mutex::new(Heap::new(PHYS_NAME, PHYS.0, PHYS.1, 0x1000)),
         handles: Mutex::new(HashMap::new()),
         next_handle: AtomicU32::new(0x1000),
         xex_header,
@@ -461,6 +563,7 @@ pub fn install(rt: &mut Runtime, s: &Setup) {
     });
     assert!(ok.is_ok(), "kernel installed twice");
     audio::install(rt);
+    stand_ins.lines()
 }
 
 pub fn import_name(addr: u32) -> Option<String> {
@@ -511,4 +614,62 @@ pub fn call_report() -> Vec<(String, u64)> {
         .collect();
     v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A known import gets its host function; an unknown one none, and a
+    /// library other than the kernel and the system library keeps its name.
+    #[test]
+    fn unknown_imports_are_named_by_their_library() {
+        let (name, host) = import_entry("xboxkrnl.exe", 3);
+        assert_eq!((name.as_str(), host.is_some()), ("DbgPrint", true));
+        let (name, host) = import_entry("xboxkrnl.exe", u16::MAX);
+        assert_eq!((name.as_str(), host.is_none()), ("xboxkrnl#65535", true));
+        let (name, host) = import_entry("other.xex", 3);
+        assert_eq!((name.as_str(), host.is_none()), ("other.xex#3", true));
+    }
+
+    /// Each kind of stand-in is one line, names sorted; none when every
+    /// import is covered.
+    #[test]
+    fn stand_ins_are_one_line_per_kind() {
+        assert!(StandIns::default().lines().is_empty());
+        let s = StandIns {
+            missing: vec!["xam#9".into(), "other.xex#3".into()],
+            zeroed: vec!["xboxkrnl#447".into()],
+            unwritten: vec![],
+        };
+        assert_eq!(
+            s.lines(),
+            [
+                "[kernel] imports with no host function (each stops the run when called): other.xex#3, xam#9",
+                "[kernel] kernel variables given a zeroed block: xboxkrnl#447",
+            ]
+        );
+    }
+
+    /// A held lock is given up after the wait; a poisoned one is still read.
+    #[test]
+    fn lock_briefly_gives_up_on_a_held_lock_and_reads_a_poisoned_one() {
+        let m = std::sync::Arc::new(Mutex::new(5));
+        let held = m.lock().unwrap();
+        let t = std::time::Instant::now();
+        assert!(lock_briefly(&m).is_none());
+        assert!(t.elapsed() >= REPORT_LOCK_WAIT);
+        drop(held);
+        assert_eq!(lock_briefly(&m).map(|g| *g), Some(5));
+        let m2 = m.clone();
+        // resume_unwind skips the panic hook, whose backtrace (with
+        // RUST_BACKTRACE set) would upset the Rust heap test running beside.
+        let _ = std::thread::spawn(move || {
+            let _g = m2.lock().unwrap();
+            std::panic::resume_unwind(Box::new("poisons the lock"));
+        })
+        .join();
+        assert!(m.is_poisoned());
+        assert_eq!(lock_briefly(&m).map(|g| *g), Some(5));
+    }
 }

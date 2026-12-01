@@ -224,6 +224,26 @@ pub const PROMOTED: &str = "// guest registers in locals\n";
 /// by codegen).
 pub const SETJMP_FRAME: &str = "xenon_rt::jump::frame(";
 
+/// In the code of any function with an instruction the translator does not
+/// know (and of some it does: a vector pack or unpack keeps a stop for a
+/// type the runtime lacks). Codegen looks for untranslated words only there.
+pub const RUNTIME_STOP: &str = "rt.unknown(c,";
+
+/// The instructions of the function at `start` that the translator does
+/// not know, as (address, word): each stops the run where it is reached.
+pub fn untranslated(start: u32, words: &[u32]) -> Vec<(u32, u32)> {
+    let func = Func {
+        start,
+        end: start + 4 * words.len() as u32,
+    };
+    words
+        .iter()
+        .enumerate()
+        .map(|(i, &w)| (start + 4 * i as u32, w))
+        .filter(|&(pc, w)| translate(w, pc, &func).unknown)
+        .collect()
+}
+
 /// The title's longjmp (the `longjmp` role) as `pub fn {name}`: the
 /// runtime's unwind to the frame of the matching setjmp call. The guest
 /// code cannot do it, as its `blr` to the saved LR is a Rust return.
@@ -291,7 +311,7 @@ fn token(s: &str, i: usize) -> Result<Option<(Tok, usize)>, ()> {
     if rest.starts_with("return") && !rest["return".len()..].bytes().next().is_some_and(ident) {
         return Ok(Some((Tok::Return, "return".len())));
     }
-    for stop in ["rt.trap(c,", "rt.syscall(c,", "rt.unknown(c,"] {
+    for stop in ["rt.trap(c,", "rt.syscall(c,", RUNTIME_STOP] {
         if rest.starts_with(stop) {
             return Ok(Some((Tok::Stop, stop.len())));
         }
