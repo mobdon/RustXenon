@@ -386,8 +386,9 @@ mod tests {
             (1, 1, 1)
         );
         assert_eq!(c.waypoint_sprite, Some(1));
-        // A key older menus read is taken, and changes nothing.
-        let old = parsed(&format!("{example}explosive_bullets_pack = 2\n"));
+        // A key older menus read is taken, and changes nothing. A top-level
+        // key: before the file's first table.
+        let old = parsed(&format!("explosive_bullets_pack = 2\n{example}"));
         assert_eq!(old, (c.clone(), Vec::new()));
         assert_eq!(
             c.models, c.vehicles,
