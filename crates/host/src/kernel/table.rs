@@ -747,3 +747,17 @@ pub const XAM: &[(u16, &str, GuestFn)] = &[
     (1189, "XamUserGetAgeGroup", profile::xam_user_get_age_group),
     (1311, "XamLrcSetTitlePort", xam::xam_lrc_set_title_port),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each table lists an ordinal once, in increasing order, so a new
+    /// import is easy to place and a duplicate cannot hide another.
+    #[test]
+    fn ordinals_are_sorted_and_unique() {
+        for t in [XBOXKRNL, XAM] {
+            assert!(t.windows(2).all(|w| w[0].0 < w[1].0));
+        }
+    }
+}
