@@ -655,7 +655,10 @@ fn event_writes_and_initiator_register() {
         type3(PM4_EVENT_WRITE, &[0x46]),
         type3(PM4_EVENT_WRITE_SHD, &[0x8000_0003, DATA | 2, 0x77]),
         type3(PM4_EVENT_WRITE_EXT, &[0x19, DATA | 1]),
+        type0(RB_SAMPLE_COUNT_ADDR, &[DATA | 3]),
         type3(PM4_EVENT_WRITE_ZPD, &[0x15]),
+        // The query's address is taken at its packet, not the span's end.
+        type0(RB_SAMPLE_COUNT_ADDR, &[BUF]),
     ]);
     let rec = record(&stream);
     assert_eq!(rec.regs.get(VGT_EVENT_INITIATOR), 0x15);
@@ -685,7 +688,10 @@ fn event_writes_and_initiator_register() {
         (events[2].kind, events[2].address, events[2].endian),
         (EventKind::ScreenExtent, Some(DATA), Endian::E8in16)
     );
-    assert_eq!(events[3].kind, EventKind::ZPassDone);
+    assert_eq!(
+        (events[3].kind, events[3].address),
+        (EventKind::ZPassDone, Some(DATA))
+    );
     // The initiator write is recorded before each event.
     assert_eq!(
         rec.commands[0],
@@ -694,6 +700,32 @@ fn event_writes_and_initiator_register() {
             values: vec![6]
         }
     );
+}
+
+/// EVENT_WRITE_ZPD's answer: an end D3D marked pending (0xFFFFFEED in
+/// guest byte order over ZPass A and B, or ZFail A and B) reports the fake
+/// count in Total A and ZPass A; anything else, a begin or an end marked
+/// in one word only, is zeroed.
+#[test]
+fn occlusion_query_sample_counts() {
+    const PENDING: [u8; 4] = [0xFF, 0xFF, 0xFE, 0xED];
+    let marked = |words: [usize; 2]| {
+        let mut c = [0x11; SAMPLE_COUNTS_BYTES];
+        for w in words {
+            c[4 * w..4 * w + 4].copy_from_slice(&PENDING);
+        }
+        c
+    };
+    let fake = command::FAKE_SAMPLE_COUNT.to_le_bytes();
+    let mut answered = [0; SAMPLE_COUNTS_BYTES];
+    answered[..4].copy_from_slice(&fake);
+    answered[16..20].copy_from_slice(&fake);
+    // ZPass A and B are words 4 and 5, ZFail A and B words 2 and 3.
+    assert_eq!(zpass_sample_counts(&marked([4, 5])), answered);
+    assert_eq!(zpass_sample_counts(&marked([2, 3])), answered);
+    let zeros = [0; SAMPLE_COUNTS_BYTES];
+    assert_eq!(zpass_sample_counts(&[0x11; SAMPLE_COUNTS_BYTES]), zeros);
+    assert_eq!(zpass_sample_counts(&marked([4, 6])), zeros);
 }
 
 #[test]

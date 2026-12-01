@@ -414,7 +414,14 @@ impl Recorder {
                 if need(n, &mut self.warnings) {
                     let initiator = p[0];
                     self.write_regs(regs::VGT_EVENT_INITIATOR, vec![initiator & 0x3F]);
-                    let address = (n >= 2).then(|| (p[1] & !3) & PHYSICAL_MASK);
+                    // An occlusion query writes where RB_SAMPLE_COUNT_ADDR
+                    // points now: the host applies it after the whole span,
+                    // when the register may point at the next query.
+                    let address = if kind == EventKind::ZPassDone {
+                        Some(self.regs.get(regs::RB_SAMPLE_COUNT_ADDR) & !3 & PHYSICAL_MASK)
+                    } else {
+                        (n >= 2).then(|| (p[1] & !3) & PHYSICAL_MASK)
+                    };
                     let endian = if n >= 2 {
                         Endian::from_bits(p[1])
                     } else {
