@@ -307,10 +307,10 @@ fn volume_texture_fetch_forms() {
     has(&t, "@group(1) @binding(8) var tex4: texture_2d_array<f32>;");
     has(&t, "@group(1) @binding(9) var samp4: sampler;");
     has(&t, "@group(1) @binding(68) var tex3d4: texture_3d<f32>;");
-    // Slot 4's dwords 2, 4 and 5 are fetch dwords 26, 28 and 29.
+    // Slot 4's dwords 1, 2, 4 and 5 are fetch dwords 25, 26, 28 and 29.
     has(
         &t,
-        "let size = xe_tfetch_size_3d(xe_fetch(6u)[2u], xe_fetch(7u)[1u]);",
+        "let size = xe_tfetch_size_3d(xe_fetch(6u)[1u], xe_fetch(6u)[2u], xe_fetch(7u)[1u]);",
     );
     has(&t, "let uvw = r[0].xyz;");
     has(&t, "if (xe_tfetch_is_3d(xe_fetch(7u)[1u])) {");

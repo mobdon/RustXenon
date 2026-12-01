@@ -700,16 +700,14 @@ fn xe_tfetch_is_3d(w5: u32) -> bool {
     return extractBits(w5, 9u, 2u) == 2u;
 }
 
-// The guest base level width, height and depth of fetch constant dwords 2
-// and 5: 11, 11 and 10 bits for a 3D texture, else 13, 13 and 6 for the
-// slices of a stacked one (xe_gpu_texture_fetch_t).
-fn xe_tfetch_size_3d(w2: u32, w5: u32) -> vec3<f32> {
-    if (xe_tfetch_is_3d(w5)) {
-        let s = vec3<u32>(extractBits(w2, 0u, 11u), extractBits(w2, 11u, 11u), extractBits(w2, 22u, 10u));
-        return vec3<f32>(s + 1u);
-    }
-    let s = vec3<u32>(extractBits(w2, 0u, 13u), extractBits(w2, 13u, 13u), extractBits(w2, 26u, 6u));
-    return vec3<f32>(s + 1u);
+// The guest base level width, height and depth of fetch constant dwords 1,
+// 2 and 5: xe_tfetch_size's width and height, and a 3D texture's depth
+// (10 bits), else a stacked one's slices (6 bits), 1 when dword 1's stacked
+// bit is clear, as the drawer uploads it (xe_gpu_texture_fetch_t).
+fn xe_tfetch_size_3d(w1: u32, w2: u32, w5: u32) -> vec3<f32> {
+    let stack = select(0u, extractBits(w2, 26u, 6u), extractBits(w1, 10u, 1u) == 1u);
+    let depth = select(stack, extractBits(w2, 22u, 10u), xe_tfetch_is_3d(w5));
+    return vec3<f32>(xe_tfetch_size(w2, w5), f32(depth + 1u));
 }
 
 // The two slices of a stacked texture a fetch at normalized depth z blends,
@@ -1818,7 +1816,8 @@ impl Gen {
     fn volume_coord(&mut self, t: &TextureFetch) {
         let n = t.slot;
         self.line(&format!(
-            "let size = xe_tfetch_size_3d({}, {});",
+            "let size = xe_tfetch_size_3d({}, {}, {});",
+            fetch_dword(n * 6 + 1),
             fetch_dword(n * 6 + 2),
             fetch_dword(n * 6 + 5)
         ));
