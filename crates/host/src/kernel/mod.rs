@@ -61,11 +61,29 @@ pub const STATUS_MUTANT_NOT_OWNED: u32 = 0xC000_0046;
 pub const STATUS_SEMAPHORE_LIMIT_EXCEEDED: u32 = 0xC000_0047;
 
 pub const ERROR_SUCCESS: u32 = 0;
+pub const ERROR_FILE_NOT_FOUND: u32 = 2;
 pub const ERROR_PATH_NOT_FOUND: u32 = 3;
+pub const ERROR_ACCESS_DENIED: u32 = 5;
+pub const ERROR_INVALID_PARAMETER: u32 = 87;
 pub const ERROR_ALREADY_EXISTS: u32 = 183;
 pub const ERROR_NO_MORE_FILES: u32 = 18;
 pub const ERROR_IO_PENDING: u32 = 997;
 pub const ERROR_DEVICE_NOT_CONNECTED: u32 = 1167;
+pub const ERROR_NOT_FOUND: u32 = 1168;
+
+/// The invalid-argument result of the calls that answer a system result
+/// code (HRESULT) rather than a plain error code.
+pub const E_INVALIDARG: u32 = 0x8007_0057;
+
+/// An error code as a system result code (HRESULT), the form calls that
+/// return one and the extended error of a request block use.
+pub const fn hresult(error: u32) -> u32 {
+    if error == ERROR_SUCCESS {
+        0
+    } else {
+        0x8007_0000 | (error & 0xFFFF)
+    }
+}
 pub const ERROR_NOT_LOGGED_ON: u32 = 1245;
 pub const ERROR_NO_SUCH_USER: u32 = 1317;
 pub const ERROR_FUNCTION_FAILED: u32 = 1627;

@@ -17,7 +17,6 @@ use super::*;
 pub const XUID: u64 = 0xE000_0000_C0DE_0001;
 pub const NAME: &str = "Player";
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
-const ERROR_INVALID_PARAMETER: u32 = 87;
 
 /// Defaults a console gives a new profile, for the integer settings that
 /// are not zero (control options, colours, region).
@@ -49,7 +48,7 @@ pub fn xam_user_get_signin_state(rt: &Runtime, c: &mut Context) {
 pub fn xam_user_get_xuid(rt: &Runtime, c: &mut Context) {
     let (user, out) = (arg(rt, c, 0), arg(rt, c, 2));
     if out == 0 {
-        return ret(c, 0x8007_0057); // E_INVALIDARG
+        return ret(c, E_INVALIDARG);
     }
     let ok = signed_in(user);
     rt.mem.write_u64(out, if ok { XUID } else { 0 });
@@ -70,7 +69,7 @@ pub fn xam_user_get_name(rt: &Runtime, c: &mut Context) {
 pub fn xam_user_get_signin_info(rt: &Runtime, c: &mut Context) {
     let (user, p) = (arg(rt, c, 0), arg(rt, c, 2));
     if p == 0 {
-        return ret(c, 0x8007_0057);
+        return ret(c, E_INVALIDARG);
     }
     fill(rt, p, 0x28, 0);
     if !signed_in(user) {

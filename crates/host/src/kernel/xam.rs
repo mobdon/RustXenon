@@ -24,12 +24,7 @@ pub fn complete(rt: &Runtime, c: &Context, ov: u32, result: u32, length: u32) {
     rt.mem.write_u32(ov + 4, length);
     // The extended error is the result as a system error code (HRESULT):
     // titles check it for "no more files" to end an enumeration.
-    let extended = if result == 0 {
-        0
-    } else {
-        0x8007_0000 | (result & 0xFFFF)
-    };
-    rt.mem.write_u32(ov + 0x18, extended);
+    rt.mem.write_u32(ov + 0x18, hresult(result));
     let ev = rt.mem.read_u32(ov + 0xC);
     if ev != 0 {
         if let Some(a) = super::objects::object_of(rt, c, ev) {
