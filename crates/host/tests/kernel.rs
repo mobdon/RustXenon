@@ -3,7 +3,7 @@
 //! need their own guest scratch memory use separate addresses).
 
 use std::sync::{Arc, OnceLock};
-use xenon_host::kernel::{self, files, gpu::Gpu, memory, objects, rtl, threads, Setup};
+use xenon_host::kernel::{self, files, gpu::Gpu, memory, net, objects, rtl, threads, Setup};
 use xenon_recomp::xex::Image;
 use xenon_rt::{Context, GuestMemory, Runtime};
 
@@ -1440,4 +1440,247 @@ fn media_player_says_the_title_controls_playback() {
 /// Fills `n` bytes at `p` with 0xCC, so a test sees what a call wrote.
 fn fill_bytes(rt: &Runtime, p: u32, n: u32) {
     rt.mem.write_bytes(p, &vec![0xCC; n as usize]);
+}
+
+// ---- network, offline --------------------------------------------------------
+
+/// The XNet answer for a bad pointer.
+const WSAEFAULT: u32 = 10014;
+
+/// The pool's bytes in use, for tests that measure what a call keeps.
+fn pool_used() -> u64 {
+    kernel::k().pool.lock().unwrap().usage().0
+}
+
+/// A context on a guest thread of its own: calls that keep per-thread state
+/// (the last error) need its thread object.
+fn thread_ctx(rt: &Runtime) -> Context {
+    threads::new_context(rt, 64 << 10).0
+}
+
+fn offline_error() -> u32 {
+    net::answers(net::NetMode::Offline).error
+}
+
+fn last_error(rt: &Runtime, c: &mut Context) -> u32 {
+    call(rt, c, net::net_wsa_get_last_error, &[]) as u32
+}
+
+#[test]
+fn socket_errors_are_the_threads_last_error() {
+    let e = env();
+    let rt = &e.rt;
+    let mut c = thread_ctx(rt);
+    call(rt, &mut c, net::net_wsa_set_last_error, &[1234]);
+    assert_eq!(last_error(rt, &mut c), 1234);
+    // One place per thread object, where titles' GetLastError reads it.
+    assert_eq!(rt.mem.read_u32(threads::current(rt, &c) + 0x160), 1234);
+    // A failed socket call leaves the mode's error there.
+    let r = call(
+        rt,
+        &mut c,
+        net::net_getsockopt,
+        &[0, 1, 0xFFFF, 0x1001, 0, 0],
+    );
+    assert_eq!(r as u32, u32::MAX);
+    assert_eq!(last_error(rt, &mut c), offline_error());
+    call(rt, &mut c, net::net_wsa_set_last_error, &[0]);
+    let r = call(rt, &mut c, net::net_getpeername, &[0, 1, 0, 0]);
+    assert_eq!(r as u32, u32::MAX);
+    assert_eq!(last_error(rt, &mut c), offline_error());
+    call(rt, &mut c, net::net_wsa_set_last_error, &[0]);
+    assert_eq!(
+        call(rt, &mut c, net::net_socket, &[0, 2, 1, 0]) as u32,
+        u32::MAX
+    );
+    assert_eq!(last_error(rt, &mut c), offline_error());
+    // Another thread keeps its own.
+    let mut other = thread_ctx(rt);
+    assert_eq!(last_error(rt, &mut other), 0);
+}
+
+#[test]
+fn socket_events_wait_like_kernel_events() {
+    let e = env();
+    let rt = &e.rt;
+    let mut c = thread_ctx(rt);
+    let before = pool_used();
+    let a = call(rt, &mut c, net::net_wsa_create_event, &[]);
+    let b = call(rt, &mut c, net::net_wsa_create_event, &[]);
+    assert!(a != 0 && b != 0 && a != b);
+    // Each event is one 32-byte kernel header in the pool.
+    assert_eq!(pool_used() - before, 2 * 0x20);
+    let list = 0x3_8000;
+    rt.mem.write_u32(list, a as u32);
+    rt.mem.write_u32(list + 4, b as u32);
+    rt.mem.write_u32(list + 8, 0xDEAD);
+    let wait = |c: &mut Context, n: u64, all: u64, ms: u64| {
+        call(
+            rt,
+            c,
+            net::net_wsa_wait_for_multiple_events,
+            &[n, list as u64, all, ms, 0],
+        ) as u32
+    };
+    assert_eq!(wait(&mut c, 2, 0, 1), 0x102, "none set: timeout");
+    call(rt, &mut c, objects::nt_set_event, &[b, 0]);
+    assert_eq!(wait(&mut c, 2, 0, 1000), 1, "the index of the set one");
+    assert_eq!(wait(&mut c, 2, 1, 1), 0x102, "not all set");
+    call(rt, &mut c, objects::nt_set_event, &[a, 0]);
+    assert_eq!(wait(&mut c, 2, 1, 1000), 0, "all set");
+    // Bad counts and handles fail, with the reason as the last error.
+    for (n, error) in [
+        (0, kernel::ERROR_INVALID_PARAMETER),
+        (65, kernel::ERROR_INVALID_PARAMETER),
+        (3, kernel::ERROR_INVALID_HANDLE),
+    ] {
+        assert_eq!(wait(&mut c, n, 0, 0), u32::MAX, "{n} events");
+        assert_eq!(last_error(rt, &mut c), error, "{n} events");
+    }
+    assert_eq!(call(rt, &mut c, net::net_wsa_close_event, &[a]), 1);
+    assert_eq!(call(rt, &mut c, net::net_wsa_close_event, &[a]), 0);
+    assert_eq!(last_error(rt, &mut c), kernel::ERROR_INVALID_HANDLE);
+    assert_eq!(call(rt, &mut c, net::net_wsa_close_event, &[b]), 1);
+}
+
+#[test]
+fn fd_is_set_reads_no_more_than_a_full_set() {
+    let e = env();
+    let rt = &e.rt;
+    let mut c = ctx(0x3_6000);
+    let set = 0x3_9000;
+    rt.mem.write_bytes(set, &[0; 0x200]);
+    rt.mem.write_u32(set, 2);
+    rt.mem.write_u32(set + 4, 5);
+    rt.mem.write_u32(set + 8, 9);
+    let is_set =
+        |c: &mut Context, fd: u64, set: u32| call(rt, c, net::net_wsa_fd_is_set, &[fd, set as u64]);
+    assert_eq!(is_set(&mut c, 9, set), 1);
+    assert_eq!(is_set(&mut c, 7, set), 0);
+    assert_eq!(is_set(&mut c, 9, 0), 0, "no set");
+    // A count past a full set (64 sockets) from the title: the words after
+    // the set are not read.
+    rt.mem.write_u32(set, 1000);
+    rt.mem.write_u32(set + 4 + 4 * 70, 77);
+    assert_eq!(is_set(&mut c, 77, set), 0);
+}
+
+#[test]
+fn xnet_random_bytes_and_system_link_keys() {
+    let e = env();
+    let rt = &e.rt;
+    let mut c = ctx(0x3_6000);
+    let read = |p: u32, n: usize| {
+        let mut b = vec![0; n];
+        rt.mem.read_bytes(p, &mut b);
+        b
+    };
+    let buf = 0x3_A000;
+    rt.mem.write_bytes(buf, &[0; 96]);
+    assert_eq!(
+        call(rt, &mut c, net::net_x_net_random, &[0, buf as u64, 32]),
+        0
+    );
+    assert_eq!(
+        call(rt, &mut c, net::net_x_net_random, &[0, buf as u64 + 64, 32]),
+        0
+    );
+    let (first, gap, second) = (read(buf, 32), read(buf + 32, 32), read(buf + 64, 32));
+    assert!(first.iter().any(|&x| x != 0), "filled");
+    assert_ne!(first, second, "a new draw each call");
+    assert!(gap.iter().all(|&x| x == 0), "only the asked bytes");
+    // A null buffer is refused; nothing to fill is fine.
+    let r = call(rt, &mut c, net::net_x_net_random, &[0, 0, 4]);
+    assert_eq!(r as u32, WSAEFAULT);
+    assert_eq!(call(rt, &mut c, net::net_x_net_random, &[0, 0, 0]), 0);
+    // Keys: random, and marked system link (top four bits of the id clear).
+    let (id, key) = (0x3_A100u32, 0x3_A110u32);
+    for _ in 0..8 {
+        rt.mem.write_bytes(id, &[0xFF; 8]);
+        rt.mem.write_bytes(key, &[0xFF; 16]);
+        let r = call(
+            rt,
+            &mut c,
+            net::net_x_net_create_key,
+            &[0, id as u64, key as u64],
+        );
+        assert_eq!(r, 0);
+        assert_eq!(rt.mem.read_u8(id) & 0xF0, 0, "system-link key id");
+        assert_ne!(read(key, 16), [0xFF; 16], "key filled");
+    }
+    let r = call(rt, &mut c, net::net_x_net_create_key, &[0, 0, key as u64]);
+    assert_eq!(r as u32, WSAEFAULT);
+    let r = call(
+        rt,
+        &mut c,
+        net::net_x_net_register_key,
+        &[0, id as u64, key as u64],
+    );
+    assert_eq!(r, 0);
+    let r = call(rt, &mut c, net::net_x_net_unregister_key, &[0, id as u64]);
+    assert_eq!(r, 0);
+}
+
+#[test]
+fn lookups_finish_at_once_offline_and_give_their_blocks_back() {
+    let e = env();
+    let rt = &e.rt;
+    let mut c = thread_ctx(rt);
+    let ev = call(rt, &mut c, net::net_wsa_create_event, &[]);
+    let list = 0x3_B200;
+    rt.mem.write_u32(list, ev as u32);
+    let host = 0x3_B000u64;
+    rt.mem.write_bytes(host as u32, b"example.com\0");
+    let out = 0x3_B100;
+    let wait = |c: &mut Context| {
+        call(
+            rt,
+            c,
+            net::net_wsa_wait_for_multiple_events,
+            &[1, list as u64, 0, 0, 0],
+        )
+    };
+    let before = pool_used();
+
+    let r = call(rt, &mut c, net::net_x_net_dns_lookup, &[0, host, ev, out]);
+    assert_eq!(r, 0);
+    let dns = rt.mem.read_u32(out as u32);
+    assert_eq!(rt.mem.read_u32(dns), offline_error(), "finished, failed");
+    assert_eq!(rt.mem.read_u32(dns + 4), 0, "no addresses");
+    assert!(pool_used() > before);
+    assert_eq!(wait(&mut c), 0, "its event is set");
+    call(rt, &mut c, net::net_x_net_dns_release, &[0, dns as u64]);
+    assert_eq!(pool_used(), before, "the block is given back");
+
+    call(rt, &mut c, objects::nt_clear_event, &[ev]);
+    let r = call(
+        rt,
+        &mut c,
+        net::net_x_net_qos_service_lookup,
+        &[0, 0, ev, out],
+    );
+    assert_eq!(r, 0);
+    let qos = rt.mem.read_u32(out as u32);
+    assert_eq!(
+        (rt.mem.read_u32(qos), rt.mem.read_u32(qos + 4)),
+        (1, 0),
+        "one service, none pending"
+    );
+    assert_eq!(rt.mem.read_u8(qos + 8), 1, "its probe finished, unanswered");
+    assert_eq!(wait(&mut c), 0, "its event is set");
+    call(rt, &mut c, net::net_x_net_qos_release, &[0, qos as u64]);
+    assert_eq!(pool_used(), before, "the block is given back");
+
+    // No place for the result: refused, nothing kept.
+    let r = call(rt, &mut c, net::net_x_net_dns_lookup, &[0, host, 0, 0]);
+    assert_eq!(r as u32, WSAEFAULT);
+    let r = call(rt, &mut c, net::net_x_net_qos_service_lookup, &[0, 0, 0, 0]);
+    assert_eq!(r as u32, WSAEFAULT);
+    assert_eq!(pool_used(), before);
+    // Secure connections and the configuration status: the mode's error.
+    let r = call(rt, &mut c, net::net_x_net_connect, &[0, 0x0100_007F]);
+    assert_eq!(r as u32, offline_error());
+    let r = call(rt, &mut c, net::net_xnp_get_config_status, &[0, 0]);
+    assert_eq!(r as u32, offline_error());
+    call(rt, &mut c, net::net_wsa_close_event, &[ev]);
 }

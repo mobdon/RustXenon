@@ -414,7 +414,9 @@ pub const XAM: &[(u16, &str, GuestFn)] = &[
     (5, "NetDll_shutdown", traced!(net::net_shutdown)),
     (6, "NetDll_ioctlsocket", traced!(net::net_ioctlsocket)),
     (7, "NetDll_setsockopt", traced!(net::net_setsockopt)),
+    (8, "NetDll_getsockopt", traced!(net::net_getsockopt)),
     (9, "NetDll_getsockname", traced!(net::net_getsockname)),
+    (10, "NetDll_getpeername", traced!(net::net_getpeername)),
     (11, "NetDll_bind", traced!(net::net_bind)),
     (12, "NetDll_connect", traced!(net::net_connect)),
     (13, "NetDll_listen", traced!(net::net_listen)),
@@ -430,8 +432,45 @@ pub const XAM: &[(u16, &str, GuestFn)] = &[
         "NetDll_WSAGetLastError",
         traced!(net::net_wsa_get_last_error),
     ),
+    (
+        28,
+        "NetDll_WSASetLastError",
+        traced!(net::net_wsa_set_last_error),
+    ),
+    (
+        29,
+        "NetDll_WSACreateEvent",
+        traced!(net::net_wsa_create_event),
+    ),
+    (
+        30,
+        "NetDll_WSACloseEvent",
+        traced!(net::net_wsa_close_event),
+    ),
+    (
+        33,
+        "NetDll_WSAWaitForMultipleEvents",
+        traced!(net::net_wsa_wait_for_multiple_events),
+    ),
+    (34, "NetDll___WSAFDIsSet", traced!(net::net_wsa_fd_is_set)),
     (51, "NetDll_XNetStartup", traced!(net::net_x_net_startup)),
     (52, "NetDll_XNetCleanup", traced!(net::net_x_net_cleanup)),
+    (53, "NetDll_XNetRandom", traced!(net::net_x_net_random)),
+    (
+        54,
+        "NetDll_XNetCreateKey",
+        traced!(net::net_x_net_create_key),
+    ),
+    (
+        55,
+        "NetDll_XNetRegisterKey",
+        traced!(net::net_x_net_register_key),
+    ),
+    (
+        56,
+        "NetDll_XNetUnregisterKey",
+        traced!(net::net_x_net_unregister_key),
+    ),
     (
         57,
         "NetDll_XNetXnAddrToInAddr",
@@ -447,10 +486,21 @@ pub const XAM: &[(u16, &str, GuestFn)] = &[
         "NetDll_XNetUnregisterInAddr",
         traced!(net::net_x_net_unregister_in_addr),
     ),
+    (65, "NetDll_XNetConnect", traced!(net::net_x_net_connect)),
     (
         66,
         "NetDll_XNetGetConnectStatus",
         traced!(net::net_x_net_get_connect_status),
+    ),
+    (
+        67,
+        "NetDll_XNetDnsLookup",
+        traced!(net::net_x_net_dns_lookup),
+    ),
+    (
+        68,
+        "NetDll_XNetDnsRelease",
+        traced!(net::net_x_net_dns_release),
     ),
     (
         69,
@@ -461,6 +511,11 @@ pub const XAM: &[(u16, &str, GuestFn)] = &[
         70,
         "NetDll_XNetQosLookup",
         traced!(net::net_x_net_qos_lookup),
+    ),
+    (
+        71,
+        "NetDll_XNetQosServiceLookup",
+        traced!(net::net_x_net_qos_service_lookup),
     ),
     (
         72,
@@ -476,6 +531,11 @@ pub const XAM: &[(u16, &str, GuestFn)] = &[
         75,
         "NetDll_XNetGetEthernetLinkStatus",
         traced!(net::net_x_net_get_ethernet_link_status),
+    ),
+    (
+        105,
+        "NetDll_XnpGetConfigStatus",
+        traced!(net::net_xnp_get_config_status),
     ),
     (
         309,
