@@ -8,6 +8,13 @@ use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+/// Role of the C library's setjmp: functions that call it are built to
+/// resume after a longjmp.
+pub const SETJMP: &str = "setjmp";
+/// Role of the C library's longjmp: built as the runtime's unwind to the
+/// frame of the matching setjmp call.
+pub const LONGJMP: &str = "longjmp";
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Hooks {
@@ -121,6 +128,13 @@ impl Hooks {
                 ));
             }
         }
+        // One without the other builds frames nothing unwinds to, or a
+        // longjmp that finds no frame.
+        if h.hooks.contains_key(SETJMP) != h.hooks.contains_key(LONGJMP) {
+            return err(format!(
+                "hooks.toml: the roles {SETJMP} and {LONGJMP} go together; name both or neither"
+            ));
+        }
         for p in &h.draw.no_distance_blur {
             if p.hash().is_none() || p.c >= PS_FLOAT_CONSTANTS {
                 return err(format!(
@@ -171,6 +185,18 @@ mod tests {
         assert!(Hooks::parse(text, "ffff").is_err());
         assert!(Hooks::parse("typo = 1", "").is_err());
         assert!(Hooks::parse("[[not_code]]\nstart = 2\nend = 1", "").is_err());
+    }
+
+    #[test]
+    fn setjmp_and_longjmp_go_together() {
+        let both = "[hooks]\nsetjmp = 0x82000000\nlongjmp = 0x82000100";
+        let h = Hooks::parse(both, "").unwrap();
+        assert_eq!(
+            (h.hooks[SETJMP], h.hooks[LONGJMP]),
+            (0x8200_0000, 0x8200_0100)
+        );
+        assert!(Hooks::parse("[hooks]\nsetjmp = 0x82000000", "").is_err());
+        assert!(Hooks::parse("[hooks]\nlongjmp = 0x82000100", "").is_err());
     }
 
     #[test]

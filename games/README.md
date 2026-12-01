@@ -73,6 +73,36 @@ not the file on disc.
 Role names describe what a function does (`file_open`, `frame_end`), never
 what it is called in a particular game.
 
+### setjmp and longjmp
+
+A game whose C library longjmps (a script machine's error handling, for
+example) needs both roles, or a longjmp returns to the wrong place:
+
+```toml
+[hooks]
+# The C library's setjmp: functions that call it are built to resume after
+# a longjmp.
+setjmp  = 0x82000800
+# The C library's longjmp: built as the runtime's unwind back to the frame
+# of the setjmp call.
+longjmp = 0x82000900
+```
+
+Name both or neither; one alone is an error. Both are read when the game is
+built, so adding or changing them needs `xenon-recomp build` again, which
+prints how many setjmp callers it built. The build finds the callers itself:
+every function with a direct `bl` to `setjmp` before its last instruction.
+A setjmp reached any other way (through a function pointer, as a tail call
+or a conditional call) gets no record, and a longjmp to its buffer stops
+the game with the buffer and the caller.
+
+setjmp saves r1, r13–r31, f14–f31, v64–v127, CR and LR into the buffer at
+r3 and returns 0; longjmp loads them back, sets r3 from r4 (1 for 0) and
+ends with `blr`. Only the console C library's buffer layout is supported:
+f14–f31 at 0x00, r1 at 0x90, r13–r31 at 0x98, CR at 0x130, LR at 0x134, a
+type word at 0x138 that must be 0, and v64–v127 at 0x140, 0x540 bytes in
+all. A library with another layout stops at its first setjmp.
+
 ### Finding a game's distance blur
 
 Without a `[[draw.no_distance_blur]]` entry the launcher's "Distance blur"

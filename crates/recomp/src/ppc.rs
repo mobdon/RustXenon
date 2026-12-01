@@ -40,6 +40,8 @@ pub struct Ins {
     pub targets: Vec<u32>,
     /// Control never falls through to the next instruction.
     pub ends: bool,
+    /// Target of a direct call (`bl`, `bla`).
+    pub call: Option<u32>,
     /// The translator does not know this instruction; `code` stops at run time.
     pub unknown: bool,
 }
@@ -617,6 +619,7 @@ pub fn translate(w: u32, pc: u32, func: &Func) -> Ins {
     let ui = (w & 0xFFFF) as u64;
     let mut targets = Vec::new();
     let mut ends = false;
+    let mut call_to = None;
 
     let rec_a = if rc {
         format!(" c.rec(c.r[{a}]);")
@@ -728,6 +731,7 @@ pub fn translate(w: u32, pc: u32, func: &Func) -> Ins {
                 pc.wrapping_add(li as u32)
             };
             if w & 1 != 0 {
+                call_to = Some(t);
                 Some((
                     "bl",
                     format!("c.lr = {next:#x}; {}", call(&format!("{t:#010x}"))),
@@ -860,6 +864,7 @@ pub fn translate(w: u32, pc: u32, func: &Func) -> Ins {
             code,
             targets,
             ends,
+            call: call_to,
             unknown: false,
         },
         None => Ins {
@@ -867,6 +872,7 @@ pub fn translate(w: u32, pc: u32, func: &Func) -> Ins {
             code: format!("rt.unknown(c, pc, {w:#010x});"),
             targets,
             ends: true,
+            call: None,
             unknown: true,
         },
     }
@@ -1497,6 +1503,18 @@ mod tests {
             "{}",
             t.code
         );
+    }
+
+    /// Only `bl` and `bla` name a direct call target; jumps and
+    /// conditional calls do not.
+    #[test]
+    fn direct_calls_name_their_target() {
+        let call = |w| translate(w, 0x8200_0000, &Func::default()).call;
+        assert_eq!(call(0x4800_1001), Some(0x8200_1000), "bl +0x1000");
+        assert_eq!(call(0x4800_1003), Some(0x1000), "bla 0x1000");
+        assert_eq!(call(0x4800_1000), None, "b +0x1000");
+        assert_eq!(call(0x4182_0008), None, "beq +8");
+        assert_eq!(call(0x4182_0009), None, "beql +8");
     }
 
     #[test]

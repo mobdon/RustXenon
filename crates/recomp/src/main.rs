@@ -16,7 +16,11 @@
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use xenon_recomp::{analysis, codegen, disc, hooks::Hooks, patch, stfs, xex};
+use xenon_recomp::{
+    analysis, codegen, disc,
+    hooks::{self, Hooks},
+    patch, stfs, xex,
+};
 
 const USAGE: &str = "\
 xenon-recomp: Xbox 360 executable to Rust recompiler
@@ -222,7 +226,7 @@ fn num(args: &[String], name: &str, default: u64) -> Result<u64, String> {
 
 fn build(exe: &str, args: &[String]) -> Result<(), String> {
     let out = opt(args, "--out").ok_or("build needs --out <dir>")?;
-    let (sha, img, a) = load(exe, args)?;
+    let (sha, img, a, hooks) = load(exe, args)?;
     let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
     let range = num(args, "--range", codegen::DEFAULT_RANGE as u64)? as u32;
     if range == 0 || range % 4 != 0 {
@@ -234,6 +238,8 @@ fn build(exe: &str, args: &[String]) -> Result<(), String> {
         jobs: codegen::jobs_for(num(args, "--mem-gb", 16)? as usize, cpus),
         crates: Path::new(env!("CARGO_MANIFEST_DIR")).join(".."),
         sha256: sha.clone(),
+        setjmp: hooks.hooks.get(hooks::SETJMP).copied(),
+        longjmp: hooks.hooks.get(hooks::LONGJMP).copied(),
     };
     let st = codegen::write(&img, &a, Path::new(out), &o).map_err(|e| format!("{out}: {e}"))?;
     println!(
@@ -243,6 +249,10 @@ fn build(exe: &str, args: &[String]) -> Result<(), String> {
     println!(
         "promoted    {} functions, {} instructions (registers in locals)",
         st.promoted, st.promoted_instructions
+    );
+    println!(
+        "setjmp      {} callers resume after longjmp",
+        st.setjmp_callers
     );
     println!(
         "files       {} written, {} unchanged; {} jobs",
@@ -262,9 +272,13 @@ fn default_games() -> PathBuf {
         .join("games")
 }
 
+/// What [`load`] gives: the SHA-256, the image, its analysis and the hook
+/// file.
+type Loaded = (String, xex::Image, analysis::Analysis, Hooks);
+
 /// Loads the executable, its hook file and the analysis, and prints the
 /// SHA-256 and which hook file was used.
-fn load(exe: &str, args: &[String]) -> Result<(String, xex::Image, analysis::Analysis), String> {
+fn load(exe: &str, args: &[String]) -> Result<Loaded, String> {
     let (file, keys) = read_exe(exe, opt(args, "--patch"), args)?;
     let sha = sha256_hex(&file);
     let img = xex::load(&file, &keys).map_err(|e| e.to_string())?;
@@ -290,11 +304,11 @@ fn load(exe: &str, args: &[String]) -> Result<(String, xex::Image, analysis::Ana
         hooks_path.map_or("none".into(), |p| p.display().to_string())
     );
     let a = analysis::analyze(&img, &hooks);
-    Ok((sha, img, a))
+    Ok((sha, img, a, hooks))
 }
 
 fn scan(exe: &str, args: &[String]) -> Result<(), String> {
-    let (_, img, a) = load(exe, args)?;
+    let (_, img, a, _) = load(exe, args)?;
     println!(
         "base        {:#010x}  entry {:#010x}  size {:#x}",
         img.base,
