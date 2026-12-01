@@ -255,7 +255,7 @@ fn main() {
     let mut blocks = String::from(xenon_recomp::emit::PRELUDE);
     let mut promoted = 0;
     for (name, words, extra) in funcs {
-        let code = xenon_recomp::emit::block_function(name, start, words, extra, 2);
+        let code = xenon_recomp::emit::block_function(name, start, words, extra, 2, None);
         promoted += code.matches(xenon_recomp::emit::PROMOTED).count();
         blocks.push_str(&code);
     }

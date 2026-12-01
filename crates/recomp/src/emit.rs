@@ -57,16 +57,22 @@ pub fn {name}(rt: &Runtime, c: &mut Context) {{"
 /// A function longer than `max_part` instructions becomes several Rust
 /// functions over consecutive block ranges plus a dispatcher, so the host
 /// compiler never sees one enormous function.
+///
+/// A function with a direct call of `setjmp` (the title's, when known) runs
+/// inside the runtime's `xenon_rt::jump::frame`: `{name}` is a wrapper, and
+/// the body `{name}_at` also starts at each call's resume address, where
+/// the frame runs it again after a longjmp.
 pub fn block_function(
     name: &str,
     start: u32,
     words: &[u32],
     extra: &[u32],
     max_part: usize,
+    setjmp: Option<u32>,
 ) -> String {
     let end = start + 4 * words.len() as u32;
     let func = Func { start, end };
-    let ins: Vec<_> = words
+    let mut ins: Vec<_> = words
         .iter()
         .enumerate()
         .map(|(i, &w)| translate(w, start + 4 * i as u32, &func))
@@ -84,6 +90,37 @@ pub fn block_function(
             .copied()
             .filter(|&t| func.local(t) && t % 4 == 0),
     );
+    // A setjmp call in the last word would resume in the next function: it
+    // stays a plain call, and a longjmp to its buffer stops.
+    let mut frame = false;
+    let calls = ins
+        .iter_mut()
+        .enumerate()
+        .take(words.len().saturating_sub(1));
+    for (i, x) in calls {
+        if setjmp.is_some() && x.call == setjmp {
+            x.code = x
+                .code
+                .replace("rt.call(c, ", "xenon_rt::jump::setjmp(rt, c, ");
+            starts.insert(start + 4 * (i as u32 + 1));
+            frame = true;
+        }
+    }
+    let (head, first, mut out) = if frame {
+        (
+            format!("fn {name}_at(rt: &Runtime, c: &mut Context, entry: u32)"),
+            "entry".to_string(),
+            format!(
+                "pub fn {name}(rt: &Runtime, c: &mut Context) {{\n    {SETJMP_FRAME}rt, c, {start:#010x}, {name}_at);\n}}\n"
+            ),
+        )
+    } else {
+        (
+            format!("pub fn {name}(rt: &Runtime, c: &mut Context)"),
+            format!("{start:#010x}"),
+            String::new(),
+        )
+    };
 
     // Blocks as (first instruction index, one-past-last), cut into parts.
     let idx: Vec<usize> = starts.iter().map(|&a| ((a - start) / 4) as usize).collect();
@@ -127,23 +164,26 @@ pub fn block_function(
         let _ = writeln!(
             s,
             "#[allow(unused_mut, unused_variables, unreachable_code, unused_braces, clippy::all)]
-pub fn {name}(rt: &Runtime, c: &mut Context) {{"
+{head} {{"
         );
-        let _ = writeln!(s, "    let mut pc: u32 = {start:#010x};");
+        let _ = writeln!(s, "    let mut pc: u32 = {first};");
         let _ = writeln!(s, "    loop {{\n        match pc {{");
         arms(&mut s, &parts[0]);
         let _ = writeln!(s, "            _ => {{ rt.call(c, pc); return; }}");
         let _ = writeln!(s, "        }}\n    }}\n}}");
-        return promote(&s);
+        // Not the wrapper: promote reads the first function only. A body
+        // with a setjmp call stays as it is, as that call passes a bare `c`.
+        out.push_str(&promote(&s));
+        return out;
     }
     // Parts leave through `next`: another part's address, or u32::MAX for a
     // guest return (every `return;` in translated code).
     let _ = writeln!(
         s,
         "#[allow(unused_mut, unused_variables, unreachable_code, unused_braces, clippy::all)]
-pub fn {name}(rt: &Runtime, c: &mut Context) {{"
+{head} {{"
     );
-    let _ = writeln!(s, "    let mut next: u32 = {start:#010x};");
+    let _ = writeln!(s, "    let mut next: u32 = {first};");
     let _ = writeln!(s, "    loop {{\n        match next {{");
     for (k, p) in parts.iter().enumerate() {
         let (a, b) = range(p);
@@ -154,7 +194,7 @@ pub fn {name}(rt: &Runtime, c: &mut Context) {{"
         );
     }
     let _ = writeln!(s, "            _ => return,\n        }}\n    }}\n}}");
-    let mut out = s;
+    out.push_str(&s);
     for (k, p) in parts.iter().enumerate() {
         let (a, b) = range(p);
         let mut s = String::new();
@@ -179,6 +219,19 @@ fn {name}_p{k}(rt: &Runtime, c: &mut Context, next: &mut u32) {{"
 
 /// Marks a Rust function [`promote`] rewrote (counted by codegen).
 pub const PROMOTED: &str = "// guest registers in locals\n";
+
+/// Marks a function that runs inside the runtime's setjmp frame (counted
+/// by codegen).
+pub const SETJMP_FRAME: &str = "xenon_rt::jump::frame(";
+
+/// The title's longjmp (the `longjmp` role) as `pub fn {name}`: the
+/// runtime's unwind to the frame of the matching setjmp call. The guest
+/// code cannot do it, as its `blr` to the saved LR is a Rust return.
+pub fn longjmp(name: &str) -> String {
+    format!(
+        "pub fn {name}(rt: &Runtime, c: &mut Context) {{\n    xenon_rt::jump::longjmp(rt, c);\n}}\n"
+    )
+}
 
 /// A guest register as the translator spells it: `c.r[N]`, `c.f[N]`,
 /// `c.v[N]`, `c.lr` or `c.ctr` (the only spellings it uses).
@@ -404,7 +457,7 @@ mod tests {
             0xD824_0000,
             0x4E80_0020,
         ];
-        let f = block_function("f", 0x8200_0000, &words, &[], 4000);
+        let f = block_function("f", 0x8200_0000, &words, &[], 4000, None);
         assert!(f.contains(PROMOTED), "{f}");
         let store = "c.r[3] = pr3; c.r[4] = pr4; c.f[1] = pf1; ";
         let mut rest = f.split_once(PROMOTED).unwrap().1.to_string();
@@ -423,11 +476,86 @@ mod tests {
             assert!(!rest.contains(reg), "{reg} left: {f}");
         }
         // bl 0x82100000; blr: the call returns here, so nothing changes.
-        let g = block_function("g", 0x8200_0000, &[0x4810_0001, 0x4E80_0020], &[], 4000);
+        let g = block_function(
+            "g",
+            0x8200_0000,
+            &[0x4810_0001, 0x4E80_0020],
+            &[],
+            4000,
+            None,
+        );
         assert!(!g.contains(PROMOTED), "{g}");
         // lmw indexes registers at run time.
-        let h = block_function("h", 0x8200_0000, &[0xBBA1_FFF4, 0x4E80_0020], &[], 4000);
+        let h = block_function(
+            "h",
+            0x8200_0000,
+            &[0xBBA1_FFF4, 0x4E80_0020],
+            &[],
+            4000,
+            None,
+        );
         assert!(!h.contains(PROMOTED), "{h}");
+    }
+
+    /// addi r3,r1,96; bl SETJMP; cmpwi cr6,r3,0; bne cr6,+8; li r3,-1; blr
+    const SETJMP_CALLER: [u32; 6] = [
+        0x3861_0060,
+        0x4800_1001,
+        0x2F03_0000,
+        0x409A_0008,
+        0x3860_FFFF,
+        0x4E80_0020,
+    ];
+    const SETJMP: u32 = 0x8200_1004;
+
+    /// A function that calls setjmp is a wrapper around a body that also
+    /// starts after the call, and the call records itself; any other
+    /// function comes out exactly as before.
+    #[test]
+    fn setjmp_callers_run_in_a_frame_and_resume_after_the_call() {
+        let f = block_function("f", 0x8200_0000, &SETJMP_CALLER, &[], 4000, Some(SETJMP));
+        for want in [
+            "pub fn f(rt: &Runtime, c: &mut Context) {\n    xenon_rt::jump::frame(rt, c, 0x82000000, f_at);\n}",
+            "fn f_at(rt: &Runtime, c: &mut Context, entry: u32) {",
+            "let mut pc: u32 = entry;",
+            "c.lr = 0x82000008; { let t: u32 = 0x82001004; xenon_rt::jump::setjmp(rt, c, t); }",
+            "0x82000008 => {",
+        ] {
+            assert!(f.contains(want), "{want}: {f}");
+        }
+        assert!(!f.contains("rt.call(c, t)") && !f.contains(PROMOTED), "{f}");
+
+        let plain = block_function("f", 0x8200_0000, &SETJMP_CALLER, &[], 4000, None);
+        assert!(!plain.contains("jump::"), "{plain}");
+        let other = Some(SETJMP + 4);
+        let g = block_function("f", 0x8200_0000, &SETJMP_CALLER, &[], 4000, other);
+        assert_eq!(g, plain);
+
+        // In the last word the call would resume in the next function.
+        let last = block_function(
+            "f",
+            0x8200_0000,
+            &SETJMP_CALLER[..2],
+            &[],
+            4000,
+            Some(SETJMP),
+        );
+        assert!(!last.contains("jump::"), "{last}");
+    }
+
+    /// Split, the dispatcher is the body and routes the resume address to
+    /// its part; the part with the setjmp call keeps the context.
+    #[test]
+    fn split_setjmp_callers_dispatch_the_resume_address() {
+        let f = block_function("f", 0x8200_0000, &SETJMP_CALLER, &[], 1, Some(SETJMP));
+        assert!(f.contains("fn f_at(rt: &Runtime, c: &mut Context, entry: u32) {\n    let mut next: u32 = entry;"), "{f}");
+        assert_eq!(f.matches(SETJMP_FRAME).count(), 1, "{f}");
+        assert!(f.contains("0x82000008 => {"), "{f}");
+        let with_call = f
+            .split("\nfn f_p")
+            .find(|p| p.contains("jump::setjmp"))
+            .unwrap();
+        assert!(!with_call.contains(PROMOTED), "{with_call}");
     }
 
     /// Only a call followed by `return`, directly or after closing its own
