@@ -366,6 +366,10 @@ struct Scaled {
     pitch: u32,
     /// Bytes per destination texel.
     bytes: u32,
+    /// A colour resolve's destination format: only a fetch of that format
+    /// reads the copy's texels as the resolve wrote them. `None` for a
+    /// depth resolve, whose words only depth fetches read.
+    format: Option<u32>,
     buf: wgpu::Buffer,
     /// When it was made ([`Drawer::scaled_clock`]): past
     /// [`SCALED_LIMIT`] the oldest go first.
@@ -8088,7 +8092,10 @@ impl Drawer {
         // guest path did.
         let data = host_bytes != 4 && matches!(mode, 8 | 9);
         let bands = match levels.len() {
-            1 if fits && !data => self.scaled_bands(i, (addr, pitch, guest_bytes), w, h),
+            1 if fits && !data => {
+                let format = fetch.format.data_format() as u32;
+                self.scaled_bands(i, (addr, pitch, guest_bytes, format), w, h)
+            }
             _ => Vec::new(),
         };
         let scale = if bands.is_empty() { 1 } else { self.scale };
@@ -10250,7 +10257,8 @@ impl Drawer {
         // the drawn pixels instead of their mean (see kept_texture), and a
         // swap may show them (sharp_front).
         if s > 1 {
-            let at = (rect, pitch, dest_bytes);
+            let format = (entry == 0).then_some(r.dest_format);
+            let at = (rect, pitch, dest_bytes, format);
             self.resolve_scaled(params, at, (tex, entry), pipeline, i, (lo, hi))?;
         }
         self.forget_guest(lo, hi);
@@ -10323,14 +10331,16 @@ impl Drawer {
 
     /// The [`Scaled`] copies of mirror `i` that together hold a `w` x `h`
     /// texture at guest address `addr` of `pitch` texels and `bytes` per
-    /// texel: resolves of whole rows to that address or to a later 32-row
-    /// block of it (a band of a tiled frame), at the same pitch. As
+    /// texel, fetched as `format`: resolves to that format (another reads
+    /// the bits otherwise, so the drawn pixels are not its texels) of whole
+    /// rows to that address or to a later 32-row block of it (a band of a
+    /// tiled frame), at the same pitch. As
     /// (buffer, texture row of the copy's row 0, first row, end row) in
     /// guest rows, apart and by first row; empty at scale 1.
     fn scaled_bands(
         &self,
         i: usize,
-        (addr, pitch, bytes): (u64, u32, u64),
+        (addr, pitch, bytes, format): (u64, u32, u64, u32),
         w: u32,
         h: u32,
     ) -> Vec<(wgpu::Buffer, u32, u32, u32)> {
@@ -10342,6 +10352,7 @@ impl Drawer {
         let mut bands: Vec<_> = (self.mirrors[i].scaled.iter())
             .filter(|c| {
                 (c.pitch, u64::from(c.bytes)) == (pitch, bytes)
+                    && c.format.is_none_or(|f| f == format)
                     && c.lo >= addr
                     && (c.lo - addr).is_multiple_of(block)
                     && c.rect.x0 == 0
@@ -10388,7 +10399,7 @@ impl Drawer {
     fn resolve_scaled(
         &mut self,
         mut params: [u32; RESOLVE_PARAMS],
-        (rect, pitch, dest_bytes): (resolve::Rect, u32, u32),
+        (rect, pitch, dest_bytes, format): (resolve::Rect, u32, u32, Option<u32>),
         (tex, entry): (&wgpu::Texture, usize),
         pipeline: &wgpu::ComputePipeline,
         i: usize,
@@ -10422,7 +10433,7 @@ impl Drawer {
         // next frame's bands rewrite it in place.
         let joined = (self.mirrors[i].scaled.iter())
             .position(|c| {
-                (c.lo, c.pitch, c.bytes) == (lo, pitch, dest_bytes)
+                (c.lo, c.pitch, c.bytes, c.format) == (lo, pitch, dest_bytes, format)
                     && rect_union(c.rect, rect).is_some()
             })
             .and_then(|j| {
@@ -10473,6 +10484,7 @@ impl Drawer {
                 rect,
                 pitch,
                 bytes: dest_bytes,
+                format,
                 buf,
                 stamp,
             }),
