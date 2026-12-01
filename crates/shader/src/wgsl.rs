@@ -1861,14 +1861,13 @@ impl Gen {
         ));
         // The sampler's filter blends depth slices too: a point volume
         // filter reads the centre of the slice the coordinate is in.
-        let w = match linear.as_str() {
-            "true" => "uvw".to_string(),
-            "false" => "vec3<f32>(uvw.xy, (floor(uvw.z * size.z) + 0.5) / size.z)".to_string(),
-            l => format!(
-                "vec3<f32>(uvw.xy, select((floor(uvw.z * size.z) + 0.5) / size.z, uvw.z, {l}))"
-            ),
-        };
-        let solid = sample(&format!("tex3d{n}"), &w, "", "size");
+        let centre = "(floor(uvw.z * size.z) + 0.5) / size.z";
+        self.line(&match linear.as_str() {
+            "true" => "let uvw_3d = uvw;".to_string(),
+            "false" => format!("let uvw_3d = vec3<f32>(uvw.xy, {centre});"),
+            l => format!("let uvw_3d = vec3<f32>(uvw.xy, select({centre}, uvw.z, {l}));"),
+        });
+        let solid = sample(&format!("tex3d{n}"), "uvw_3d", "", "size");
         self.line(&format!("tv = {solid};"));
         self.line("} else {");
         self.line(&format!(

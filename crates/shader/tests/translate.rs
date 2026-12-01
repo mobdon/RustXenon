@@ -314,7 +314,13 @@ fn volume_texture_fetch_forms() {
     );
     has(&t, "let uvw = r[0].xyz;");
     has(&t, "if (xe_tfetch_is_3d(xe_fetch(7u)[1u])) {");
-    has(&t, "tv = textureSampleBias(tex3d4, samp4, uvw, lod);");
+    // The fetch constant's volume filter: a point one samples the slice
+    // centre, as the host sampler would blend slices.
+    has(
+        &t,
+        "let uvw_3d = vec3<f32>(uvw.xy, select((floor(uvw.z * size.z) + 0.5) / size.z, uvw.z, extractBits(xe_fetch(7u)[0u], 0u, 1u) == 1u));",
+    );
+    has(&t, "tv = textureSampleBias(tex3d4, samp4, uvw_3d, lod);");
     has(
         &t,
         "let layers = xe_stacked_layers(uvw.z, size.z, extractBits(xe_fetch(7u)[0u], 0u, 1u) == 1u);",
@@ -339,7 +345,8 @@ fn volume_texture_fetch_forms() {
         &t,
         "let uvw = (r[0].xyz) / size + vec3<f32>(0.5f, -1.0f, 1.5f) / size;",
     );
-    has(&t, "tv = textureSampleLevel(tex3d4, samp4, uvw, lod);");
+    has(&t, "let uvw_3d = uvw;");
+    has(&t, "tv = textureSampleLevel(tex3d4, samp4, uvw_3d, lod);");
     has(&t, "let layers = xe_stacked_layers(uvw.z, size.z, true);");
     has(
         &t,
@@ -355,7 +362,11 @@ fn volume_texture_fetch_forms() {
     let t = ok(&words, Pixel);
     has(
         &t,
-        "tv = textureSampleGrad(tex3d4, samp4, uvw, tf_grad_h * exp2(lod) / size, tf_grad_v * exp2(lod) / size);",
+        "tv = textureSampleGrad(tex3d4, samp4, uvw_3d, tf_grad_h * exp2(lod) / size, tf_grad_v * exp2(lod) / size);",
+    );
+    has(
+        &t,
+        "let uvw_3d = vec3<f32>(uvw.xy, (floor(uvw.z * size.z) + 0.5) / size.z);",
     );
     has(&t, "let layers = xe_stacked_layers(uvw.z, size.z, false);");
     has(
