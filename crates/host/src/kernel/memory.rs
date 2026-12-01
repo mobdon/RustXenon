@@ -191,22 +191,29 @@ pub fn mm_set_address_protect(_: &Runtime, _: &mut Context) {}
 /// (type, physical address, size, flags): the guest address that shows a
 /// physical range. All physical memory is always visible in the
 /// `0xA0000000` view (an address already in a physical view shows it
-/// as it is), so that is the mapping; nothing past physical memory can be
-/// mapped (device registers sit at fixed addresses), so that gets 0.
+/// as it is), so that is the mapping; a range that runs past physical
+/// memory, or past the end of the view it starts in, cannot be mapped
+/// (device registers sit at fixed addresses), so that gets 0.
 pub fn mm_map_io_space(rt: &Runtime, c: &mut Context) {
     let (a, size) = (arg(rt, c, 1), arg(rt, c, 2));
     let physical_bytes = PHYS.1 - PHYS.0;
-    let mapped = if a >= PHYS.0 {
-        a
-    } else if a.checked_add(size).is_some_and(|end| end <= physical_bytes) {
-        PHYS.0 | a
+    // Each physical view (0xA, 0xC, 0xE) is as long as physical memory.
+    let in_view = a >= PHYS.0;
+    let offset = if in_view {
+        (a - PHYS.0) % physical_bytes
     } else {
+        a
+    };
+    if !offset
+        .checked_add(size)
+        .is_some_and(|end| end <= physical_bytes)
+    {
         crate::log(&format!(
             "[kernel] mapping of {size:#x} bytes at physical {a:#010x} refused: not physical memory"
         ));
-        0
-    };
-    ret(c, mapped);
+        return ret(c, 0);
+    }
+    ret(c, if in_view { a } else { PHYS.0 | a });
 }
 
 /// Bytes of the statistics record: its size word, total physical pages,

@@ -2046,6 +2046,10 @@ fn io_space_is_the_physical_view_and_protection_stays_read_write() {
     // Past the end of physical memory, or not memory at all.
     assert_eq!(map(&mut c, 0x1FFF_FFF0, 0x40), 0);
     assert_eq!(map(&mut c, 0x7FEA_0000, 0x40), 0);
+    // A view address must stay inside its view, and must not wrap.
+    assert_eq!(map(&mut c, 0xBFFF_FFF0, 0x10), 0xBFFF_FFF0);
+    assert_eq!(map(&mut c, 0xBFFF_FFF0, 0x40), 0);
+    assert_eq!(map(&mut c, 0xFFFF_FFF0, 0x40), 0);
     let a = call(
         rt,
         &mut c,
