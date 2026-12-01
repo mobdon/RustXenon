@@ -8909,6 +8909,11 @@ impl Drawer {
                 report.warn("blending into a 16-bit snorm render target drawn without blending");
                 blends[rt] = None;
             }
+            // shortcut: other blends whose factors read a texel (alpha
+            // blending, SrcAlpha / OneMinusSrcAlpha, as a captured shadow
+            // and blur chain draws) run on the value / 32 and take the
+            // factor 32 times too small; emulate the blend in the shader
+            // (Xenia's ROV path) if a game depends on it.
             if color[rt].is_some_and(|k| {
                 k.format.is_snorm16()
                     && formats::fixed16_output_scale(k.format, blends[rt]).is_none()
