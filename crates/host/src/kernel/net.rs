@@ -5,16 +5,52 @@
 //! which can send it into retry loops).
 //!
 //! Offline: the stack starts, there is no link, and every socket call fails
-//! with "network down".
+//! with "network down". Calls that need no network (random bytes, keys,
+//! socket events, `fd_set` checks) do their real work.
 //!
 //! `XENON_NET_TRACE=1` logs the network, session and online user calls
 //! (see [`traced`]).
 
+use super::objects;
+use super::threads::{last_error, set_last_error};
 use super::*;
+use std::time::Duration;
 
 const SOCKET_ERROR: u32 = u32::MAX;
 const INVALID_SOCKET: u32 = u32::MAX;
+/// A bad guest pointer, as the XNet calls answer it.
+const WSAEFAULT: u32 = 10014;
 const WSAENETDOWN: u32 = 10050;
+
+/// `WSAWaitForMultipleEvents` limits and answers.
+const WSA_MAXIMUM_WAIT_EVENTS: u32 = 64;
+const WSA_INFINITE: u32 = u32::MAX;
+const WSA_WAIT_FAILED: u32 = u32::MAX;
+/// Dispatcher type of a notification (manual-reset) event: what
+/// `WSACreateEvent` makes.
+const NOTIFICATION_EVENT: u8 = 0;
+/// Sockets an `fd_set` holds: a count, then this many socket words.
+const FD_SETSIZE: u32 = 64;
+
+/// Key id (`XNKID`) and key-exchange key (`XNKEY`) sizes.
+const XNKID_BYTES: u32 = 8;
+const XNKEY_BYTES: u32 = 16;
+/// Top bits of a key id's first byte: its kind. Zero is a system-link key,
+/// the only kind a console makes itself (online keys come from the service).
+const XNKID_KIND_MASK: u8 = 0xF0;
+
+/// The allocation-trace name of lookup result blocks. They live in the
+/// kernel pool, where the console's network stack keeps them, and the title
+/// gives each back with a release call.
+const XNET_RESULT: &str = "pool (XNet result)";
+
+/// `XNDNS`: status, address count, eight addresses.
+const XNDNS_BYTES: u32 = 0x28;
+/// `XNQOS`: entry count, entries pending, one `XNQOSINFO` (flags first).
+const XNQOS_BYTES: u32 = 0x20;
+const XNQOS_INFO: u32 = 8;
+/// `XNQOSINFO` flag: the probe of that target has finished.
+const XNQOSINFO_COMPLETE: u8 = 1;
 
 /// `XNetGetEthernetLinkStatus`: no bits set means no cable.
 pub const LINK_NONE: u32 = 0;
@@ -156,8 +192,15 @@ fn result_name(r: u32) -> Option<&'static str> {
     })
 }
 
-fn fail(_: &Runtime, c: &mut Context) {
-    ret(c, SOCKET_ERROR);
+/// A failed socket call: `value` back, and the mode's error for
+/// `WSAGetLastError`.
+fn fail_as(rt: &Runtime, c: &mut Context, value: u32) {
+    set_last_error(rt, c, now().error);
+    ret(c, value);
+}
+
+fn fail(rt: &Runtime, c: &mut Context) {
+    fail_as(rt, c, SOCKET_ERROR)
 }
 
 pub fn net_wsa_startup(rt: &Runtime, c: &mut Context) {
@@ -174,8 +217,58 @@ pub fn net_wsa_startup(rt: &Runtime, c: &mut Context) {
 pub fn net_wsa_cleanup(_: &Runtime, c: &mut Context) {
     ret(c, 0);
 }
-pub fn net_wsa_get_last_error(_: &Runtime, c: &mut Context) {
-    ret(c, now().error);
+/// The calling thread's last error: what the last failed socket call or
+/// [`net_wsa_set_last_error`] left there.
+pub fn net_wsa_get_last_error(rt: &Runtime, c: &mut Context) {
+    ret(c, last_error(rt, c));
+}
+/// (error): no caller argument, like `WSAGetLastError`.
+pub fn net_wsa_set_last_error(rt: &Runtime, c: &mut Context) {
+    set_last_error(rt, c, arg(rt, c, 0));
+}
+/// A manual-reset event, not set, as a kernel event with a handle: the
+/// socket event calls and the kernel's waits both take it.
+pub fn net_wsa_create_event(rt: &Runtime, c: &mut Context) {
+    let h = objects::create(rt, NOTIFICATION_EVENT, 0, 0, 0);
+    ret(c, h);
+}
+/// (event): true, or false with the error when the handle is unknown.
+pub fn net_wsa_close_event(rt: &Runtime, c: &mut Context) {
+    let s = objects::close_handle(rt, arg(rt, c, 0));
+    if s != STATUS_SUCCESS {
+        set_last_error(rt, c, rtl::dos_error(s));
+    }
+    ret(c, (s == STATUS_SUCCESS) as u32);
+}
+/// (count, events, wait all, milliseconds, alertable): the kernel's wait.
+pub fn net_wsa_wait_for_multiple_events(rt: &Runtime, c: &mut Context) {
+    let (n, p, all, ms) = (arg(rt, c, 0), arg(rt, c, 1), arg(rt, c, 2), arg(rt, c, 3));
+    let status = if n == 0 || n > WSA_MAXIMUM_WAIT_EVENTS || p == 0 {
+        STATUS_INVALID_PARAMETER
+    } else {
+        let t = (ms != WSA_INFINITE).then(|| Duration::from_millis(ms.into()));
+        objects::wait_for_handles(rt, c, n, p, all != 0, t)
+    };
+    match status {
+        STATUS_INVALID_PARAMETER | STATUS_INVALID_HANDLE => {
+            set_last_error(rt, c, rtl::dos_error(status));
+            ret(c, WSA_WAIT_FAILED)
+        }
+        // The kernel's wait answers are the socket ones: the index of the
+        // event that was set, or 0x102 for a timeout.
+        s => ret(c, s),
+    }
+}
+/// (socket, set): whether the socket is in the `fd_set`. The count comes
+/// from the title, so no more than a full set is read.
+pub fn net_wsa_fd_is_set(rt: &Runtime, c: &mut Context) {
+    let (fd, set) = (arg(rt, c, 0), arg(rt, c, 1));
+    if set == 0 {
+        return ret(c, 0);
+    }
+    let count = rt.mem.read_u32(set).min(FD_SETSIZE);
+    let found = (0..count).any(|i| rt.mem.read_u32(set + 4 + 4 * i) == fd);
+    ret(c, found as u32);
 }
 pub fn net_x_net_startup(_: &Runtime, c: &mut Context) {
     ret(c, 0);
@@ -202,8 +295,8 @@ pub fn net_inet_addr(rt: &Runtime, c: &mut Context) {
     ret(c, v);
 }
 /// No socket: the error is in [`net_wsa_get_last_error`].
-pub fn net_socket(_: &Runtime, c: &mut Context) {
-    ret(c, INVALID_SOCKET);
+pub fn net_socket(rt: &Runtime, c: &mut Context) {
+    fail_as(rt, c, INVALID_SOCKET)
 }
 pub fn net_closesocket(_: &Runtime, c: &mut Context) {
     ret(c, 0);
@@ -217,7 +310,15 @@ pub fn net_ioctlsocket(rt: &Runtime, c: &mut Context) {
 pub fn net_setsockopt(rt: &Runtime, c: &mut Context) {
     fail(rt, c)
 }
+/// No socket ever exists, so it fails like every socket call.
+pub fn net_getsockopt(rt: &Runtime, c: &mut Context) {
+    fail(rt, c)
+}
 pub fn net_getsockname(rt: &Runtime, c: &mut Context) {
+    fail(rt, c)
+}
+/// No socket ever exists, so it fails like every socket call.
+pub fn net_getpeername(rt: &Runtime, c: &mut Context) {
     fail(rt, c)
 }
 pub fn net_bind(rt: &Runtime, c: &mut Context) {
@@ -229,8 +330,8 @@ pub fn net_connect(rt: &Runtime, c: &mut Context) {
 pub fn net_listen(rt: &Runtime, c: &mut Context) {
     fail(rt, c)
 }
-pub fn net_accept(_: &Runtime, c: &mut Context) {
-    ret(c, INVALID_SOCKET)
+pub fn net_accept(rt: &Runtime, c: &mut Context) {
+    fail_as(rt, c, INVALID_SOCKET)
 }
 pub fn net_select(rt: &Runtime, c: &mut Context) {
     fail(rt, c)
@@ -264,8 +365,124 @@ pub fn net_x_net_qos_listen(_: &Runtime, c: &mut Context) {
 pub fn net_x_net_qos_lookup(_: &Runtime, c: &mut Context) {
     ret(c, now().error);
 }
-pub fn net_x_net_qos_release(_: &Runtime, c: &mut Context) {
+/// (caller, address): no secure address is ever made, so there is
+/// nothing to connect to.
+pub fn net_x_net_connect(_: &Runtime, c: &mut Context) {
+    ret(c, now().error);
+}
+/// (caller, flags, event, result out): see [`net_x_net_dns_lookup`].
+pub fn net_x_net_qos_service_lookup(rt: &Runtime, c: &mut Context) {
+    let (ev, out) = (arg(rt, c, 2), arg(rt, c, 3));
+    if out == 0 {
+        return ret(c, WSAEFAULT);
+    }
+    let a = super::memory::pool_take(rt, c, XNQOS_BYTES, XNET_RESULT);
+    // One service, none pending, its probe finished without reaching it.
+    rt.mem.write_u32(a, 1);
+    rt.mem.write_u8(a + XNQOS_INFO, XNQOSINFO_COMPLETE);
+    finish_lookup(rt, c, ev, out, a);
+}
+/// (caller, result): gives back a service lookup's result block; null is
+/// nothing to give back.
+pub fn net_x_net_qos_release(rt: &Runtime, c: &mut Context) {
+    let a = arg(rt, c, 1);
+    if a != 0 {
+        super::memory::pool_give(c, a, XNET_RESULT);
+    }
     ret(c, 0);
+}
+/// (caller, host name, event, result out). A lookup finishes at once and
+/// fails: its result block says so, and its event is set, so a title that
+/// waits on either goes on at once. A block is given even though the
+/// lookup failed, since a title may read it without checking the result.
+pub fn net_x_net_dns_lookup(rt: &Runtime, c: &mut Context) {
+    let (ev, out) = (arg(rt, c, 2), arg(rt, c, 3));
+    if out == 0 {
+        return ret(c, WSAEFAULT);
+    }
+    let a = super::memory::pool_take(rt, c, XNDNS_BYTES, XNET_RESULT);
+    // The status: the mode's error, with no addresses.
+    rt.mem.write_u32(a, now().error);
+    finish_lookup(rt, c, ev, out, a);
+}
+/// (caller, result): gives back a host-name lookup's result block, the
+/// same way as a service lookup's.
+pub fn net_x_net_dns_release(rt: &Runtime, c: &mut Context) {
+    net_x_net_qos_release(rt, c);
+}
+
+/// Hands a finished lookup's result to the title and sets its event.
+fn finish_lookup(rt: &Runtime, c: &mut Context, ev: u32, out: u32, block: u32) {
+    rt.mem.write_u32(out, block);
+    if ev != 0 {
+        objects::set_event(rt, c, ev);
+    }
+    ret(c, 0);
+}
+
+/// (caller, buffer, length): random bytes.
+pub fn net_x_net_random(rt: &Runtime, c: &mut Context) {
+    let ok = random_fill(rt, arg(rt, c, 1), arg(rt, c, 2));
+    ret(c, if ok { 0 } else { WSAEFAULT });
+}
+/// (caller, key id out, key out): a new random system-link key, made on
+/// the console with no network.
+pub fn net_x_net_create_key(rt: &Runtime, c: &mut Context) {
+    let (id, key) = (arg(rt, c, 1), arg(rt, c, 2));
+    if id == 0 || key == 0 {
+        return ret(c, WSAEFAULT);
+    }
+    random_fill(rt, id, XNKID_BYTES);
+    random_fill(rt, key, XNKEY_BYTES);
+    rt.mem.write_u8(id, rt.mem.read_u8(id) & !XNKID_KIND_MASK);
+    ret(c, 0);
+}
+/// The key table is the console's own: registering a key needs no network,
+/// and offline nothing ever connects with it.
+pub fn net_x_net_register_key(_: &Runtime, c: &mut Context) {
+    ret(c, 0);
+}
+/// See [`net_x_net_register_key`].
+pub fn net_x_net_unregister_key(_: &Runtime, c: &mut Context) {
+    ret(c, 0);
+}
+
+/// Fills `len` guest bytes at `p` with random bytes; false for a null or
+/// wrapping range (nothing written).
+fn random_fill(rt: &Runtime, p: u32, len: u32) -> bool {
+    let Some(end) = p.checked_add(len) else {
+        return false;
+    };
+    if len == 0 {
+        return true;
+    }
+    if p == 0 {
+        return false;
+    }
+    let mut a = p;
+    while a < end {
+        let n = (end - a).min(8);
+        rt.mem
+            .write_bytes(a, &random_u64().to_ne_bytes()[..n as usize]);
+        a += n;
+    }
+    true
+}
+
+/// 64 random bits from the standard library's hash keys, which it seeds
+/// from the system's random source: fine for nonces and key ids, which
+/// offline never leave the machine.
+fn random_u64() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish()
+}
+
+/// Network configuration status. Its signature is not known; answering
+/// the mode's error writes nothing a wrong guess could hit.
+pub fn net_xnp_get_config_status(_: &Runtime, c: &mut Context) {
+    ret(c, now().error);
 }
 pub fn x_net_logon_get_machine_id(_: &Runtime, c: &mut Context) {
     ret(c, 0x8015_1000);

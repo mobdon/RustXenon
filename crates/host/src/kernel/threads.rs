@@ -5,7 +5,8 @@
 //! thread-local data, +0x30 itself, +0x70/+0x74 the stack bounds, +0x100 the
 //! thread object, +0x10C the processor number. The thread object starts
 //! with a dispatcher header of type 6 and holds the stack at +0x5C/+0x60,
-//! TLS at +0x68, the thread id at +0x14C and the start address at +0x150.
+//! TLS at +0x68, the thread id at +0x14C, the start address at +0x150 and
+//! the last error at +0x160.
 
 use super::objects::{self, KObj};
 use super::*;
@@ -89,6 +90,21 @@ pub fn new_context(rt: &Runtime, stack_size: u32) -> (Context, u32) {
 /// The thread object of the calling guest thread.
 pub fn current(rt: &Runtime, c: &Context) -> u32 {
     rt.mem.read_u32(c.r[13] as u32 + 0x100)
+}
+
+/// Where the thread object keeps the thread's last error: the console's
+/// place, which titles' own GetLastError reads directly.
+const LAST_ERROR: u32 = 0x160;
+
+/// The calling thread's last error (GetLastError, WSAGetLastError).
+pub fn last_error(rt: &Runtime, c: &Context) -> u32 {
+    rt.mem.read_u32(current(rt, c) + LAST_ERROR)
+}
+
+/// Sets the calling thread's last error. The console keeps one per thread
+/// for system and socket errors alike, so WSASetLastError sets this too.
+pub fn set_last_error(rt: &Runtime, c: &Context, code: u32) {
+    rt.mem.write_u32(current(rt, c) + LAST_ERROR, code);
 }
 
 /// Starts a guest thread at `entry`; returns (handle, thread object).

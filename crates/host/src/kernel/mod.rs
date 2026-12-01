@@ -23,6 +23,7 @@
 pub mod audio;
 pub mod files;
 pub mod gpu;
+pub mod http;
 pub mod input;
 pub mod memory;
 pub mod net;
@@ -62,6 +63,9 @@ pub const STATUS_SEMAPHORE_LIMIT_EXCEEDED: u32 = 0xC000_0047;
 
 pub const ERROR_SUCCESS: u32 = 0;
 pub const ERROR_PATH_NOT_FOUND: u32 = 3;
+pub const ERROR_INVALID_HANDLE: u32 = 6;
+pub const ERROR_INVALID_PARAMETER: u32 = 87;
+pub const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 pub const ERROR_ALREADY_EXISTS: u32 = 183;
 pub const ERROR_NO_MORE_FILES: u32 = 18;
 pub const ERROR_IO_PENDING: u32 = 997;
@@ -69,6 +73,16 @@ pub const ERROR_DEVICE_NOT_CONNECTED: u32 = 1167;
 pub const ERROR_NOT_LOGGED_ON: u32 = 1245;
 pub const ERROR_NO_SUCH_USER: u32 = 1317;
 pub const ERROR_FUNCTION_FAILED: u32 = 1627;
+
+/// A system error code as an HRESULT (failure bit, Win32 facility), the
+/// form calls that answer HRESULTs give it in. Success stays 0.
+pub const fn hresult_from_win32(code: u32) -> u32 {
+    if code == 0 {
+        0
+    } else {
+        0x8007_0000 | (code & 0xFFFF)
+    }
+}
 
 /// Handles: a guest object (by the guest address of its dispatcher header),
 /// an open file, a list being enumerated (records left, records per call),
@@ -216,10 +230,13 @@ pub fn fill(rt: &Runtime, addr: u32, len: u32, byte: u8) {
     }
 }
 
-/// Reads a zero-terminated byte string.
-pub fn cstr(rt: &Runtime, mut a: u32) -> String {
+/// Most bytes [`cbytes`] and [`cstr`] read of a string with no end in sight.
+pub const CSTR_MAX: usize = 4096;
+
+/// Reads a zero-terminated byte string, without the terminator.
+pub fn cbytes(rt: &Runtime, mut a: u32) -> Vec<u8> {
     let mut s = Vec::new();
-    while a != 0 && s.len() < 4096 {
+    while a != 0 && s.len() < CSTR_MAX {
         let b = rt.mem.read_u8(a);
         if b == 0 {
             break;
@@ -227,7 +244,12 @@ pub fn cstr(rt: &Runtime, mut a: u32) -> String {
         s.push(b);
         a += 1;
     }
-    String::from_utf8_lossy(&s).into_owned()
+    s
+}
+
+/// Reads a zero-terminated byte string.
+pub fn cstr(rt: &Runtime, a: u32) -> String {
+    String::from_utf8_lossy(&cbytes(rt, a)).into_owned()
 }
 
 /// Reads a counted string (`ANSI_STRING`: length, maximum, buffer).

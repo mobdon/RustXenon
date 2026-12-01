@@ -24,12 +24,7 @@ pub fn complete(rt: &Runtime, c: &Context, ov: u32, result: u32, length: u32) {
     rt.mem.write_u32(ov + 4, length);
     // The extended error is the result as a system error code (HRESULT):
     // titles check it for "no more files" to end an enumeration.
-    let extended = if result == 0 {
-        0
-    } else {
-        0x8007_0000 | (result & 0xFFFF)
-    };
-    rt.mem.write_u32(ov + 0x18, extended);
+    rt.mem.write_u32(ov + 0x18, hresult_from_win32(result));
     let ev = rt.mem.read_u32(ov + 0xC);
     if ev != 0 {
         if let Some(a) = super::objects::object_of(rt, c, ev) {
@@ -371,16 +366,13 @@ pub fn xam_get_system_version(_: &Runtime, c: &mut Context) {
 
 pub fn xam_alloc(rt: &Runtime, c: &mut Context) {
     let (size, out) = (arg(rt, c, 1), arg(rt, c, 2));
-    let a = k().pool_alloc(rt, size);
-    super::memory::note(c, "allocate", "pool (XamAlloc)", a, size, true);
+    let a = super::memory::pool_take(rt, c, size, "pool (XamAlloc)");
     rt.mem.write_u32(out, a);
     ret(c, ERROR_SUCCESS);
 }
 
 pub fn xam_free(rt: &Runtime, c: &mut Context) {
-    let a = arg(rt, c, 0);
-    let n = k().pool.lock().unwrap().free(a);
-    super::memory::note(c, "free", "pool (XamFree)", a, n.unwrap_or(0), n.is_some());
+    super::memory::pool_give(c, arg(rt, c, 0), "pool (XamFree)");
     ret(c, ERROR_SUCCESS);
 }
 
