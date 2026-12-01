@@ -274,6 +274,13 @@ const POOL: (u32, u32) = (0x0010_0000, 0x3F00_0000);
 const VIRT: (u32, u32) = (0x4000_0000, 0x7F00_0000);
 const PHYS: (u32, u32) = (0xA000_0000, 0xC000_0000);
 
+/// XboxHardwareInfo: 32-bit flags at +0, the processor count (a byte) at
+/// +4, then reserved and boot loader fields.
+const HARDWARE_INFO_SIZE: u32 = 0x10;
+const HARDWARE_INFO_PROCESSORS: u32 = 4;
+/// Hardware threads: three cores of two threads each.
+const HARDWARE_THREADS: u8 = 6;
+
 /// The function every unknown import gets: stops with its name.
 fn missing(_: &Runtime, _: &mut Context) {
     let at = crate::last_call();
@@ -339,6 +346,14 @@ pub fn install(rt: &mut Runtime, s: &Setup) {
     // Imported variables: the slot receives the variable's guest address.
     for (&ord, &slot) in &vars {
         let a = match ord {
+            // XboxHardwareInfo: no flags (the new title reads only bit
+            // 0x10, which must stay clear) and six processors.
+            342 => {
+                let a = alloc(HARDWARE_INFO_SIZE);
+                rt.mem
+                    .write_u8(a + HARDWARE_INFO_PROCESSORS, HARDWARE_THREADS);
+                a
+            }
             // XboxKrnlVersion: 2.0.17559.0
             344 => {
                 let a = alloc(8);

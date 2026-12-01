@@ -4,12 +4,27 @@
 
 use std::sync::{Arc, OnceLock};
 use xenon_host::kernel::{self, files, gpu::Gpu, memory, objects, rtl, threads, Setup};
-use xenon_recomp::xex::Image;
+use xenon_recomp::xex::{Image, Import};
 use xenon_rt::{Context, GuestMemory, Runtime};
 
 const STATUS_TIMEOUT: u64 = 0x102;
 /// STATUS_NOT_FOUND, sign-extended as the kernel answers it.
 const NOT_FOUND: u64 = 0xFFFF_FFFF_C000_0225;
+
+/// Where the test image imports XboxHardwareInfo (342) and
+/// VdGlobalXamDevice (447): slots in the tests' scratch memory.
+const HARDWARE_INFO_SLOT: u32 = 0x5_0F00;
+const XAM_DEVICE_SLOT: u32 = 0x5_0F04;
+
+/// A kernel variable import of the test image.
+fn variable(ordinal: u16, address: u32) -> Import {
+    Import {
+        library: "xboxkrnl.exe".into(),
+        ordinal,
+        address,
+        thunk: false,
+    }
+}
 
 /// A minimal executable header: magic, sizes, one optional header (the
 /// default stack size).
@@ -85,7 +100,10 @@ fn shared_env() -> &'static Env {
             version: None,
             data: vec![0; 0x1000],
             sections: vec![],
-            imports: vec![],
+            imports: vec![
+                variable(342, HARDWARE_INFO_SLOT),
+                variable(447, XAM_DEVICE_SLOT),
+            ],
             exception_table: vec![],
         };
         // Guarded, as --guard-memory runs: any address the kernel does not
@@ -1648,4 +1666,21 @@ fn critical_section_with_spin_count_is_a_plain_one() {
     rt.mem.read_bytes(plain, &mut x);
     rt.mem.read_bytes(spun, &mut y);
     assert_eq!(x, y);
+}
+
+#[test]
+fn hardware_info_has_six_processors_and_no_flags() {
+    let e = env();
+    let rt = &e.rt;
+    let info = rt.mem.read_u32(HARDWARE_INFO_SLOT);
+    assert_ne!(info, 0);
+    assert_eq!(rt.mem.read_u32(info), 0, "flags (bit 0x10 included) clear");
+    assert_eq!(rt.mem.read_u8(info + 4), 6, "processors");
+    let mut rest = [0xFFu8; 11];
+    rt.mem.read_bytes(info + 5, &mut rest);
+    assert_eq!(rest, [0; 11]);
+    // The global system-library device stays a null pointer.
+    let device = rt.mem.read_u32(XAM_DEVICE_SLOT);
+    assert_ne!(device, 0);
+    assert_eq!(rt.mem.read_u32(device), 0);
 }
