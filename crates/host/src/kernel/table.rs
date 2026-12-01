@@ -262,6 +262,11 @@ pub const XBOXKRNL: &[(u16, &str, GuestFn)] = &[
         objects::rtl_initialize_critical_section,
     ),
     (
+        303,
+        "RtlInitializeCriticalSectionAndSpinCount",
+        objects::rtl_initialize_critical_section_and_spin_count,
+    ),
+    (
         304,
         "RtlLeaveCriticalSection",
         objects::rtl_leave_critical_section,

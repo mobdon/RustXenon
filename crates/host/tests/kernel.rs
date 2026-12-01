@@ -1621,3 +1621,31 @@ fn interlocked_lists_pop_and_flush() {
     assert_eq!(rt.mem.read_u64(head), header(0, 0));
     assert_eq!(rt.mem.read_u32(a), b);
 }
+
+#[test]
+fn critical_section_with_spin_count_is_a_plain_one() {
+    let e = env();
+    let rt = &e.rt;
+    let mut c = ctx(0x5_8000);
+    let (plain, spun) = (0x5_0500u32, 0x5_0540u32);
+    fill_bytes(rt, plain, 0x1C);
+    fill_bytes(rt, spun, 0x1C);
+    call(
+        rt,
+        &mut c,
+        objects::rtl_initialize_critical_section,
+        &[plain as u64],
+    );
+    let r = call(
+        rt,
+        &mut c,
+        objects::rtl_initialize_critical_section_and_spin_count,
+        &[spun as u64, 4000],
+    );
+    assert_eq!(r, 0, "STATUS_SUCCESS");
+    let mut x = [0u8; 0x1C];
+    let mut y = [0u8; 0x1C];
+    rt.mem.read_bytes(plain, &mut x);
+    rt.mem.read_bytes(spun, &mut y);
+    assert_eq!(x, y);
+}

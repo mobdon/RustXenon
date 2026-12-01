@@ -506,6 +506,13 @@ pub fn rtl_initialize_critical_section(rt: &Runtime, c: &mut Context) {
     section(rt, a);
 }
 
+/// (section, spin count): the spin count changes nothing, since a waiter
+/// blocks in the host at once.
+pub fn rtl_initialize_critical_section_and_spin_count(rt: &Runtime, c: &mut Context) {
+    rtl_initialize_critical_section(rt, c);
+    ret(c, STATUS_SUCCESS);
+}
+
 pub fn rtl_enter_critical_section(rt: &Runtime, c: &mut Context) {
     enter(rt, c, arg(rt, c, 0), None);
 }
