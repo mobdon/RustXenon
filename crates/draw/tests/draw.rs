@@ -469,6 +469,20 @@ fn stacked_and_3d_textures_sample_their_slices() {
         let want = slice_color(u32::from(x >= n / 2));
         assert_eq!(px(&img, W, x, 7), want, "column {x}");
     }
+
+    // Linear magnification and minification with a point volume filter:
+    // the depth slices still do not blend.
+    solid[3] |= (1 << 19) | (1 << 21);
+    let img = draw(&mut d, &mut mem, &solid);
+    for x in 0..n {
+        let want = slice_color(u32::from(x >= n / 2));
+        assert_eq!(px(&img, W, x, 7), want, "column {x}");
+    }
+    // And a linear volume filter blends them as the stacked fetch does.
+    solid[4] = 1;
+    let img = draw(&mut d, &mut mem, &solid);
+    let mid = px(&img, W, 15, 7);
+    assert!(near(mid, [135, 120, 0, 255], 1), "{mid:?}");
 }
 
 /// Size of the stacked test textures' slices.

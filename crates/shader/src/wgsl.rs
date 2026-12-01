@@ -1859,7 +1859,16 @@ impl Gen {
             "if (xe_tfetch_is_3d({})) {{",
             fetch_dword(n * 6 + 5)
         ));
-        let solid = sample(&format!("tex3d{n}"), "uvw", "", "size");
+        // The sampler's filter blends depth slices too: a point volume
+        // filter reads the centre of the slice the coordinate is in.
+        let w = match linear.as_str() {
+            "true" => "uvw".to_string(),
+            "false" => "vec3<f32>(uvw.xy, (floor(uvw.z * size.z) + 0.5) / size.z)".to_string(),
+            l => format!(
+                "vec3<f32>(uvw.xy, select((floor(uvw.z * size.z) + 0.5) / size.z, uvw.z, {l}))"
+            ),
+        };
+        let solid = sample(&format!("tex3d{n}"), &w, "", "size");
         self.line(&format!("tv = {solid};"));
         self.line("} else {");
         self.line(&format!(
