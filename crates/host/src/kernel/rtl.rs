@@ -595,7 +595,7 @@ pub fn xex_get_module_handle(rt: &Runtime, c: &mut Context) {
         ret(c, STATUS_SUCCESS)
     } else {
         rt.mem.write_u32(out, 0);
-        ret(c, 0xC000_0225) // STATUS_NOT_FOUND
+        ret(c, STATUS_NOT_FOUND)
     }
 }
 
@@ -605,7 +605,30 @@ pub fn xex_get_procedure_address(rt: &Runtime, c: &mut Context) {
         arg(rt, c, 1)
     ));
     rt.mem.write_u32(arg(rt, c, 2), 0);
-    ret(c, 0xC000_0225);
+    ret(c, STATUS_NOT_FOUND);
+}
+
+/// (name, flags, minimum version, handle out): no other module can be
+/// loaded, so the load fails and the handle is 0. The new title probes for
+/// optional calls this way and copes with the failure. No made-up handle
+/// either: once a lookup through a handle succeeds, the new title reads the
+/// module record behind it.
+pub fn xex_load_image(rt: &Runtime, c: &mut Context) {
+    let (name, out) = (arg(rt, c, 0), arg(rt, c, 3));
+    crate::log(&format!(
+        "[kernel] load of image {:?} refused",
+        cstr(rt, name)
+    ));
+    if out != 0 {
+        rt.mem.write_u32(out, 0);
+    }
+    ret(c, STATUS_NOT_FOUND);
+}
+
+/// Nothing is ever loaded (see [`xex_load_image`]), so any handle,
+/// 0 included, unloads.
+pub fn xex_unload_image(_: &Runtime, c: &mut Context) {
+    ret(c, STATUS_SUCCESS);
 }
 
 pub fn ex_get_x_config_setting(rt: &Runtime, c: &mut Context) {

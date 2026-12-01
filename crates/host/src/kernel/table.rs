@@ -294,6 +294,8 @@ pub const XBOXKRNL: &[(u16, &str, GuestFn)] = &[
         "XexGetProcedureAddress",
         rtl::xex_get_procedure_address,
     ),
+    (409, "XexLoadImage", rtl::xex_load_image),
+    (417, "XexUnloadImage", rtl::xex_unload_image),
     (421, "__C_specific_handler", rtl::c_specific_handler),
     (
         433,

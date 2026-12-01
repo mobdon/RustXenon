@@ -8,6 +8,8 @@ use xenon_recomp::xex::Image;
 use xenon_rt::{Context, GuestMemory, Runtime};
 
 const STATUS_TIMEOUT: u64 = 0x102;
+/// STATUS_NOT_FOUND, sign-extended as the kernel answers it.
+const NOT_FOUND: u64 = 0xFFFF_FFFF_C000_0225;
 
 /// A minimal executable header: magic, sizes, one optional header (the
 /// default stack size).
@@ -1440,4 +1442,51 @@ fn media_player_says_the_title_controls_playback() {
 /// Fills `n` bytes at `p` with 0xCC, so a test sees what a call wrote.
 fn fill_bytes(rt: &Runtime, p: u32, n: u32) {
     rt.mem.write_bytes(p, &vec![0xCC; n as usize]);
+}
+
+#[test]
+fn other_modules_are_never_loaded() {
+    let e = env();
+    let rt = &e.rt;
+    let mut c = ctx(0x5_8000);
+    let (name, out) = (0x5_0300u32, 0x5_0340u32);
+    for module in ["xam.xex", "xboxkrnl.exe"] {
+        rt.mem.write_bytes(name, format!("{module}\0").as_bytes());
+        rt.mem.write_u32(out, 0xCCCC_CCCC);
+        let r = call(
+            rt,
+            &mut c,
+            rtl::xex_load_image,
+            &[name as u64, 0, 0, out as u64],
+        );
+        assert_eq!(r, NOT_FOUND, "{module}");
+        assert_eq!(rt.mem.read_u32(out), 0, "{module}: no handle");
+        rt.mem.write_u32(out, 0xCCCC_CCCC);
+        let r = call(
+            rt,
+            &mut c,
+            rtl::xex_get_module_handle,
+            &[name as u64, out as u64],
+        );
+        assert_eq!(r, NOT_FOUND, "{module}");
+        assert_eq!(rt.mem.read_u32(out), 0, "{module}: no handle");
+    }
+    // No handle pointer: still a clean failure.
+    assert_eq!(
+        call(rt, &mut c, rtl::xex_load_image, &[name as u64, 0, 0, 0]),
+        NOT_FOUND
+    );
+    // A lookup through the null handle fails and leaves a null result,
+    // which the new title tests before using it.
+    rt.mem.write_u32(out, 0xCCCC_CCCC);
+    let r = call(
+        rt,
+        &mut c,
+        rtl::xex_get_procedure_address,
+        &[0, 5, out as u64],
+    );
+    assert_eq!(r, NOT_FOUND);
+    assert_eq!(rt.mem.read_u32(out), 0);
+    // Unloading takes any handle, 0 included.
+    assert_eq!(call(rt, &mut c, rtl::xex_unload_image, &[0]), 0);
 }
