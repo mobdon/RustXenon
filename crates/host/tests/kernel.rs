@@ -1463,3 +1463,45 @@ fn snprintf_reads_arguments_from_r6_then_the_stack_and_truncates() {
     rt.mem.read_bytes(0x4_0200, &mut b);
     assert_eq!(&b, b"hello\xCC");
 }
+
+#[test]
+fn gathered_pages_are_written_in_order() {
+    let e = env();
+    let rt = &e.rt;
+    let mut c = ctx(0x4_F000);
+    rt.mem.write_u32(0x4_F054, 0); // create options (ninth argument)
+    let a = attrs(rt, 0x4_0000, "cache:\\gather.bin");
+    // Disposition 5: overwrite if it exists, else create.
+    let r = call(
+        rt,
+        &mut c,
+        files::nt_create_file,
+        &[0x4_0100, 0x4000_0000, a, 0x4_0110, 0, 0, 0, 5],
+    );
+    assert_eq!(r, 0);
+    let h = rt.mem.read_u32(0x4_0100) as u64;
+    // A full page from one buffer, then 16 bytes from another.
+    rt.mem.write_bytes(0x4_2000, &[0x11; 0x1000]);
+    rt.mem.write_bytes(0x4_4000, &[0x22; 0x10]);
+    rt.mem.write_u32(0x4_1000, 0x4_2000);
+    rt.mem.write_u32(0x4_1008, 0x4_4000);
+    rt.mem.write_u64(0x4_1100, 0);
+    let len = 0x1010;
+    let args = [h, 0, 0, 0, 0x4_0110, 0x4_1000, len, 0x4_1100];
+    assert_eq!(call(rt, &mut c, files::nt_write_file_gather, &args), 0);
+    assert_eq!(
+        (rt.mem.read_u32(0x4_0110), rt.mem.read_u32(0x4_0114)),
+        (0, len as u32)
+    );
+    call(rt, &mut c, objects::nt_close, &[h]);
+    let path = e.game.parent().unwrap().join("data/cache/gather.bin");
+    let mut want = vec![0x11; 0x1000];
+    want.extend([0x22; 0x10]);
+    assert_eq!(std::fs::read(&path).unwrap(), want);
+    std::fs::remove_file(path).unwrap();
+    let args = [0xDEAD, 0, 0, 0, 0x4_0110, 0x4_1000, len, 0x4_1100];
+    assert_eq!(
+        call(rt, &mut c, files::nt_write_file_gather, &args) as u32,
+        0xC000_0008
+    );
+}

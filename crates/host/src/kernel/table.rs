@@ -206,6 +206,7 @@ pub const XBOXKRNL: &[(u16, &str, GuestFn)] = &[
         objects::nt_wait_for_multiple_objects_ex,
     ),
     (255, "NtWriteFile", files::nt_write_file),
+    (256, "NtWriteFileGather", files::nt_write_file_gather),
     (259, "ObCreateSymbolicLink", files::ob_create_symbolic_link),
     (260, "ObDeleteSymbolicLink", files::ob_delete_symbolic_link),
     (261, "ObDereferenceObject", objects::ob_dereference_object),

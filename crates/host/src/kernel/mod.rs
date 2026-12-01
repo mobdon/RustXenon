@@ -285,6 +285,8 @@ pub struct Setup<'a> {
     pub net: net::NetMode,
 }
 
+/// The console's small page, the unit of physical memory.
+const PAGE: u32 = 0x1000;
 const POOL: (u32, u32) = (0x0010_0000, 0x3F00_0000);
 const VIRT: (u32, u32) = (0x4000_0000, 0x7F00_0000);
 const PHYS: (u32, u32) = (0xA000_0000, 0xC000_0000);
