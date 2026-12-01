@@ -1112,6 +1112,32 @@ fn late_front_buffer_applies_fetch_constant_0_swizzle() {
     assert_eq!(r.frames[0].rgba8, sync.rgba8);
 }
 
+/// A front buffer resolved as k_2_10_10_10 shows the drawn colours when
+/// fetch constant 0 gives that format, read now and late (on the GPU),
+/// instead of its 10-bit words read as bytes.
+#[test]
+fn front_buffer_reads_2_10_10_10_from_fetch_constant_0() {
+    let Some(mut d) = drawer() else { return };
+    let mut mem = memory();
+    let mut s = Stream::default();
+    draw_pattern(&mut mem, &mut s);
+    let xyzw = (1 << 3) | (2 << 6) | (3 << 9);
+    let info = dest_info(7, 0, false);
+    s.resolve_with(&mut mem, (W, H), 0, (DEST, W | (H << 16), info), [0; 3])
+        .regs(SHADER_CONSTANT_FETCH, &[2, DEST | 54, 0, xyzw << 1, 0, 0])
+        .swap(W, H);
+    let sync = run(&mut d, &s, &mut mem).frames.remove(0);
+    // Every alpha is 255, which 2 bits keep.
+    let rt = d.read_render_target(COLOR_KEY, 0, 0, W, H).unwrap();
+    assert_eq!(sync.rgba8, rt);
+
+    d.late_front_buffer = true;
+    assert!(run(&mut d, &s, &mut mem).frames.is_empty());
+    let r = run(&mut d, &s, &mut mem);
+    assert_eq!(r.frames.len(), 1, "{r:?}");
+    assert_eq!(r.frames[0].rgba8, rt);
+}
+
 /// With a window presenting on the GPU, a swap hands over a texture holding
 /// the frame the read-back path gives (swizzle and all) once its batch is
 /// submitted, and reports the frame with no pixels.

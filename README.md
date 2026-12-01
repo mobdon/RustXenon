@@ -404,7 +404,8 @@ indices; texture caching (textures are decoded for every draw);
 and the fences the guest waits on (register-to-memory writes, event writes,
 conditional writes are recorded but not applied). The front buffer of a swap
 is read as tiled 8_8_8_8 with red in the low byte, the layout the drawer's
-resolve writes.
+resolve writes, or as 2_10_10_10 when the swap's fetch constant (fetch
+constant 0) gives that format.
 
 ### Design notes
 

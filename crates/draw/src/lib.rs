@@ -10379,7 +10379,8 @@ impl Drawer {
         }
     }
 
-    /// Reads the front buffer: a 32x32-tiled 8_8_8_8 surface, pitch = width
+    /// Reads the front buffer: a 32x32-tiled 8_8_8_8 surface (2_10_10_10
+    /// when fetch constant 0 says so, see `front_buffer_read`), pitch = width
     /// rounded up to 32, R in the low byte. Its byte order is the destination
     /// endian of the last resolve to that address (a game may resolve with
     /// any of them), else k8in32.
@@ -10512,7 +10513,7 @@ impl Drawer {
                     wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
                 ))
             });
-            let (endian, swizzle) = self.front_buffer_read(addr);
+            let (endian, swizzle, ten) = self.front_buffer_read(addr);
             let pipeline = self.decode_pipeline(0);
             let params = [
                 width,
@@ -10524,7 +10525,8 @@ impl Drawer {
                 offset,
                 width,
                 0,
-                0,
+                // decode_8888 mode 1: k_2_10_10_10 texels.
+                u32::from(ten),
                 0,
                 0,
                 0,
@@ -10596,8 +10598,8 @@ impl Drawer {
         let raw = mem
             .read_bytes(addr, extent as usize)
             .ok_or_else(|| format!("front buffer at 0x{addr:08X} not readable"));
-        let (endian, swizzle) = self.front_buffer_read(addr);
-        Ok(raw.and_then(|raw| detile_front(raw, width, height, pitch, endian, swizzle)))
+        let (endian, swizzle, ten) = self.front_buffer_read(addr);
+        Ok(raw.and_then(|raw| detile_front(raw, width, height, pitch, endian, swizzle, ten)))
     }
 
     /// The device, its adapter and queue and the instance they came from,
@@ -10671,7 +10673,7 @@ impl Drawer {
             self.front_textures.rotate_left(1);
             self.front_textures[TEXTURES - 1].clone()
         };
-        let (endian, swizzle) = self.front_buffer_read(addr);
+        let (endian, swizzle, ten) = self.front_buffer_read(addr);
         let pipeline = self.decode_pipeline(0);
         let params = [
             width,
@@ -10683,7 +10685,8 @@ impl Drawer {
             offset,
             row_words,
             0,
-            0,
+            // decode_8888 mode 1: k_2_10_10_10 texels.
+            u32::from(ten),
             0,
             0,
             0,
@@ -10741,19 +10744,21 @@ impl Drawer {
         })
     }
 
-    /// The endian the front buffer at `addr` was resolved with, and the
-    /// swizzle scan-out reads it through: fetch constant 0's, as Xenia's
-    /// swap texture, when it is a texture fetch of this address (it undoes
-    /// a red/blue swap the final resolve put in with copy_dest_swap).
-    fn front_buffer_read(&self, addr: u32) -> (xenon_texture::Endian, Option<u16>) {
+    /// The endian the front buffer at `addr` was resolved with, the swizzle
+    /// scan-out reads it through, and whether its texels are k_2_10_10_10
+    /// rather than k_8_8_8_8: fetch constant 0's swizzle and format, as
+    /// Xenia's swap texture, when it is a texture fetch of this address (the
+    /// swizzle undoes a red/blue swap the final resolve put in with
+    /// copy_dest_swap).
+    fn front_buffer_read(&self, addr: u32) -> (xenon_texture::Endian, Option<u16>, bool) {
         let endian = match self.resolved_endian.get(&addr) {
             Some(&e) if e <= 3 => xenon_texture::Endian::from_bits(e),
             _ => xenon_texture::Endian::K8in32,
         };
         let f = xenon_texture::TextureFetch::decode(self.regs.fetch_constant(0));
-        let swizzle =
-            (f.fetch_type == 2 && f.base_address & PHYSICAL_MASK == addr).then_some(f.swizzle);
-        (endian, swizzle)
+        let own = f.fetch_type == 2 && f.base_address & PHYSICAL_MASK == addr;
+        let ten = own && f.format.data_format() == xenon_texture::TextureFormat::K2_10_10_10;
+        (endian, own.then_some(f.swizzle), ten)
     }
 }
 
@@ -10814,7 +10819,8 @@ fn windows_met<V>(memo: &BTreeMap<u64, (u64, V)>, ranges: &[(u64, u64)]) -> Vec<
     met
 }
 
-/// A tiled front buffer's bytes as a frame.
+/// A tiled front buffer's bytes as a frame: k_8_8_8_8 texels, or
+/// k_2_10_10_10 ones with `ten`.
 fn detile_front(
     mut raw: Vec<u8>,
     width: u32,
@@ -10822,10 +10828,16 @@ fn detile_front(
     pitch: u32,
     endian: xenon_texture::Endian,
     swizzle: Option<u16>,
+    ten: bool,
 ) -> Result<Frame, String> {
     xenon_texture::endian::swap_in_place(&mut raw, endian);
     let mut rgba8 =
         xenon_texture::tile::detile_2d(&raw, width, height, pitch, 4).map_err(|e| e.to_string())?;
+    if ten {
+        let f = xenon_texture::TextureFormat::K2_10_10_10;
+        rgba8 = xenon_texture::convert::to_rgba8(f, &rgba8, width, height)
+            .map_err(|e| e.to_string())?;
+    }
     if let Some(s) = swizzle {
         xenon_texture::apply_swizzle(&mut rgba8, s);
     }
