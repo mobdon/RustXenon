@@ -113,6 +113,35 @@ fn vertex_shader_without_position_is_reported() {
     );
 }
 
+/// A vertex shader's point size export (oPts) is dropped, and the report
+/// says so.
+#[test]
+fn vertex_point_size_export_is_reported() {
+    use xenon_shader::asm::*;
+    use xenon_shader::ucode::*;
+    let Some(mut d) = drawer() else { return };
+    let mut mem = memory();
+    let mut s = Stream::default();
+    // oPts (export 63), oPos and interpolator 0, all from r0.
+    let r0 = AluSrc::temp(0, SWZ_XYZW);
+    let vs = assemble(
+        &[exec(0, 3, true)],
+        &[export(63, r0), export(62, r0), export(0, r0)],
+    );
+    s.setup()
+        .shader(false, &vs)
+        .shader(true, &ps_interp())
+        .draw_auto(PRIM_TRI_LIST, 3);
+    let report = run(&mut d, &s, &mut mem);
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("point size / edge flag / kill-vertex export dropped")),
+        "{report:?}"
+    );
+}
+
 /// A resolve of an empty rectangle copies and clears nothing, and the
 /// report says so.
 #[test]
