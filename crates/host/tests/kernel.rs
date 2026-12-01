@@ -1471,6 +1471,37 @@ fn snprintf_reads_arguments_from_r6_then_the_stack_and_truncates() {
     let mut b = [0u8; 6];
     rt.mem.read_bytes(0x4_0200, &mut b);
     assert_eq!(&b, b"hello\xCC");
+    // An exact fit is not an overflow: every byte, no terminator, and the
+    // length.
+    rt.mem.write_bytes(0x4_0080, b"hello\0");
+    fill_bytes(rt, 0x4_0200, 8);
+    let r = call(rt, &mut c, rtl::snprintf, &[0x4_0200, 5, 0x4_0080]);
+    assert_eq!(r, 5);
+    rt.mem.read_bytes(0x4_0200, &mut b);
+    assert_eq!(&b, b"hello\xCC");
+}
+
+#[test]
+fn vsnprintf_shares_the_size_limit() {
+    let e = env();
+    let rt = &e.rt;
+    let mut c = ctx(0x4_F000);
+    rt.mem.write_bytes(0x4_0000, b"hello\0");
+    let mut b = [0u8; 6];
+    // (size, result, bytes after the call): room for the terminator, an
+    // exact fit without one, and one byte short.
+    for (n, want, bytes) in [
+        (6, 5, b"hello\0"),
+        (5, 5, b"hello\xCC"),
+        (4, u64::MAX, b"hell\xCC\xCC"),
+    ] {
+        fill_bytes(rt, 0x4_0200, 8);
+        // No conversions, so the argument list is never read.
+        let r = call(rt, &mut c, rtl::vsnprintf, &[0x4_0200, n, 0x4_0000, 0]);
+        assert_eq!(r, want, "size {n}");
+        rt.mem.read_bytes(0x4_0200, &mut b);
+        assert_eq!(&b, bytes, "size {n}");
+    }
 }
 
 #[test]

@@ -205,15 +205,22 @@ pub fn wstr(rt: &Runtime, mut a: u32) -> String {
     String::from_utf16_lossy(&v)
 }
 
-/// Writes at most `n` bytes including the terminator; returns the length
-/// written, or -1 if it did not fit (the C library's `_vsnprintf`).
+/// Writes at most `n` bytes, as the C library's `_snprintf` and
+/// `_vsnprintf` do: shorter text gets its terminator and returns its
+/// length; text of exactly `n` bytes is stored without a terminator and
+/// still returns its length, because only text that lost bytes is an
+/// overflow; longer text stores its first `n` bytes and returns -1.
 fn put_limited(rt: &Runtime, dst: u32, n: u32, s: &str) -> u32 {
     let b = s.as_bytes();
-    if (b.len() as u32) < n {
+    let len = b.len() as u32;
+    if len < n {
         write_cstr(rt, dst, s);
-        b.len() as u32
+        return len;
+    }
+    rt.mem.write_bytes(dst, &b[..n as usize]);
+    if len == n {
+        len
     } else {
-        rt.mem.write_bytes(dst, &b[..n as usize]);
         u32::MAX
     }
 }
