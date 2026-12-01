@@ -2,6 +2,11 @@
 //! `hooks.toml` (baked in by `build.rs`), and the drawing changes it names.
 //! One path for every feature that reads that file, so a fix to the lookup
 //! lands once.
+//!
+//! A guest longjmp unwinds through every host frame between it and its
+//! setjmp (`xenon_rt::jump`). So a hook that calls the game's code keeps
+//! what must happen after the call in a drop guard, or lets it be skipped,
+//! and holds no std `Mutex` across the call unless it handles the poison.
 
 use std::sync::OnceLock;
 use xenon_rt::{GuestFn, Runtime};
