@@ -1811,8 +1811,12 @@ impl Gen {
     }
 
     /// Writes `size`, the guest width, height and depth, and `uvw`, the
-    /// normalized coordinates of a 3D-or-stacked fetch. The drawer holds
-    /// these textures at their guest size, so offsets are in guest texels.
+    /// normalized coordinates of a 3D-or-stacked fetch, with offsets in
+    /// guest texels.
+    // shortcut: a 2D texture this fetches that the drawer holds at the
+    // drawing scale (a kept resolve; stacked and 3D ones never are) steps
+    // its offsets by `scale` host texels, where plane_coord steps one; size
+    // them with xe_host_texels if a title offsets such a fetch.
     fn volume_coord(&mut self, t: &TextureFetch) {
         let n = t.slot;
         self.line(&format!(
