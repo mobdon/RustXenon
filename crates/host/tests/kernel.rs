@@ -3,11 +3,30 @@
 //! need their own guest scratch memory use separate addresses).
 
 use std::sync::{Arc, OnceLock};
-use xenon_host::kernel::{self, files, gpu::Gpu, memory, objects, rtl, threads, Setup};
-use xenon_recomp::xex::Image;
+use xenon_host::kernel::{self, files, gpu::Gpu, http, memory, net, objects, rtl, threads, Setup};
+use xenon_recomp::xex::{Image, Import};
 use xenon_rt::{Context, GuestMemory, Runtime};
 
 const STATUS_TIMEOUT: u64 = 0x102;
+/// STATUS_NOT_FOUND, sign-extended as the kernel answers it.
+const NOT_FOUND: u64 = 0xFFFF_FFFF_C000_0225;
+/// The test executable's title id: made up, no real title's.
+const TITLE_ID: u32 = 0x1234_5678;
+
+/// Where the test image imports XboxHardwareInfo (342) and
+/// VdGlobalXamDevice (447): slots in the tests' scratch memory.
+const HARDWARE_INFO_SLOT: u32 = 0x5_0F00;
+const XAM_DEVICE_SLOT: u32 = 0x5_0F04;
+
+/// A kernel variable import of the test image.
+fn variable(ordinal: u16, address: u32) -> Import {
+    Import {
+        library: "xboxkrnl.exe".into(),
+        ordinal,
+        address,
+        thunk: false,
+    }
+}
 
 /// A minimal executable header: magic, sizes, one optional header (the
 /// default stack size).
@@ -79,11 +98,14 @@ fn shared_env() -> &'static Env {
         let image = Image {
             base: 0x8200_0000,
             entry: THREAD_ENTRY,
-            title_id: None,
+            title_id: Some(TITLE_ID),
             version: None,
             data: vec![0; 0x1000],
             sections: vec![],
-            imports: vec![],
+            imports: vec![
+                variable(342, HARDWARE_INFO_SLOT),
+                variable(447, XAM_DEVICE_SLOT),
+            ],
             exception_table: vec![],
         };
         // Guarded, as --guard-memory runs: any address the kernel does not
@@ -104,6 +126,7 @@ fn shared_env() -> &'static Env {
         });
         rt.set_override(THREAD_ENTRY, thread_entry);
         rt.set_override(QUICK_ENTRY, quick_entry);
+        rt.set_override(DPC_ENTRY, dpc_entry);
         kernel::install(
             &mut rt,
             &Setup {
@@ -1440,4 +1463,1052 @@ fn media_player_says_the_title_controls_playback() {
 /// Fills `n` bytes at `p` with 0xCC, so a test sees what a call wrote.
 fn fill_bytes(rt: &Runtime, p: u32, n: u32) {
     rt.mem.write_bytes(p, &vec![0xCC; n as usize]);
+}
+
+// ---- network, offline --------------------------------------------------------
+
+/// The XNet answer for a bad pointer.
+const WSAEFAULT: u32 = 10014;
+
+/// The pool's bytes in use, for tests that measure what a call keeps.
+fn pool_used() -> u64 {
+    kernel::k().pool.lock().unwrap().usage().0
+}
+
+/// A context on a guest thread of its own: calls that keep per-thread state
+/// (the last error) need its thread object.
+fn thread_ctx(rt: &Runtime) -> Context {
+    threads::new_context(rt, 64 << 10).0
+}
+
+fn offline_error() -> u32 {
+    net::answers(net::NetMode::Offline).error
+}
+
+fn last_error(rt: &Runtime, c: &mut Context) -> u32 {
+    call(rt, c, net::net_wsa_get_last_error, &[]) as u32
+}
+
+#[test]
+fn socket_errors_are_the_threads_last_error() {
+    let e = env();
+    let rt = &e.rt;
+    let mut c = thread_ctx(rt);
+    call(rt, &mut c, net::net_wsa_set_last_error, &[1234]);
+    assert_eq!(last_error(rt, &mut c), 1234);
+    // One place per thread object, where titles' GetLastError reads it.
+    assert_eq!(rt.mem.read_u32(threads::current(rt, &c) + 0x160), 1234);
+    // A failed socket call leaves the mode's error there.
+    let r = call(
+        rt,
+        &mut c,
+        net::net_getsockopt,
+        &[0, 1, 0xFFFF, 0x1001, 0, 0],
+    );
+    assert_eq!(r as u32, u32::MAX);
+    assert_eq!(last_error(rt, &mut c), offline_error());
+    call(rt, &mut c, net::net_wsa_set_last_error, &[0]);
+    let r = call(rt, &mut c, net::net_getpeername, &[0, 1, 0, 0]);
+    assert_eq!(r as u32, u32::MAX);
+    assert_eq!(last_error(rt, &mut c), offline_error());
+    call(rt, &mut c, net::net_wsa_set_last_error, &[0]);
+    assert_eq!(
+        call(rt, &mut c, net::net_socket, &[0, 2, 1, 0]) as u32,
+        u32::MAX
+    );
+    assert_eq!(last_error(rt, &mut c), offline_error());
+    // Another thread keeps its own.
+    let mut other = thread_ctx(rt);
+    assert_eq!(last_error(rt, &mut other), 0);
+}
+
+#[test]
+fn socket_events_wait_like_kernel_events() {
+    let e = env();
+    let rt = &e.rt;
+    let mut c = thread_ctx(rt);
+    let before = pool_used();
+    let a = call(rt, &mut c, net::net_wsa_create_event, &[]);
+    let b = call(rt, &mut c, net::net_wsa_create_event, &[]);
+    assert!(a != 0 && b != 0 && a != b);
+    // Each event is one 32-byte kernel header in the pool.
+    assert_eq!(pool_used() - before, 2 * 0x20);
+    let list = 0x3_8000;
+    rt.mem.write_u32(list, a as u32);
+    rt.mem.write_u32(list + 4, b as u32);
+    rt.mem.write_u32(list + 8, 0xDEAD);
+    let wait = |c: &mut Context, n: u64, all: u64, ms: u64| {
+        call(
+            rt,
+            c,
+            net::net_wsa_wait_for_multiple_events,
+            &[n, list as u64, all, ms, 0],
+        ) as u32
+    };
+    assert_eq!(wait(&mut c, 2, 0, 1), 0x102, "none set: timeout");
+    call(rt, &mut c, objects::nt_set_event, &[b, 0]);
+    assert_eq!(wait(&mut c, 2, 0, 1000), 1, "the index of the set one");
+    assert_eq!(wait(&mut c, 2, 1, 1), 0x102, "not all set");
+    call(rt, &mut c, objects::nt_set_event, &[a, 0]);
+    assert_eq!(wait(&mut c, 2, 1, 1000), 0, "all set");
+    // Bad counts and handles fail, with the reason as the last error.
+    for (n, error) in [
+        (0, kernel::ERROR_INVALID_PARAMETER),
+        (65, kernel::ERROR_INVALID_PARAMETER),
+        (3, kernel::ERROR_INVALID_HANDLE),
+    ] {
+        assert_eq!(wait(&mut c, n, 0, 0), u32::MAX, "{n} events");
+        assert_eq!(last_error(rt, &mut c), error, "{n} events");
+    }
+    assert_eq!(call(rt, &mut c, net::net_wsa_close_event, &[a]), 1);
+    assert_eq!(call(rt, &mut c, net::net_wsa_close_event, &[a]), 0);
+    assert_eq!(last_error(rt, &mut c), kernel::ERROR_INVALID_HANDLE);
+    assert_eq!(call(rt, &mut c, net::net_wsa_close_event, &[b]), 1);
+}
+
+#[test]
+fn fd_is_set_reads_no_more_than_a_full_set() {
+    let e = env();
+    let rt = &e.rt;
+    let mut c = ctx(0x3_6000);
+    let set = 0x3_9000;
+    rt.mem.write_bytes(set, &[0; 0x200]);
+    rt.mem.write_u32(set, 2);
+    rt.mem.write_u32(set + 4, 5);
+    rt.mem.write_u32(set + 8, 9);
+    let is_set =
+        |c: &mut Context, fd: u64, set: u32| call(rt, c, net::net_wsa_fd_is_set, &[fd, set as u64]);
+    assert_eq!(is_set(&mut c, 9, set), 1);
+    assert_eq!(is_set(&mut c, 7, set), 0);
+    assert_eq!(is_set(&mut c, 9, 0), 0, "no set");
+    // A count past a full set (64 sockets) from the title: the words after
+    // the set are not read.
+    rt.mem.write_u32(set, 1000);
+    rt.mem.write_u32(set + 4 + 4 * 70, 77);
+    assert_eq!(is_set(&mut c, 77, set), 0);
+}
+
+#[test]
+fn xnet_random_bytes_and_system_link_keys() {
+    let e = env();
+    let rt = &e.rt;
+    let mut c = ctx(0x3_6000);
+    let read = |p: u32, n: usize| {
+        let mut b = vec![0; n];
+        rt.mem.read_bytes(p, &mut b);
+        b
+    };
+    let buf = 0x3_A000;
+    rt.mem.write_bytes(buf, &[0; 96]);
+    assert_eq!(
+        call(rt, &mut c, net::net_x_net_random, &[0, buf as u64, 32]),
+        0
+    );
+    assert_eq!(
+        call(rt, &mut c, net::net_x_net_random, &[0, buf as u64 + 64, 32]),
+        0
+    );
+    let (first, gap, second) = (read(buf, 32), read(buf + 32, 32), read(buf + 64, 32));
+    assert!(first.iter().any(|&x| x != 0), "filled");
+    assert_ne!(first, second, "a new draw each call");
+    assert!(gap.iter().all(|&x| x == 0), "only the asked bytes");
+    // A null buffer is refused; nothing to fill is fine.
+    let r = call(rt, &mut c, net::net_x_net_random, &[0, 0, 4]);
+    assert_eq!(r as u32, WSAEFAULT);
+    assert_eq!(call(rt, &mut c, net::net_x_net_random, &[0, 0, 0]), 0);
+    // Keys: random, and marked system link (top four bits of the id clear).
+    let (id, key) = (0x3_A100u32, 0x3_A110u32);
+    for _ in 0..8 {
+        rt.mem.write_bytes(id, &[0xFF; 8]);
+        rt.mem.write_bytes(key, &[0xFF; 16]);
+        let r = call(
+            rt,
+            &mut c,
+            net::net_x_net_create_key,
+            &[0, id as u64, key as u64],
+        );
+        assert_eq!(r, 0);
+        assert_eq!(rt.mem.read_u8(id) & 0xF0, 0, "system-link key id");
+        assert_ne!(read(key, 16), [0xFF; 16], "key filled");
+    }
+    let r = call(rt, &mut c, net::net_x_net_create_key, &[0, 0, key as u64]);
+    assert_eq!(r as u32, WSAEFAULT);
+    let r = call(
+        rt,
+        &mut c,
+        net::net_x_net_register_key,
+        &[0, id as u64, key as u64],
+    );
+    assert_eq!(r, 0);
+    let r = call(rt, &mut c, net::net_x_net_unregister_key, &[0, id as u64]);
+    assert_eq!(r, 0);
+}
+
+#[test]
+fn lookups_finish_at_once_offline_and_give_their_blocks_back() {
+    let e = env();
+    let rt = &e.rt;
+    let mut c = thread_ctx(rt);
+    let ev = call(rt, &mut c, net::net_wsa_create_event, &[]);
+    let list = 0x3_B200;
+    rt.mem.write_u32(list, ev as u32);
+    let host = 0x3_B000u64;
+    rt.mem.write_bytes(host as u32, b"example.com\0");
+    let out = 0x3_B100;
+    let wait = |c: &mut Context| {
+        call(
+            rt,
+            c,
+            net::net_wsa_wait_for_multiple_events,
+            &[1, list as u64, 0, 0, 0],
+        )
+    };
+    let before = pool_used();
+
+    let r = call(rt, &mut c, net::net_x_net_dns_lookup, &[0, host, ev, out]);
+    assert_eq!(r, 0);
+    let dns = rt.mem.read_u32(out as u32);
+    assert_eq!(rt.mem.read_u32(dns), offline_error(), "finished, failed");
+    assert_eq!(rt.mem.read_u32(dns + 4), 0, "no addresses");
+    assert!(pool_used() > before);
+    assert_eq!(wait(&mut c), 0, "its event is set");
+    call(rt, &mut c, net::net_x_net_dns_release, &[0, dns as u64]);
+    assert_eq!(pool_used(), before, "the block is given back");
+
+    call(rt, &mut c, objects::nt_clear_event, &[ev]);
+    let r = call(
+        rt,
+        &mut c,
+        net::net_x_net_qos_service_lookup,
+        &[0, 0, ev, out],
+    );
+    assert_eq!(r, 0);
+    let qos = rt.mem.read_u32(out as u32);
+    assert_eq!(
+        (rt.mem.read_u32(qos), rt.mem.read_u32(qos + 4)),
+        (1, 0),
+        "one service, none pending"
+    );
+    assert_eq!(rt.mem.read_u8(qos + 8), 1, "its probe finished, unanswered");
+    assert_eq!(wait(&mut c), 0, "its event is set");
+    call(rt, &mut c, net::net_x_net_qos_release, &[0, qos as u64]);
+    assert_eq!(pool_used(), before, "the block is given back");
+
+    // No place for the result: refused, nothing kept.
+    let r = call(rt, &mut c, net::net_x_net_dns_lookup, &[0, host, 0, 0]);
+    assert_eq!(r as u32, WSAEFAULT);
+    let r = call(rt, &mut c, net::net_x_net_qos_service_lookup, &[0, 0, 0, 0]);
+    assert_eq!(r as u32, WSAEFAULT);
+    assert_eq!(pool_used(), before);
+    // Secure connections and the configuration status: the mode's error.
+    let r = call(rt, &mut c, net::net_x_net_connect, &[0, 0x0100_007F]);
+    assert_eq!(r as u32, offline_error());
+    let r = call(rt, &mut c, net::net_xnp_get_config_status, &[0, 0]);
+    assert_eq!(r as u32, offline_error());
+    call(rt, &mut c, net::net_wsa_close_event, &[ev]);
+}
+
+#[test]
+fn http_sessions_open_but_requests_fail_offline() {
+    let e = env();
+    let rt = &e.rt;
+    let mut c = thread_ctx(rt);
+    let host = 0x3_C000u64;
+    rt.mem.write_bytes(host as u32, b"example.com\0");
+    assert_eq!(call(rt, &mut c, http::net_x_http_startup, &[0, 0, 0]), 1);
+    let session = call(rt, &mut c, http::net_x_http_open, &[0, 0, 0, 0, 0, 0]);
+    assert_ne!(session, 0);
+    let conn = call(
+        rt,
+        &mut c,
+        http::net_x_http_connect,
+        &[0, session, host, 80, 0],
+    );
+    assert_ne!(conn, 0);
+    let req = call(
+        rt,
+        &mut c,
+        http::net_x_http_open_request,
+        &[0, conn, 0, 0, 0, 0, 0, 0],
+    );
+    assert_ne!(req, 0);
+    let r = call(
+        rt,
+        &mut c,
+        http::net_x_http_set_status_callback,
+        &[0, req, 0x8200_0000, 0xFFFF_FFFF, 0],
+    );
+    assert_eq!(r, 0, "no previous callback");
+    let steps: [fn(&Runtime, &mut Context); 3] = [
+        http::net_x_http_send_request,
+        http::net_x_http_receive_response,
+        http::net_x_http_query_headers,
+    ];
+    for step in steps {
+        assert_eq!(call(rt, &mut c, step, &[0, req, 0, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(last_error(rt, &mut c), offline_error());
+    }
+    let read = 0x3_C100;
+    rt.mem.write_u32(read, 0xCCCC);
+    let r = call(
+        rt,
+        &mut c,
+        http::net_x_http_read_data,
+        &[0, req, 0x3_C200, 16, read as u64],
+    );
+    assert_eq!(r, 0);
+    assert_eq!(rt.mem.read_u32(read), 0, "no bytes read");
+    let r = call(rt, &mut c, http::net_x_http_do_work, &[0, session, 100]);
+    assert_eq!(r, 1);
+
+    // Handles it never gave out are refused as such.
+    let bad = 0xDEAD;
+    let r = call(rt, &mut c, http::net_x_http_connect, &[0, bad, host, 80, 0]);
+    assert_eq!(r, 0);
+    assert_eq!(last_error(rt, &mut c), kernel::ERROR_INVALID_HANDLE);
+    call(rt, &mut c, net::net_wsa_set_last_error, &[0]);
+    assert_eq!(
+        call(rt, &mut c, http::net_x_http_send_request, &[0, bad]),
+        0
+    );
+    assert_eq!(last_error(rt, &mut c), kernel::ERROR_INVALID_HANDLE);
+    let r = call(
+        rt,
+        &mut c,
+        http::net_x_http_set_status_callback,
+        &[0, bad, 0, 0, 0],
+    );
+    assert_eq!(r as u32, u32::MAX);
+    assert_eq!(call(rt, &mut c, http::net_x_http_do_work, &[0, bad, 0]), 0);
+
+    let close = |c: &mut Context, h: u64| call(rt, c, http::net_x_http_close_handle, &[0, h]);
+    assert_eq!(close(&mut c, req), 1);
+    assert_eq!(close(&mut c, req), 0);
+    assert_eq!(last_error(rt, &mut c), kernel::ERROR_INVALID_HANDLE);
+    assert_eq!(close(&mut c, conn), 1);
+    assert_eq!(close(&mut c, session), 1);
+    assert_eq!(call(rt, &mut c, http::net_x_http_shutdown, &[0]), 1);
+}
+
+#[test]
+fn crack_url_copies_or_points_at_each_part() {
+    let e = env();
+    let rt = &e.rt;
+    let mut c = thread_ctx(rt);
+    let url = 0x3_D000u32;
+    rt.mem
+        .write_bytes(url, b"https://user:pw@example.com:8443/a/b?q=1\0");
+    let comps = 0x3_D100u32;
+    let (host, extra) = (0x3_D200u32, 0x3_D300u32);
+    // What the caller asks for, set again before each call as the call
+    // overwrites it: the host into a buffer; the path pointed at inside the
+    // URL (no buffer, a nonzero length); the extra into a buffer of
+    // `extra_size`; nothing else.
+    let ask = |extra_size: u32| {
+        rt.mem.write_bytes(comps, &[0; 0x3C]);
+        rt.mem.write_u32(comps, 0x3C);
+        rt.mem.write_u32(comps + 0x10, host);
+        rt.mem.write_u32(comps + 0x14, 64);
+        rt.mem.write_u32(comps + 0x30, 1);
+        rt.mem.write_u32(comps + 0x34, extra);
+        rt.mem.write_u32(comps + 0x38, extra_size);
+    };
+    let crack = |c: &mut Context, url: u32, len: u64| {
+        call(
+            rt,
+            c,
+            http::net_x_http_crack_url,
+            &[0, url as u64, len, 0, comps as u64],
+        )
+    };
+    // Too small for "?q=1" and its terminator.
+    ask(4);
+    assert_eq!(crack(&mut c, url, 0), 0);
+    assert_eq!(last_error(rt, &mut c), kernel::ERROR_INSUFFICIENT_BUFFER);
+    assert_eq!(rt.mem.read_u32(comps + 0x38), 5, "the size it needs");
+    ask(5);
+    assert_eq!(crack(&mut c, url, 0), 1);
+    assert_eq!(rt.mem.read_u32(comps + 0x0C), 2, "https");
+    assert_eq!(rt.mem.read_u16(comps + 0x18), 8443);
+    assert_eq!(kernel::cstr(rt, host), "example.com");
+    assert_eq!(rt.mem.read_u32(comps + 0x14), 11);
+    assert_eq!(
+        (rt.mem.read_u32(comps + 0x2C), rt.mem.read_u32(comps + 0x30)),
+        (url + 32, 4),
+        "the path, inside the URL"
+    );
+    assert_eq!(kernel::cstr(rt, extra), "?q=1");
+    assert_eq!(
+        (rt.mem.read_u32(comps + 0x1C), rt.mem.read_u32(comps + 0x20)),
+        (0, 0),
+        "the user, not asked for"
+    );
+    // A length cuts the URL before its path.
+    ask(5);
+    assert_eq!(crack(&mut c, url, 32), 1);
+    assert_eq!(rt.mem.read_u32(comps + 0x30), 0);
+    // Bad input.
+    rt.mem.write_bytes(0x3_D400, b"ftp://h/\0");
+    assert_eq!(crack(&mut c, 0x3_D400, 0), 0);
+    assert_eq!(last_error(rt, &mut c), 12006, "unknown scheme");
+    assert_eq!(crack(&mut c, 0, 0), 0);
+    assert_eq!(last_error(rt, &mut c), kernel::ERROR_INVALID_PARAMETER);
+    // A struct of the wrong size is refused before anything is written.
+    ask(5);
+    rt.mem.write_u32(comps, 0x3C - 4);
+    assert_eq!(crack(&mut c, url, 0), 0);
+    assert_eq!(last_error(rt, &mut c), kernel::ERROR_INVALID_PARAMETER);
+    assert_eq!(rt.mem.read_u32(comps + 0x0C), 0, "no scheme written");
+}
+
+#[test]
+fn xauth_starts_but_gives_no_token_offline() {
+    let e = env();
+    let rt = &e.rt;
+    let mut c = ctx(0x3_6000);
+    assert_eq!(call(rt, &mut c, http::xamp_x_auth_startup, &[0x3_E000]), 0);
+    let r = call(rt, &mut c, http::xam_get_token, &[0, 0, 0, 0, 0]);
+    assert_eq!(
+        r as u32,
+        kernel::hresult_from_win32(kernel::ERROR_NOT_LOGGED_ON)
+    );
+    assert!((r as i64) < 0, "a failure to an HRESULT check too");
+    assert_eq!(call(rt, &mut c, http::xamp_x_auth_get_title_buffer, &[]), 0);
+    let count = 0x3_E100;
+    rt.mem.write_u32(count, 7);
+    call(rt, &mut c, http::xamp_x_auth_shutdown, &[count as u64]);
+    assert_eq!(rt.mem.read_u32(count), 0, "no title buffer to give back");
+}
+
+/// Writes a zero-terminated big-endian UTF-16 string at `p`.
+fn write_wide(rt: &Runtime, p: u32, s: &str) {
+    for (i, ch) in s.encode_utf16().chain([0]).enumerate() {
+        rt.mem.write_u16(p + 2 * i as u32, ch);
+    }
+}
+
+#[test]
+fn snprintf_reads_arguments_from_r6_then_the_stack_and_truncates() {
+    let e = env();
+    let rt = &e.rt;
+    let mut c = ctx(0x4_F000);
+    rt.mem.write_bytes(0x4_0000, b"%d %d %d %d %d %s\0");
+    rt.mem.write_bytes(0x4_0040, b"six\0");
+    // The sixth argument is the first on the stack (sp+0x50).
+    rt.mem.write_u64(0x4_F050, 0x4_0040);
+    let args = [0x4_0100, 64, 0x4_0000, 1, 2, 3, 4, 5];
+    assert_eq!(call(rt, &mut c, rtl::snprintf, &args), 13);
+    assert_eq!(kernel::cstr(rt, 0x4_0100), "1 2 3 4 5 six");
+    // Too long: as many bytes as fit, no terminator, and -1.
+    rt.mem.write_bytes(0x4_0080, b"hello world\0");
+    fill_bytes(rt, 0x4_0200, 8);
+    let r = call(rt, &mut c, rtl::snprintf, &[0x4_0200, 5, 0x4_0080]);
+    assert_eq!(r, u64::MAX);
+    let mut b = [0u8; 6];
+    rt.mem.read_bytes(0x4_0200, &mut b);
+    assert_eq!(&b, b"hello\xCC");
+    // An exact fit is not an overflow: every byte, no terminator, and the
+    // length.
+    rt.mem.write_bytes(0x4_0080, b"hello\0");
+    fill_bytes(rt, 0x4_0200, 8);
+    let r = call(rt, &mut c, rtl::snprintf, &[0x4_0200, 5, 0x4_0080]);
+    assert_eq!(r, 5);
+    rt.mem.read_bytes(0x4_0200, &mut b);
+    assert_eq!(&b, b"hello\xCC");
+}
+
+#[test]
+fn vsnprintf_shares_the_size_limit() {
+    let e = env();
+    let rt = &e.rt;
+    let mut c = ctx(0x4_F000);
+    rt.mem.write_bytes(0x4_0000, b"hello\0");
+    let mut b = [0u8; 6];
+    // (size, result, bytes after the call): room for the terminator, an
+    // exact fit without one, and one byte short.
+    for (n, want, bytes) in [
+        (6, 5, b"hello\0"),
+        (5, 5, b"hello\xCC"),
+        (4, u64::MAX, b"hell\xCC\xCC"),
+    ] {
+        fill_bytes(rt, 0x4_0200, 8);
+        // No conversions, so the argument list is never read.
+        let r = call(rt, &mut c, rtl::vsnprintf, &[0x4_0200, n, 0x4_0000, 0]);
+        assert_eq!(r, want, "size {n}");
+        rt.mem.read_bytes(0x4_0200, &mut b);
+        assert_eq!(&b, bytes, "size {n}");
+    }
+}
+
+#[test]
+fn gathered_pages_are_written_in_order() {
+    let e = env();
+    let rt = &e.rt;
+    let mut c = ctx(0x4_F000);
+    rt.mem.write_u32(0x4_F054, 0); // create options (ninth argument)
+    let a = attrs(rt, 0x4_0000, "cache:\\gather.bin");
+    // Disposition 5: overwrite if it exists, else create.
+    let r = call(
+        rt,
+        &mut c,
+        files::nt_create_file,
+        &[0x4_0100, 0x4000_0000, a, 0x4_0110, 0, 0, 0, 5],
+    );
+    assert_eq!(r, 0);
+    let h = rt.mem.read_u32(0x4_0100) as u64;
+    // A full page from one buffer, then 16 bytes from another.
+    rt.mem.write_bytes(0x4_2000, &[0x11; 0x1000]);
+    rt.mem.write_bytes(0x4_4000, &[0x22; 0x10]);
+    rt.mem.write_u32(0x4_1000, 0x4_2000);
+    rt.mem.write_u32(0x4_1008, 0x4_4000);
+    rt.mem.write_u64(0x4_1100, 0);
+    let len = 0x1010;
+    let args = [h, 0, 0, 0, 0x4_0110, 0x4_1000, len, 0x4_1100];
+    assert_eq!(call(rt, &mut c, files::nt_write_file_gather, &args), 0);
+    assert_eq!(
+        (rt.mem.read_u32(0x4_0110), rt.mem.read_u32(0x4_0114)),
+        (0, len as u32)
+    );
+    call(rt, &mut c, objects::nt_close, &[h]);
+    let path = e.game.parent().unwrap().join("data/cache/gather.bin");
+    let mut want = vec![0x11; 0x1000];
+    want.extend([0x22; 0x10]);
+    assert_eq!(std::fs::read(&path).unwrap(), want);
+    std::fs::remove_file(path).unwrap();
+    let args = [0xDEAD, 0, 0, 0, 0x4_0110, 0x4_1000, len, 0x4_1100];
+    assert_eq!(
+        call(rt, &mut c, files::nt_write_file_gather, &args) as u32,
+        0xC000_0008
+    );
+}
+
+#[test]
+fn memory_statistics_follow_the_heaps() {
+    let e = env();
+    let rt = &e.rt;
+    let mut c = ctx(0x4_F000);
+    let p = 0x4_0000;
+    // The size word comes first: a wrong one is refused, nothing written.
+    fill_bytes(rt, p, memory::STATISTICS_BYTES);
+    rt.mem.write_u32(p, 0);
+    let r = call(rt, &mut c, memory::mm_query_statistics, &[p as u64]);
+    assert_eq!(r as u32, 0xC000_000D);
+    assert_eq!(rt.mem.read_u32(p + 4), 0xCCCC_CCCC);
+    let query = |c: &mut Context| {
+        rt.mem.write_u32(p, memory::STATISTICS_BYTES);
+        assert_eq!(call(rt, c, memory::mm_query_statistics, &[p as u64]), 0);
+        // (available pages, physical pages)
+        (rt.mem.read_u32(p + 12), rt.mem.read_u32(p + 24))
+    };
+    let before = query(&mut c);
+    // 512 MB of 4 KB pages, the highest one, the virtual range, the image.
+    assert_eq!(rt.mem.read_u32(p + 4), 0x2_0000);
+    assert_eq!(rt.mem.read_u32(p + 100), 0x1_FFFF);
+    assert_eq!(rt.mem.read_u32(p + 16), 0x3F00_0000);
+    assert_eq!(rt.mem.read_u32(p + 36), 1);
+    // Three more physical pages in use: three fewer available.
+    let a = call(
+        rt,
+        &mut c,
+        memory::mm_allocate_physical_memory_ex,
+        &[0, 0x3000, 4, 0, 0, 0x1000],
+    );
+    let during = query(&mut c);
+    call(rt, &mut c, memory::mm_free_physical_memory, &[0, a]);
+    assert_eq!(during, (before.0 - 3, before.1 + 3));
+    assert_eq!(query(&mut c), before);
+    // A large reservation (MEM_RESERVE, nothing committed) uses no
+    // physical memory: the available pages stay as they were.
+    let (base, size) = (0x4_1000, 0x4_1004);
+    rt.mem.write_u32(base, 0);
+    rt.mem.write_u32(size, 0x2000_0000);
+    let args = [base as u64, size as u64, 0x2000, 4];
+    assert_eq!(
+        call(rt, &mut c, memory::nt_allocate_virtual_memory, &args),
+        0
+    );
+    let reserved = query(&mut c);
+    let args = [base as u64, size as u64, 0x8000];
+    assert_eq!(call(rt, &mut c, memory::nt_free_virtual_memory, &args), 0);
+    assert_eq!(reserved, before);
+}
+
+#[test]
+fn io_space_is_the_physical_view_and_protection_stays_read_write() {
+    let e = env();
+    let rt = &e.rt;
+    let mut c = ctx(0x4_F000);
+    let map = |c: &mut Context, a: u64, size: u64| {
+        call(rt, c, memory::mm_map_io_space, &[2, a, size, 0x404]) as u32
+    };
+    assert_eq!(map(&mut c, 0x0012_3400, 0x40), 0xA012_3400);
+    assert_eq!(map(&mut c, 0xA012_3400, 0x40), 0xA012_3400);
+    // Past the end of physical memory, or not memory at all.
+    assert_eq!(map(&mut c, 0x1FFF_FFF0, 0x40), 0);
+    assert_eq!(map(&mut c, 0x7FEA_0000, 0x40), 0);
+    // A view address must stay inside its view, and must not wrap.
+    assert_eq!(map(&mut c, 0xBFFF_FFF0, 0x10), 0xBFFF_FFF0);
+    assert_eq!(map(&mut c, 0xBFFF_FFF0, 0x40), 0);
+    assert_eq!(map(&mut c, 0xFFFF_FFF0, 0x40), 0);
+    let a = call(
+        rt,
+        &mut c,
+        memory::ex_allocate_pool_type_with_tag,
+        &[0x40, 0, 0],
+    );
+    // Read only (2) is not kept: the block still reads as read-write (4).
+    call(rt, &mut c, memory::mm_set_address_protect, &[a, 0x40, 2]);
+    assert_eq!(call(rt, &mut c, memory::mm_query_address_protect, &[a]), 4);
+    call(rt, &mut c, memory::ex_free_pool, &[a]);
+}
+
+#[test]
+fn ducker_settings_are_zero() {
+    use kernel::audio;
+    let e = env();
+    let rt = &e.rt;
+    let mut c = ctx(0x4_F000);
+    assert_eq!(call(rt, &mut c, audio::x_audio_enable_ducker, &[1]), 0);
+    let getters: [fn(&Runtime, &mut Context); 5] = [
+        audio::x_audio_get_ducker_level,
+        audio::x_audio_get_ducker_threshold,
+        audio::x_audio_get_ducker_attack_time,
+        audio::x_audio_get_ducker_release_time,
+        audio::x_audio_get_ducker_hold_time,
+    ];
+    for get in getters {
+        rt.mem.write_u32(0x4_0000, 0xCCCC_CCCC);
+        assert_eq!(call(rt, &mut c, get, &[0x4_0000]), 0);
+        assert_eq!(rt.mem.read_u32(0x4_0000), 0);
+        assert_eq!(call(rt, &mut c, get, &[0]) as u32, 0x8007_0057);
+    }
+}
+
+#[test]
+fn content_delete_removes_a_closed_package_only() {
+    use xenon_host::kernel::xam;
+    let e = env();
+    let rt = &e.rt;
+    let mut c = ctx(0x4_F000);
+    let data = e.game.parent().unwrap().join("data");
+    // A type no other test lists, so a left-over package changes nothing.
+    let ty = 0x0009_0000;
+    rt.mem.write_bytes(0x4_0000, b"del\0");
+    content_data(rt, 0x4_0100, ty, "To delete", "DEL1");
+    rt.mem.write_u32(0x4_F054, 0); // no request block (ninth argument)
+    let r = call(
+        rt,
+        &mut c,
+        xam::xam_content_create_ex,
+        &[0, 0x4_0000, 0x4_0100, 4, 0x4_0400, 0, 0, 0],
+    );
+    assert_eq!(r, 0);
+    let dir = data.join("content/DEL1");
+    std::fs::write(dir.join("save.bin"), b"x").unwrap();
+    let delete =
+        |c: &mut Context, p: u64, ov: u64| call(rt, c, xam::xam_content_delete, &[0, p, ov]);
+    // Open: refused, nothing removed.
+    assert_eq!(delete(&mut c, 0x4_0100, 0), 5);
+    assert!(dir.join("save.bin").exists());
+    call(rt, &mut c, xam::xam_content_close, &[0x4_0000, 0]);
+    assert_eq!(delete(&mut c, 0x4_0100, 0), 0);
+    assert!(!dir.exists());
+    assert!(!data.join("content/DEL1.meta").exists());
+    // Gone: not found, also through a request block.
+    assert_eq!(delete(&mut c, 0x4_0100, 0), 2);
+    rt.mem.write_u32(0x4_0500 + 0xC, 0); // no event
+    assert_eq!(delete(&mut c, 0x4_0100, 0x4_0500), 997);
+    assert_eq!(rt.mem.read_u32(0x4_0500), 2);
+    // A name of dots names no package: the content and data folders stay.
+    for name in [".", ".."] {
+        content_data(rt, 0x4_0100, ty, "Dots", name);
+        assert_eq!(delete(&mut c, 0x4_0100, 0), 2, "{name}");
+        assert!(data.join("content").is_dir(), "{name}");
+        assert!(data.join("cache").is_dir(), "{name}");
+    }
+}
+
+#[test]
+fn only_the_hard_disk_is_connected() {
+    use xenon_host::kernel::xam;
+    let e = env();
+    let rt = &e.rt;
+    let mut c = ctx(0x4_F000);
+    let state = xam::xam_content_get_device_state;
+    assert_eq!(call(rt, &mut c, state, &[1, 0]), 0);
+    assert_eq!(call(rt, &mut c, state, &[2, 0]), 1167);
+    rt.mem.write_u32(0x4_0000 + 0xC, 0); // no event
+    assert_eq!(call(rt, &mut c, state, &[2, 0x4_0000]), 997);
+    assert_eq!(
+        (rt.mem.read_u32(0x4_0000), rt.mem.read_u32(0x4_0018)),
+        (1167, 0x8007_048F)
+    );
+}
+
+#[test]
+fn title_id_language_and_no_launch_data() {
+    use xenon_host::kernel::{table, xam};
+    let e = env();
+    let rt = &e.rt;
+    let mut c = ctx(0x4_F000);
+    assert_eq!(
+        call(rt, &mut c, xam::xam_get_current_title_id, &[]),
+        TITLE_ID as u64
+    );
+    // Both language exports and the language setting (3.9) agree.
+    let xam_fn = |ord: u16| table::XAM.iter().find(|x| x.0 == ord).unwrap().2;
+    assert_eq!(call(rt, &mut c, xam_fn(973), &[]), xam::LANGUAGE as u64);
+    assert_eq!(call(rt, &mut c, xam_fn(978), &[]), xam::LANGUAGE as u64);
+    let r = call(
+        rt,
+        &mut c,
+        rtl::ex_get_x_config_setting,
+        &[3, 9, 0x4_0000, 4, 0],
+    );
+    assert_eq!((r, rt.mem.read_u32(0x4_0000)), (0, xam::LANGUAGE));
+    // Launch data is dropped; there is none to read.
+    rt.mem.write_bytes(0x4_0100, b"data");
+    assert_eq!(
+        call(rt, &mut c, xam::xam_loader_set_launch_data, &[0x4_0100, 4]),
+        0
+    );
+    rt.mem.write_u32(0x4_0200, 7);
+    assert_eq!(
+        call(
+            rt,
+            &mut c,
+            xam::xam_loader_get_launch_data_size,
+            &[0x4_0200]
+        ),
+        1168
+    );
+    assert_eq!(rt.mem.read_u32(0x4_0200), 0);
+    assert_eq!(
+        call(rt, &mut c, xam::xam_loader_get_launch_data_size, &[0]),
+        87
+    );
+    fill_bytes(rt, 0x4_0300, 4);
+    assert_eq!(
+        call(rt, &mut c, xam::xam_loader_get_launch_data, &[0x4_0300, 4]),
+        1168
+    );
+    assert_eq!(rt.mem.read_u32(0x4_0300), 0xCCCC_CCCC);
+    // No custom action was pressed: false, and nothing written.
+    fill_bytes(rt, 0x4_0400, 16);
+    let args = [0x4_0400, 0x4_0404, 0x4_0408];
+    assert_eq!(
+        call(rt, &mut c, xam::x_custom_get_last_action_press, &args),
+        0
+    );
+    assert_eq!(rt.mem.read_u64(0x4_0408), 0xCCCC_CCCC_CCCC_CCCC);
+}
+
+#[test]
+fn keyboard_answers_its_default_text() {
+    use xenon_host::kernel::xam;
+    let e = env();
+    let rt = &e.rt;
+    let mut c = ctx(0x4_F000);
+    write_wide(rt, 0x4_0000, "Name");
+    let (buf, ov) = (0x4_0100u32, 0x4_0200u32);
+    let keyboard = |c: &mut Context, default: u64, buf: u64, chars: u64, ov: u64| {
+        call(
+            rt,
+            c,
+            xam::xam_show_keyboard_ui,
+            &[0, 0, default, 0, 0, buf, chars, ov],
+        )
+    };
+    fill_bytes(rt, buf, 0x40);
+    rt.mem.write_u32(ov + 0xC, 0); // no event
+    assert_eq!(keyboard(&mut c, 0x4_0000, buf as u64, 16, ov as u64), 997);
+    assert_eq!(rt.mem.read_u32(ov), 0);
+    assert_eq!(rtl::wstr(rt, buf), "Name");
+    // Cut to fit with its terminator; the rest of the buffer untouched.
+    fill_bytes(rt, buf, 0x40);
+    assert_eq!(keyboard(&mut c, 0x4_0000, buf as u64, 3, 0), 0);
+    assert_eq!(rtl::wstr(rt, buf), "Na");
+    assert_eq!(rt.mem.read_u16(buf + 6), 0xCCCC);
+    // No default text: empty.
+    assert_eq!(keyboard(&mut c, 0, buf as u64, 16, 0), 0);
+    assert_eq!(rt.mem.read_u16(buf), 0);
+    // Nowhere to answer.
+    assert_eq!(keyboard(&mut c, 0x4_0000, 0, 16, 0), 87);
+    fill_bytes(rt, buf, 0x40);
+    assert_eq!(keyboard(&mut c, 0x4_0000, buf as u64, 0, 0), 87);
+    assert_eq!(rt.mem.read_u16(buf), 0xCCCC);
+}
+
+#[test]
+fn local_profile_device_context_age_and_achievements() {
+    use xenon_host::kernel::{profile, xam};
+    let e = env();
+    let rt = &e.rt;
+    let mut c = ctx(0x4_F000);
+    let out = 0x4_0000u32;
+    let context = profile::xam_user_get_device_context;
+    for user in [0, 0xFF] {
+        rt.mem.write_u32(out, 0xCCCC_CCCC);
+        assert_eq!(call(rt, &mut c, context, &[user, 0, out as u64]), 0);
+        assert_eq!(rt.mem.read_u32(out), 0);
+    }
+    rt.mem.write_u32(out, 0xCCCC_CCCC);
+    let r = call(rt, &mut c, context, &[1, 0, out as u64]);
+    assert_eq!((r as u32, rt.mem.read_u32(out)), (0x8007_048F, 0));
+    assert_eq!(call(rt, &mut c, context, &[0, 0, 0]) as u32, 0x8007_0057);
+    let age = profile::xam_user_get_age_group;
+    assert_eq!(call(rt, &mut c, age, &[0, out as u64, 0]), 0);
+    assert_eq!(rt.mem.read_u32(out), 2, "adult");
+    rt.mem.write_u32(out, 0xCCCC_CCCC);
+    assert_eq!(call(rt, &mut c, age, &[1, out as u64, 0]), 1317);
+    assert_eq!(rt.mem.read_u32(out), 0xCCCC_CCCC);
+    assert_eq!(call(rt, &mut c, age, &[0, 0, 0]), 87);
+    rt.mem.write_u32(0x4_0100 + 0xC, 0); // no event
+    assert_eq!(call(rt, &mut c, age, &[0, out as u64, 0x4_0100]), 997);
+    assert_eq!(rt.mem.read_u32(0x4_0100), 0);
+    let achievements = xam::xam_show_achievements_ui;
+    assert_eq!(call(rt, &mut c, achievements, &[0, TITLE_ID as u64]), 0);
+    assert_eq!(call(rt, &mut c, achievements, &[1, TITLE_ID as u64]), 1317);
+}
+
+#[test]
+fn other_modules_are_never_loaded() {
+    let e = env();
+    let rt = &e.rt;
+    let mut c = ctx(0x5_8000);
+    let (name, out) = (0x5_0300u32, 0x5_0340u32);
+    for module in ["xam.xex", "xboxkrnl.exe"] {
+        rt.mem.write_bytes(name, format!("{module}\0").as_bytes());
+        rt.mem.write_u32(out, 0xCCCC_CCCC);
+        let r = call(
+            rt,
+            &mut c,
+            rtl::xex_load_image,
+            &[name as u64, 0, 0, out as u64],
+        );
+        assert_eq!(r, NOT_FOUND, "{module}");
+        assert_eq!(rt.mem.read_u32(out), 0, "{module}: no handle");
+        rt.mem.write_u32(out, 0xCCCC_CCCC);
+        let r = call(
+            rt,
+            &mut c,
+            rtl::xex_get_module_handle,
+            &[name as u64, out as u64],
+        );
+        assert_eq!(r, NOT_FOUND, "{module}");
+        assert_eq!(rt.mem.read_u32(out), 0, "{module}: no handle");
+    }
+    // No handle pointer: still a clean failure.
+    assert_eq!(
+        call(rt, &mut c, rtl::xex_load_image, &[name as u64, 0, 0, 0]),
+        NOT_FOUND
+    );
+    // A lookup through the null handle fails and leaves a null result,
+    // which the new title tests before using it.
+    rt.mem.write_u32(out, 0xCCCC_CCCC);
+    let r = call(
+        rt,
+        &mut c,
+        rtl::xex_get_procedure_address,
+        &[0, 5, out as u64],
+    );
+    assert_eq!(r, NOT_FOUND);
+    assert_eq!(rt.mem.read_u32(out), 0);
+    // Unloading takes any handle, 0 included.
+    assert_eq!(call(rt, &mut c, rtl::xex_unload_image, &[0]), 0);
+}
+
+#[test]
+fn process_type_and_priority_stay_fixed() {
+    let e = env();
+    let rt = &e.rt;
+    let mut c = ctx(0x5_8000);
+    call(rt, &mut c, threads::ke_set_current_process_type, &[2]);
+    assert_eq!(
+        call(rt, &mut c, threads::ke_get_current_process_type, &[]),
+        1,
+        "still a title process"
+    );
+    call(
+        rt,
+        &mut c,
+        threads::ke_set_base_priority_thread,
+        &[0x5_0000, 2],
+    );
+    assert_eq!(
+        call(
+            rt,
+            &mut c,
+            threads::ke_query_base_priority_thread,
+            &[0x5_0000]
+        ),
+        0,
+        "normal priority"
+    );
+    assert_eq!(call(rt, &mut c, threads::nt_yield_execution, &[]), 0);
+}
+
+/// NtYieldExecution shares the zero-delay backoff: once a thread has yielded
+/// 64 times back to back, each further yield sleeps 200 us, so a guest
+/// spin-wait does not burn a whole host core.
+#[test]
+fn polled_yield_backs_off() {
+    const YIELDS_BEFORE_SLEEP: u32 = 64;
+    const SLEEP: std::time::Duration = std::time::Duration::from_micros(200);
+    // Ten sleeps take 2 ms, the gap that restarts the count, so a host stall
+    // that restarts it still makes the loop at least that long.
+    const SLEEPS: u32 = 10;
+    let e = env();
+    let rt = &e.rt;
+    let mut c = ctx(0x5_8000);
+    let start = std::time::Instant::now();
+    for _ in 0..YIELDS_BEFORE_SLEEP + SLEEPS {
+        assert_eq!(call(rt, &mut c, threads::nt_yield_execution, &[]), 0);
+    }
+    assert!(start.elapsed() >= SLEEP * SLEEPS, "{:?}", start.elapsed());
+}
+
+/// Guest routine used by the DPC test: records its four arguments, its
+/// control region (r13) and the word its first system argument points at.
+const DPC_ENTRY: u32 = 0x8200_0200;
+const DPC_SEEN: u32 = 0x5_0100;
+fn dpc_entry(rt: &Runtime, c: &mut Context) {
+    for (i, r) in [3, 4, 5, 6, 13].into_iter().enumerate() {
+        rt.mem.write_u32(DPC_SEEN + 4 * i as u32, c.r[r] as u32);
+    }
+    rt.mem
+        .write_u32(DPC_SEEN + 0x14, rt.mem.read_u32(c.r[5] as u32));
+}
+
+#[test]
+fn dpc_is_laid_out_and_runs_at_once_with_its_arguments() {
+    let e = env();
+    let rt = &e.rt;
+    let mut c = ctx(0x5_8000);
+    let (dpc, context, pcr) = (0x5_0000u32, 0x1234u32, 0x5_0400u32);
+    c.r[13] = pcr as u64;
+    fill_bytes(rt, dpc, 0x20);
+    fill_bytes(rt, DPC_SEEN, 0x18);
+    call(
+        rt,
+        &mut c,
+        threads::ke_initialize_dpc,
+        &[dpc as u64, DPC_ENTRY as u64, context as u64],
+    );
+    // KDPC: type 19 (16 bits), inserted and target processor bytes, an
+    // empty list entry, the routine, its context, two clear arguments.
+    assert_eq!(rt.mem.read_u16(dpc), 19);
+    assert_eq!((rt.mem.read_u8(dpc + 2), rt.mem.read_u8(dpc + 3)), (0, 0));
+    assert_eq!(rt.mem.read_u64(dpc + 4), 0);
+    let words = |rt: &Runtime, at: u32, n: u32| -> Vec<u32> {
+        (0..n).map(|i| rt.mem.read_u32(at + 4 * i)).collect()
+    };
+    assert_eq!(words(rt, dpc + 0xC, 4), [DPC_ENTRY, context, 0, 0]);
+    assert_eq!(rt.mem.read_u32(dpc + 0x1C), 0xCCCC_CCCC, "past the KDPC");
+    // The new title picks the target processor itself.
+    rt.mem.write_u8(dpc + 3, 2);
+
+    // Argument 1: a physical buffer through its 0xC0000000 view, which the
+    // routine reads as the bytes written through the 0xA0000000 view.
+    let p = call(
+        rt,
+        &mut c,
+        memory::mm_allocate_physical_memory_ex,
+        &[0, 0x1000, 4, 0, 0, 0x1000],
+    ) as u32;
+    rt.mem.write_u32(p, 0x5A5A_1234);
+    let arg1 = (p & 0x1FFF_FFFF) | 0xC000_0000;
+    let r = call(
+        rt,
+        &mut c,
+        threads::ke_insert_queue_dpc,
+        &[dpc as u64, arg1 as u64, 0x77],
+    );
+    assert_eq!(r, 1, "inserted");
+    assert_eq!(
+        words(rt, DPC_SEEN, 6),
+        [dpc, context, arg1, 0x77, pcr, 0x5A5A_1234],
+        "routine(dpc, context, argument 1, argument 2) on the caller's control region"
+    );
+    assert_eq!(words(rt, dpc + 0x14, 2), [arg1, 0x77]);
+    assert_eq!(rt.mem.read_u8(dpc + 3), 2, "target processor kept");
+    call(rt, &mut c, memory::mm_free_physical_memory, &[0, p as u64]);
+}
+
+#[test]
+fn interlocked_lists_pop_and_flush() {
+    let e = env();
+    let rt = &e.rt;
+    let mut c = ctx(0x5_8000);
+    let (head, a, b) = (0x5_0200u32, 0x5_0210u32, 0x5_0220u32);
+    // SLIST_HEADER: first entry, depth, sequence number.
+    let header = |first: u32, depth: u64| (u64::from(first) << 32) | (depth << 16) | 7;
+    // a then b, depth 2.
+    let two = |rt: &Runtime| {
+        rt.mem.write_u32(a, b);
+        rt.mem.write_u32(b, 0);
+        rt.mem.write_u64(head, header(a, 2));
+    };
+    let pop = |c: &mut Context| call(rt, c, objects::interlocked_pop_entry_slist, &[head as u64]);
+    let flush = |c: &mut Context| call(rt, c, objects::interlocked_flush_slist, &[head as u64]);
+    two(rt);
+    assert_eq!(pop(&mut c), a as u64);
+    assert_eq!(rt.mem.read_u64(head), header(b, 1));
+    assert_eq!(pop(&mut c), b as u64);
+    assert_eq!(rt.mem.read_u64(head), header(0, 0));
+    // An empty list gives 0 and stays as it was.
+    assert_eq!(pop(&mut c), 0);
+    assert_eq!(rt.mem.read_u64(head), header(0, 0));
+    assert_eq!(flush(&mut c), 0);
+    assert_eq!(rt.mem.read_u64(head), header(0, 0));
+    // A flush gives the old first entry, still linked to the rest.
+    two(rt);
+    assert_eq!(flush(&mut c), a as u64);
+    assert_eq!(rt.mem.read_u64(head), header(0, 0));
+    assert_eq!(rt.mem.read_u32(a), b);
+}
+
+#[test]
+fn critical_section_with_spin_count_is_a_plain_one() {
+    let e = env();
+    let rt = &e.rt;
+    let mut c = ctx(0x5_8000);
+    let (plain, spun) = (0x5_0500u32, 0x5_0540u32);
+    fill_bytes(rt, plain, 0x1C);
+    fill_bytes(rt, spun, 0x1C);
+    call(
+        rt,
+        &mut c,
+        objects::rtl_initialize_critical_section,
+        &[plain as u64],
+    );
+    let r = call(
+        rt,
+        &mut c,
+        objects::rtl_initialize_critical_section_and_spin_count,
+        &[spun as u64, 4000],
+    );
+    assert_eq!(r, 0, "STATUS_SUCCESS");
+    let mut x = [0u8; 0x1C];
+    let mut y = [0u8; 0x1C];
+    rt.mem.read_bytes(plain, &mut x);
+    rt.mem.read_bytes(spun, &mut y);
+    assert_eq!(x, y);
+}
+
+#[test]
+fn hardware_info_has_six_processors_and_no_flags() {
+    let e = env();
+    let rt = &e.rt;
+    let info = rt.mem.read_u32(HARDWARE_INFO_SLOT);
+    assert_ne!(info, 0);
+    assert_eq!(rt.mem.read_u32(info), 0, "flags (bit 0x10 included) clear");
+    assert_eq!(rt.mem.read_u8(info + 4), 6, "processors");
+    let mut rest = [0xFFu8; 11];
+    rt.mem.read_bytes(info + 5, &mut rest);
+    assert_eq!(rest, [0; 11]);
+    // The global system-library device stays a null pointer.
+    let device = rt.mem.read_u32(XAM_DEVICE_SLOT);
+    assert_ne!(device, 0);
+    assert_eq!(rt.mem.read_u32(device), 0);
 }

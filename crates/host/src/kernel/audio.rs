@@ -76,6 +76,54 @@ pub fn x_audio_get_speaker_config(rt: &Runtime, c: &mut Context) {
     ret(c, STATUS_SUCCESS);
 }
 
+// ---- ducker ----------------------------------------------------------------
+
+// The ducker lowers the title's sound while a player talks over voice chat.
+// There is no voice chat here, so it never acts, and its settings are fixed
+// at these defaults. The console's own defaults and the settings' types
+// (integer or float) are not known: zero reads as 0 and as 0.0 alike.
+const DUCKER_LEVEL: u32 = 0;
+const DUCKER_THRESHOLD: u32 = 0;
+const DUCKER_ATTACK_TIME: u32 = 0;
+const DUCKER_RELEASE_TIME: u32 = 0;
+const DUCKER_HOLD_TIME: u32 = 0;
+
+/// (enable): accepted; there is no voice chat, so nothing is ever ducked.
+pub fn x_audio_enable_ducker(_: &Runtime, c: &mut Context) {
+    ret(c, STATUS_SUCCESS);
+}
+
+/// Writes one ducker setting to the out-parameter in r3.
+fn ducker_setting(rt: &Runtime, c: &mut Context, value: u32) {
+    let out = arg(rt, c, 0);
+    if out == 0 {
+        return ret(c, E_INVALIDARG);
+    }
+    rt.mem.write_u32(out, value);
+    ret(c, STATUS_SUCCESS);
+}
+
+/// (level out): the fixed default.
+pub fn x_audio_get_ducker_level(rt: &Runtime, c: &mut Context) {
+    ducker_setting(rt, c, DUCKER_LEVEL);
+}
+/// (threshold out): the fixed default.
+pub fn x_audio_get_ducker_threshold(rt: &Runtime, c: &mut Context) {
+    ducker_setting(rt, c, DUCKER_THRESHOLD);
+}
+/// (time out): the fixed default.
+pub fn x_audio_get_ducker_attack_time(rt: &Runtime, c: &mut Context) {
+    ducker_setting(rt, c, DUCKER_ATTACK_TIME);
+}
+/// (time out): the fixed default.
+pub fn x_audio_get_ducker_release_time(rt: &Runtime, c: &mut Context) {
+    ducker_setting(rt, c, DUCKER_RELEASE_TIME);
+}
+/// (time out): the fixed default.
+pub fn x_audio_get_ducker_hold_time(rt: &Runtime, c: &mut Context) {
+    ducker_setting(rt, c, DUCKER_HOLD_TIME);
+}
+
 // ---- audio decoder contexts ------------------------------------------------
 
 /// Decoder contexts: 64-byte records in physical memory that the title

@@ -1,11 +1,13 @@
 //! Guest threads: creation (stack, processor control region, thread object,
-//! thread-local storage), termination, priorities and dynamic TLS slots.
+//! thread-local storage), termination, priorities, dynamic TLS slots and
+//! deferred procedure calls.
 //!
 //! r13 holds the thread's processor control region (PCR): +0 its
 //! thread-local data, +0x30 itself, +0x70/+0x74 the stack bounds, +0x100 the
 //! thread object, +0x10C the processor number. The thread object starts
 //! with a dispatcher header of type 6 and holds the stack at +0x5C/+0x60,
-//! TLS at +0x68, the thread id at +0x14C and the start address at +0x150.
+//! TLS at +0x68, the thread id at +0x14C, the start address at +0x150 and
+//! the last error at +0x160.
 
 use super::objects::{self, KObj};
 use super::*;
@@ -89,6 +91,21 @@ pub fn new_context(rt: &Runtime, stack_size: u32) -> (Context, u32) {
 /// The thread object of the calling guest thread.
 pub fn current(rt: &Runtime, c: &Context) -> u32 {
     rt.mem.read_u32(c.r[13] as u32 + 0x100)
+}
+
+/// Where the thread object keeps the thread's last error: the console's
+/// place, which titles' own GetLastError reads directly.
+const LAST_ERROR: u32 = 0x160;
+
+/// The calling thread's last error (GetLastError, WSAGetLastError).
+pub fn last_error(rt: &Runtime, c: &Context) -> u32 {
+    rt.mem.read_u32(current(rt, c) + LAST_ERROR)
+}
+
+/// Sets the calling thread's last error. The console keeps one per thread
+/// for system and socket errors alike, so WSASetLastError sets this too.
+pub fn set_last_error(rt: &Runtime, c: &Context, code: u32) {
+    rt.mem.write_u32(current(rt, c) + LAST_ERROR, code);
 }
 
 /// Starts a guest thread at `entry`; returns (handle, thread object).
@@ -250,16 +267,97 @@ pub fn ke_set_affinity_thread(rt: &Runtime, c: &mut Context) {
     ret(c, prev);
 }
 
+/// The base priority increment of a thread at normal priority.
+const NORMAL_PRIORITY: u32 = 0;
+
+/// Priorities are not kept: host threads all run at one priority, so the
+/// previous priority is always normal.
 pub fn ke_set_base_priority_thread(_: &Runtime, c: &mut Context) {
-    ret(c, 0);
+    ret(c, NORMAL_PRIORITY);
+}
+
+/// Every thread reports normal priority (see [`ke_set_base_priority_thread`]).
+pub fn ke_query_base_priority_thread(_: &Runtime, c: &mut Context) {
+    ret(c, NORMAL_PRIORITY);
 }
 
 pub fn ke_set_disable_boost_thread(_: &Runtime, c: &mut Context) {
     ret(c, 0);
 }
 
-/// 1 = title process.
+/// The process type of a title.
+const TITLE_PROCESS: u32 = 1;
+
+/// Always a title process: a title's graphics runtime picks its code paths
+/// by this, and the ones for a title are those that work here.
 pub fn ke_get_current_process_type(_: &Runtime, c: &mut Context) {
+    ret(c, TITLE_PROCESS);
+}
+
+/// Ignored, so [`ke_get_current_process_type`] keeps answering a title.
+pub fn ke_set_current_process_type(_: &Runtime, _: &mut Context) {}
+
+/// A zero delay: yields with the same backoff as [`ke_delay_execution_thread`].
+pub fn nt_yield_execution(_: &Runtime, c: &mut Context) {
+    yield_thread();
+    ret(c, STATUS_SUCCESS);
+}
+
+// ---- deferred procedure calls ----------------------------------------------
+
+/// KDPC fields: the object type (16 bits), the inserted and target
+/// processor numbers (a byte each), a list entry, then the routine, its
+/// context and the two system arguments.
+const DPC_OBJECT: u16 = 19;
+const DPC_INSERTED_NUMBER: u32 = 0x2;
+const DPC_TARGET_NUMBER: u32 = 0x3;
+const DPC_LIST_ENTRY: u32 = 0x4;
+const LIST_ENTRY_SIZE: u32 = 8;
+const DPC_ROUTINE: u32 = 0xC;
+const DPC_CONTEXT: u32 = 0x10;
+const DPC_ARGUMENT1: u32 = 0x14;
+const DPC_ARGUMENT2: u32 = 0x18;
+
+/// (dpc, routine, context)
+pub fn ke_initialize_dpc(rt: &Runtime, c: &mut Context) {
+    let (dpc, routine, context) = (arg(rt, c, 0), arg(rt, c, 1), arg(rt, c, 2));
+    rt.mem.write_u16(dpc, DPC_OBJECT);
+    rt.mem.write_u8(dpc + DPC_INSERTED_NUMBER, 0);
+    rt.mem.write_u8(dpc + DPC_TARGET_NUMBER, 0);
+    fill(rt, dpc + DPC_LIST_ENTRY, LIST_ENTRY_SIZE, 0);
+    rt.mem.write_u32(dpc + DPC_ROUTINE, routine);
+    rt.mem.write_u32(dpc + DPC_CONTEXT, context);
+    rt.mem.write_u32(dpc + DPC_ARGUMENT1, 0);
+    rt.mem.write_u32(dpc + DPC_ARGUMENT2, 0);
+}
+
+/// (dpc, argument 1, argument 2) -> inserted: runs
+/// routine(dpc, context, argument 1, argument 2) before returning, on the
+/// calling thread's stack and control region, and answers 1.
+///
+/// The console runs the routine later, at dispatch level on the target
+/// processor. Running it at once is as good for a routine that only
+/// records its argument and sets an event, which is all the new title's
+/// routine does. shortcut: a routine that takes a lock its inserter holds
+/// would deadlock, and one that must run after the inserter returns would
+/// run too early; queue DPCs to a host thread per processor when a title
+/// needs that.
+///
+/// Argument 1 may be an address in the `0xC0000000` view of physical
+/// memory, which a worker thread reads later. Guest memory folds that view
+/// (and `0xE0000000`) onto `0xA0000000`, so it is passed on unchanged.
+pub fn ke_insert_queue_dpc(rt: &Runtime, c: &mut Context) {
+    let (dpc, arg1, arg2) = (arg(rt, c, 0), arg(rt, c, 1), arg(rt, c, 2));
+    let routine = rt.mem.read_u32(dpc + DPC_ROUTINE);
+    assert!(routine != 0, "DPC {dpc:#010x} inserted without a routine");
+    rt.mem.write_u32(dpc + DPC_ARGUMENT1, arg1);
+    rt.mem.write_u32(dpc + DPC_ARGUMENT2, arg2);
+    let mut own = c.clone();
+    own.r[3] = dpc as u64;
+    own.r[4] = rt.mem.read_u32(dpc + DPC_CONTEXT) as u64;
+    own.r[5] = arg1 as u64;
+    own.r[6] = arg2 as u64;
+    rt.call(&mut own, routine);
     ret(c, 1);
 }
 
@@ -285,30 +383,36 @@ fn zero_delay_sleep(run: u32) -> Option<std::time::Duration> {
     (run >= 64).then(|| std::time::Duration::from_micros(200))
 }
 
-pub fn ke_delay_execution_thread(rt: &Runtime, c: &mut Context) {
-    thread_local! {
-        static RUN: std::cell::Cell<(u32, Option<std::time::Instant>)> =
-            const { std::cell::Cell::new((0, None)) };
+thread_local! {
+    /// This thread's back-to-back zero delays and when the last one was.
+    static RUN: std::cell::Cell<(u32, Option<std::time::Instant>)> =
+        const { std::cell::Cell::new((0, None)) };
+}
+
+/// A zero delay: counts it into [`RUN`] and yields or sleeps by
+/// [`zero_delay_sleep`].
+fn yield_thread() {
+    let now = std::time::Instant::now();
+    let (run, last) = RUN.get();
+    // A gap means the thread did real work in between: start over.
+    let run = match last {
+        Some(t) if now - t < std::time::Duration::from_millis(2) => run.saturating_add(1),
+        _ => 0,
+    };
+    RUN.set((run, Some(now)));
+    match zero_delay_sleep(run) {
+        Some(d) => std::thread::sleep(d),
+        None => std::thread::yield_now(),
     }
+}
+
+pub fn ke_delay_execution_thread(rt: &Runtime, c: &mut Context) {
     match timeout(rt, arg(rt, c, 2)) {
         Some(d) if !d.is_zero() => {
             RUN.set((0, None));
             std::thread::sleep(d)
         }
-        _ => {
-            let now = std::time::Instant::now();
-            let (run, last) = RUN.get();
-            // A gap means the thread did real work in between: start over.
-            let run = match last {
-                Some(t) if now - t < std::time::Duration::from_millis(2) => run.saturating_add(1),
-                _ => 0,
-            };
-            RUN.set((run, Some(now)));
-            match zero_delay_sleep(run) {
-                Some(d) => std::thread::sleep(d),
-                None => std::thread::yield_now(),
-            }
-        }
+        _ => yield_thread(),
     }
     ret(c, STATUS_SUCCESS);
 }

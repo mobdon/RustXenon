@@ -166,6 +166,12 @@ pub fn vd_shutdown_engines(_: &Runtime, _: &mut Context) {}
 pub fn vd_set_display_mode(_: &Runtime, c: &mut Context) {
     ret(c, 0);
 }
+/// Accepted and ignored: the display mode is fixed at 1280x720, 60 Hz
+/// (see [`vd_query_video_mode`]), so no override changes what the title
+/// reads back.
+pub fn vd_set_display_mode_override(_: &Runtime, c: &mut Context) {
+    ret(c, 0);
+}
 pub fn vd_enable_disable_clock_gating(_: &Runtime, c: &mut Context) {
     ret(c, 0);
 }

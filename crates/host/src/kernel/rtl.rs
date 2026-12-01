@@ -205,15 +205,22 @@ pub fn wstr(rt: &Runtime, mut a: u32) -> String {
     String::from_utf16_lossy(&v)
 }
 
-/// Writes at most `n` bytes including the terminator; returns the length
-/// written, or -1 if it did not fit (the C library's `_vsnprintf`).
+/// Writes at most `n` bytes, as the C library's `_snprintf` and
+/// `_vsnprintf` do: shorter text gets its terminator and returns its
+/// length; text of exactly `n` bytes is stored without a terminator and
+/// still returns its length, because only text that lost bytes is an
+/// overflow; longer text stores its first `n` bytes and returns -1.
 fn put_limited(rt: &Runtime, dst: u32, n: u32, s: &str) -> u32 {
     let b = s.as_bytes();
-    if (b.len() as u32) < n {
+    let len = b.len() as u32;
+    if len < n {
         write_cstr(rt, dst, s);
-        b.len() as u32
+        return len;
+    }
+    rt.mem.write_bytes(dst, &b[..n as usize]);
+    if len == n {
+        len
     } else {
-        rt.mem.write_bytes(dst, &b[..n as usize]);
         u32::MAX
     }
 }
@@ -231,6 +238,23 @@ pub fn sprintf(rt: &Runtime, c: &mut Context) {
     );
     write_cstr(rt, dst, &s);
     ret(c, s.len() as u32);
+}
+
+/// (buffer, size, format, arguments...): `sprintf` with a size limit,
+/// through the same formatter; the arguments start in r6.
+pub fn snprintf(rt: &Runtime, c: &mut Context) {
+    let (dst, n, fmt) = (arg(rt, c, 0), arg(rt, c, 1), cstr(rt, arg(rt, c, 2)));
+    let s = format(
+        rt,
+        c,
+        &fmt,
+        Args::Regs {
+            next: 6,
+            stack: c.r[1] as u32 + 0x50,
+        },
+    );
+    let r = put_limited(rt, dst, n, &s);
+    ret(c, r);
 }
 
 pub fn vsnprintf(rt: &Runtime, c: &mut Context) {
@@ -474,14 +498,18 @@ pub fn rtl_fill_memory_ulong(rt: &Runtime, c: &mut Context) {
 
 /// NT status to Win32 error, for the codes titles test.
 pub fn rtl_nt_status_to_dos_error(rt: &Runtime, c: &mut Context) {
-    let s = arg(rt, c, 0);
-    let e = match s {
+    ret(c, dos_error(arg(rt, c, 0)));
+}
+
+/// The Win32 error for an NT status, as the console's kernel maps it.
+pub fn dos_error(s: u32) -> u32 {
+    match s {
         0 => 0,
         STATUS_TIMEOUT => 1460,
         STATUS_PENDING => 997,
         STATUS_NO_MORE_FILES => 18,
-        STATUS_INVALID_HANDLE => 6,
-        STATUS_INVALID_PARAMETER => 87,
+        STATUS_INVALID_HANDLE => ERROR_INVALID_HANDLE,
+        STATUS_INVALID_PARAMETER => ERROR_INVALID_PARAMETER,
         STATUS_NO_SUCH_FILE | STATUS_OBJECT_NAME_NOT_FOUND => 2,
         STATUS_OBJECT_PATH_NOT_FOUND => 3,
         STATUS_END_OF_FILE => 38,
@@ -491,8 +519,7 @@ pub fn rtl_nt_status_to_dos_error(rt: &Runtime, c: &mut Context) {
         STATUS_NOT_IMPLEMENTED => 1,
         _ if s & 0xFFFF_0000 == 0x8007_0000 => s & 0xFFFF,
         _ => 317,
-    };
-    ret(c, e);
+    }
 }
 
 // ---- time fields -------------------------------------------------------------
@@ -595,7 +622,7 @@ pub fn xex_get_module_handle(rt: &Runtime, c: &mut Context) {
         ret(c, STATUS_SUCCESS)
     } else {
         rt.mem.write_u32(out, 0);
-        ret(c, 0xC000_0225) // STATUS_NOT_FOUND
+        ret(c, STATUS_NOT_FOUND)
     }
 }
 
@@ -605,7 +632,30 @@ pub fn xex_get_procedure_address(rt: &Runtime, c: &mut Context) {
         arg(rt, c, 1)
     ));
     rt.mem.write_u32(arg(rt, c, 2), 0);
-    ret(c, 0xC000_0225);
+    ret(c, STATUS_NOT_FOUND);
+}
+
+/// (name, flags, minimum version, handle out): no other module can be
+/// loaded, so the load fails and the handle is 0. The new title probes for
+/// optional calls this way and copes with the failure. No made-up handle
+/// either: once a lookup through a handle succeeds, the new title reads the
+/// module record behind it.
+pub fn xex_load_image(rt: &Runtime, c: &mut Context) {
+    let (name, out) = (arg(rt, c, 0), arg(rt, c, 3));
+    crate::log(&format!(
+        "[kernel] load of image {:?} refused",
+        cstr(rt, name)
+    ));
+    if out != 0 {
+        rt.mem.write_u32(out, 0);
+    }
+    ret(c, STATUS_NOT_FOUND);
+}
+
+/// Nothing is ever loaded (see [`xex_load_image`]), so any handle,
+/// 0 included, unloads.
+pub fn xex_unload_image(_: &Runtime, c: &mut Context) {
+    ret(c, STATUS_SUCCESS);
 }
 
 pub fn ex_get_x_config_setting(rt: &Runtime, c: &mut Context) {
@@ -620,7 +670,7 @@ pub fn ex_get_x_config_setting(rt: &Runtime, c: &mut Context) {
     let v: Option<Vec<u8>> = match (cat, set) {
         // user settings: language English, video flags, audio flags,
         // retail flags, time zone, region
-        (3, 9) => Some(1u32.to_be_bytes().to_vec()),
+        (3, 9) => Some(super::xam::LANGUAGE.to_be_bytes().to_vec()),
         (3, 10) => Some(0x0004_0000u32.to_be_bytes().to_vec()),
         (3, 11) => Some(0x0001_0001u32.to_be_bytes().to_vec()),
         (3, 1) => Some(0x40u32.to_be_bytes().to_vec()),

@@ -418,19 +418,63 @@ pub fn nt_read_file_scatter(rt: &Runtime, c: &mut Context) {
     let Some(f) = file(h) else {
         return ret(c, STATUS_INVALID_HANDLE);
     };
-    let pages: Vec<(u32, u32)> = (0..len.div_ceil(0x1000))
-        .map(|i| {
-            (
-                rt.mem.read_u32(segs + 8 * i),
-                (len - 0x1000 * i).min(0x1000),
-            )
-        })
-        .collect();
+    let pages = pages(rt, segs, len);
     let mut f = f.lock().unwrap();
     let at = offset(rt, off, &f);
     let r = read_into(rt, &mut f, at, &pages);
     drop(f);
     finish_read(rt, c, r, io, event, len);
+}
+
+/// The bytes of a scatter or gather call's segment list: one 4 KB page each
+/// (8-byte entries, the address in the first word), the last one partly.
+fn pages(rt: &Runtime, segs: u32, len: u32) -> Vec<(u32, u32)> {
+    (0..len.div_ceil(PAGE))
+        .map(|i| (rt.mem.read_u32(segs + 8 * i), (len - PAGE * i).min(PAGE)))
+        .collect()
+}
+
+/// Writes the guest pieces `src` (address, length) one after another at
+/// `at`; gives the bytes written.
+fn write_from(rt: &Runtime, f: &mut File, at: u64, src: &[(u32, u32)]) -> std::io::Result<u32> {
+    let Some(h) = f.file.as_mut() else {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    };
+    h.seek(SeekFrom::Start(at))?;
+    let mut total = 0;
+    for &(a, n) in src {
+        let mut b = vec![0; n as usize];
+        rt.mem.read_bytes(a, &mut b);
+        h.write_all(&b)?;
+        total += n;
+    }
+    f.pos = at + total as u64;
+    f.written = true;
+    Ok(total)
+}
+
+/// A write call's common part: writes `src` at the offset argument `off`,
+/// then fills the status block and signals the event.
+fn write(
+    rt: &Runtime,
+    c: &mut Context,
+    f: &Mutex<File>,
+    event: u32,
+    io: u32,
+    off: u32,
+    src: &[(u32, u32)],
+) {
+    let mut f = f.lock().unwrap();
+    let at = offset(rt, off, &f);
+    let r = write_from(rt, &mut f, at, src);
+    drop(f);
+    let (status, n) = match r {
+        Ok(n) => (STATUS_SUCCESS, n),
+        Err(_) => (STATUS_ACCESS_DENIED, 0),
+    };
+    iosb(rt, io, status, n);
+    signal(rt, c, event);
+    ret(c, status);
 }
 
 pub fn nt_write_file(rt: &Runtime, c: &mut Context) {
@@ -445,25 +489,26 @@ pub fn nt_write_file(rt: &Runtime, c: &mut Context) {
     let Some(f) = file(h) else {
         return ret(c, STATUS_INVALID_HANDLE);
     };
-    let mut f = f.lock().unwrap();
-    let at = offset(rt, off, &f);
-    let mut b = vec![0; len as usize];
-    rt.mem.read_bytes(buf, &mut b);
-    let r = match f.file.as_mut() {
-        Some(x) => x.seek(SeekFrom::Start(at)).and_then(|_| x.write_all(&b)),
-        None => Err(std::io::ErrorKind::PermissionDenied.into()),
+    write(rt, c, &f, event, io, off, &[(buf, len)]);
+}
+
+/// (handle, event, routine, context, status block, segments, length,
+/// offset): writes from a list of 4 KB pages, as `NtReadFileScatter`
+/// reads into one.
+pub fn nt_write_file_gather(rt: &Runtime, c: &mut Context) {
+    let (h, event, io, segs, len, off) = (
+        arg(rt, c, 0),
+        arg(rt, c, 1),
+        arg(rt, c, 4),
+        arg(rt, c, 5),
+        arg(rt, c, 6),
+        arg(rt, c, 7),
+    );
+    let Some(f) = file(h) else {
+        return ret(c, STATUS_INVALID_HANDLE);
     };
-    let status = if r.is_ok() {
-        f.pos = at + len as u64;
-        f.written = true;
-        STATUS_SUCCESS
-    } else {
-        STATUS_ACCESS_DENIED
-    };
-    drop(f);
-    iosb(rt, io, status, if status == 0 { len } else { 0 });
-    signal(rt, c, event);
-    ret(c, status);
+    let pages = pages(rt, segs, len);
+    write(rt, c, &f, event, io, off, &pages);
 }
 
 fn sector(p: &Path) -> u32 {

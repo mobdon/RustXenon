@@ -1,5 +1,5 @@
 //! Kernel dispatcher objects (events, semaphores, mutants, timers, threads),
-//! critical sections, spin locks and waits.
+//! critical sections, spin locks, waits and interlocked lists.
 //!
 //! Every object is keyed by the guest address of its dispatcher header
 //! (type byte at +0, signal state at +4, semaphore limit at +0x10); the
@@ -94,7 +94,7 @@ pub fn get(rt: &Runtime, a: u32) -> Arc<KObj> {
 }
 
 /// A new object with a pool header and a handle.
-fn create(rt: &Runtime, ty: u8, signal: u32, limit: u32, out: u32) -> u32 {
+pub(super) fn create(rt: &Runtime, ty: u8, signal: u32, limit: u32, out: u32) -> u32 {
     let a = k().pool_alloc(rt, 0x20);
     rt.mem.write_u8(a, ty);
     rt.mem.write_u32(a + 4, signal);
@@ -173,6 +173,12 @@ pub fn ke_reset_event(rt: &Runtime, c: &mut Context) {
     let a = arg(rt, c, 0);
     let was = event_op(rt, c, Some(a), false).unwrap_or(false);
     ret(c, was as u32);
+}
+
+/// Sets the event behind handle `h`; false when `h` is not an event.
+pub fn set_event(rt: &Runtime, c: &mut Context, h: u32) -> bool {
+    let a = object_of(rt, c, h);
+    event_op(rt, c, a, true).is_some()
 }
 
 pub fn nt_set_event(rt: &Runtime, c: &mut Context) {
@@ -381,19 +387,39 @@ pub fn ke_wait_for_multiple_objects(rt: &Runtime, c: &mut Context) {
 
 pub fn nt_wait_for_multiple_objects_ex(rt: &Runtime, c: &mut Context) {
     let (n, p, ty) = (arg(rt, c, 0), arg(rt, c, 1), arg(rt, c, 2));
+    let s = wait_for_handles(rt, c, n, p, ty == 0, timeout(rt, arg(rt, c, 5)));
+    ret(c, s);
+}
+
+/// Waits for any or all of the `n` handles in the guest array at `p`: the
+/// wait status, or STATUS_INVALID_HANDLE when one names no object.
+pub fn wait_for_handles(
+    rt: &Runtime,
+    c: &Context,
+    n: u32,
+    p: u32,
+    all: bool,
+    t: Option<Duration>,
+) -> u32 {
     let mut objs = Vec::new();
     for i in 0..n {
         match object_of(rt, c, rt.mem.read_u32(p + 4 * i)) {
             Some(a) => objs.push(a),
-            None => return ret(c, STATUS_INVALID_HANDLE),
+            None => return STATUS_INVALID_HANDLE,
         }
     }
-    let s = wait_many(rt, &objs, ty == 0, timeout(rt, arg(rt, c, 5)));
-    ret(c, s);
+    wait_many(rt, &objs, all, t)
 }
 
 pub fn nt_close(rt: &Runtime, c: &mut Context) {
-    let s = match k().close(arg(rt, c, 0)) {
+    let s = close_handle(rt, arg(rt, c, 0));
+    ret(c, s);
+}
+
+/// Closes handle `h` as NtClose does: STATUS_SUCCESS or
+/// STATUS_INVALID_HANDLE.
+pub fn close_handle(rt: &Runtime, h: u32) -> u32 {
+    match k().close(h) {
         Some(Handle::Object(a)) => {
             // A timer's last handle closed: its periodic thread stops, as
             // the console deletes the timer.
@@ -410,8 +436,7 @@ pub fn nt_close(rt: &Runtime, c: &mut Context) {
         }
         Some(_) => STATUS_SUCCESS,
         None => STATUS_INVALID_HANDLE,
-    };
-    ret(c, s);
+    }
 }
 
 pub fn nt_duplicate_object(rt: &Runtime, c: &mut Context) {
@@ -506,6 +531,13 @@ pub fn rtl_initialize_critical_section(rt: &Runtime, c: &mut Context) {
     section(rt, a);
 }
 
+/// (section, spin count): the spin count changes nothing, since a waiter
+/// blocks in the host at once.
+pub fn rtl_initialize_critical_section_and_spin_count(rt: &Runtime, c: &mut Context) {
+    rtl_initialize_critical_section(rt, c);
+    ret(c, STATUS_SUCCESS);
+}
+
 pub fn rtl_enter_critical_section(rt: &Runtime, c: &mut Context) {
     enter(rt, c, arg(rt, c, 0), None);
 }
@@ -538,6 +570,45 @@ pub fn rtl_leave_critical_section(rt: &Runtime, c: &mut Context) {
 
 /// Whether an unowned critical section leave has been reported.
 static LEFT_UNOWNED: AtomicBool = AtomicBool::new(false);
+
+// ---- interlocked lists -------------------------------------------------------
+
+/// Takes the first entry (`all` false) or every entry of the list whose
+/// SLIST_HEADER is at `header`; gives the first entry taken, 0 when the
+/// list is empty. The header is one 8-byte word: the first entry (high 32
+/// bits), the depth (16 bits) and a sequence number (low 16 bits), which
+/// only a push changes. It is swapped whole, so a guest's own
+/// `ldarx`/`stdcx.` push sees all of an update or none.
+fn slist_take(rt: &Runtime, header: u32, all: bool) -> u32 {
+    loop {
+        let old = rt.mem.read_u64(header);
+        let first = (old >> 32) as u32;
+        if first == 0 {
+            return 0;
+        }
+        let (next, depth) = if all {
+            (0, 0)
+        } else {
+            (rt.mem.read_u32(first), ((old >> 16) as u16).wrapping_sub(1))
+        };
+        let new = (u64::from(next) << 32) | (u64::from(depth) << 16) | (old & 0xFFFF);
+        if rt.mem.cas_u64(header, old, new) {
+            return first;
+        }
+    }
+}
+
+/// (header) -> the old first entry; the list is left empty.
+pub fn interlocked_flush_slist(rt: &Runtime, c: &mut Context) {
+    let first = slist_take(rt, arg(rt, c, 0), true);
+    ret(c, first);
+}
+
+/// (header) -> the first entry, or 0 for an empty list.
+pub fn interlocked_pop_entry_slist(rt: &Runtime, c: &mut Context) {
+    let first = slist_take(rt, arg(rt, c, 0), false);
+    ret(c, first);
+}
 
 // ---- spin locks and interrupt levels -----------------------------------------
 

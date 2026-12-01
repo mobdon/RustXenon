@@ -31,6 +31,16 @@ pub const XBOXKRNL: &[(u16, &str, GuestFn)] = &[
     ),
     (25, "ExTerminateThread", threads::ex_terminate_thread),
     (40, "HalReturnToFirmware", rtl::hal_return_to_firmware),
+    (
+        43,
+        "InterlockedFlushSList",
+        objects::interlocked_flush_slist,
+    ),
+    (
+        44,
+        "InterlockedPopEntrySList",
+        objects::interlocked_pop_entry_slist,
+    ),
     (52, "IoCheckShareAccess", files::io_check_share_access),
     (53, "IoCompleteRequest", files::io_complete_request),
     (55, "IoCreateDevice", files::io_create_device),
@@ -72,15 +82,22 @@ pub const XBOXKRNL: &[(u16, &str, GuestFn)] = &[
     ),
     (107, "KeLockL2", objects::ke_lock_l2),
     (108, "KeUnlockL2", objects::ke_unlock_l2),
+    (111, "KeInitializeDpc", threads::ke_initialize_dpc),
     (
         116,
         "KeInitializeSemaphore",
         objects::ke_initialize_semaphore,
     ),
+    (123, "KeInsertQueueDpc", threads::ke_insert_queue_dpc),
     (
         125,
         "KeLeaveCriticalRegion",
         objects::ke_leave_critical_region,
+    ),
+    (
+        129,
+        "KeQueryBasePriorityThread",
+        threads::ke_query_base_priority_thread,
     ),
     (
         131,
@@ -106,6 +123,11 @@ pub const XBOXKRNL: &[(u16, &str, GuestFn)] = &[
         153,
         "KeSetBasePriorityThread",
         threads::ke_set_base_priority_thread,
+    ),
+    (
+        154,
+        "KeSetCurrentProcessType",
+        threads::ke_set_current_process_type,
     ),
     (
         156,
@@ -138,6 +160,7 @@ pub const XBOXKRNL: &[(u16, &str, GuestFn)] = &[
     ),
     (189, "MmFreePhysicalMemory", memory::mm_free_physical_memory),
     (190, "MmGetPhysicalAddress", memory::mm_get_physical_address),
+    (194, "MmMapIoSpace", memory::mm_map_io_space),
     (
         196,
         "MmQueryAddressProtect",
@@ -148,6 +171,8 @@ pub const XBOXKRNL: &[(u16, &str, GuestFn)] = &[
         "MmQueryAllocationSize",
         memory::mm_query_allocation_size,
     ),
+    (198, "MmQueryStatistics", memory::mm_query_statistics),
+    (199, "MmSetAddressProtect", memory::mm_set_address_protect),
     (
         204,
         "NtAllocateVirtualMemory",
@@ -206,6 +231,8 @@ pub const XBOXKRNL: &[(u16, &str, GuestFn)] = &[
         objects::nt_wait_for_multiple_objects_ex,
     ),
     (255, "NtWriteFile", files::nt_write_file),
+    (256, "NtWriteFileGather", files::nt_write_file_gather),
+    (257, "NtYieldExecution", threads::nt_yield_execution),
     (259, "ObCreateSymbolicLink", files::ob_create_symbolic_link),
     (260, "ObDeleteSymbolicLink", files::ob_delete_symbolic_link),
     (261, "ObDereferenceObject", objects::ob_dereference_object),
@@ -239,6 +266,11 @@ pub const XBOXKRNL: &[(u16, &str, GuestFn)] = &[
         objects::rtl_initialize_critical_section,
     ),
     (
+        303,
+        "RtlInitializeCriticalSectionAndSpinCount",
+        objects::rtl_initialize_critical_section_and_spin_count,
+    ),
+    (
         304,
         "RtlLeaveCriticalSection",
         objects::rtl_leave_critical_section,
@@ -254,6 +286,7 @@ pub const XBOXKRNL: &[(u16, &str, GuestFn)] = &[
         rtl::rtl_nt_status_to_dos_error,
     ),
     (310, "RtlRaiseException", rtl::rtl_raise_exception),
+    (314, "_snprintf", rtl::snprintf),
     (315, "sprintf", rtl::sprintf),
     (319, "RtlTimeFieldsToTime", rtl::rtl_time_fields_to_time),
     (320, "RtlTimeToTimeFields", rtl::rtl_time_to_time_fields),
@@ -294,6 +327,8 @@ pub const XBOXKRNL: &[(u16, &str, GuestFn)] = &[
         "XexGetProcedureAddress",
         rtl::xex_get_procedure_address,
     ),
+    (409, "XexLoadImage", rtl::xex_load_image),
+    (417, "XexUnloadImage", rtl::xex_unload_image),
     (421, "__C_specific_handler", rtl::c_specific_handler),
     (
         433,
@@ -345,6 +380,11 @@ pub const XBOXKRNL: &[(u16, &str, GuestFn)] = &[
     (457, "VdQueryVideoFlags", video::vd_query_video_flags),
     (458, "VdQueryVideoMode", video::vd_query_video_mode),
     (467, "VdSetDisplayMode", video::vd_set_display_mode),
+    (
+        468,
+        "VdSetDisplayModeOverride",
+        video::vd_set_display_mode_override,
+    ),
     (
         469,
         "VdSetGraphicsInterruptCallback",
@@ -404,6 +444,28 @@ pub const XBOXKRNL: &[(u16, &str, GuestFn)] = &[
     (603, "VdSwap", video::vd_swap),
     (617, "VdRetrainEDRAM", video::vd_retrain_edram),
     (618, "VdRetrainEDRAMWorker", video::vd_retrain_edram_worker),
+    (845, "XAudioEnableDucker", audio::x_audio_enable_ducker),
+    (848, "XAudioGetDuckerLevel", audio::x_audio_get_ducker_level),
+    (
+        849,
+        "XAudioGetDuckerThreshold",
+        audio::x_audio_get_ducker_threshold,
+    ),
+    (
+        851,
+        "XAudioGetDuckerAttackTime",
+        audio::x_audio_get_ducker_attack_time,
+    ),
+    (
+        853,
+        "XAudioGetDuckerReleaseTime",
+        audio::x_audio_get_ducker_release_time,
+    ),
+    (
+        855,
+        "XAudioGetDuckerHoldTime",
+        audio::x_audio_get_ducker_hold_time,
+    ),
 ];
 
 pub const XAM: &[(u16, &str, GuestFn)] = &[
@@ -414,7 +476,9 @@ pub const XAM: &[(u16, &str, GuestFn)] = &[
     (5, "NetDll_shutdown", traced!(net::net_shutdown)),
     (6, "NetDll_ioctlsocket", traced!(net::net_ioctlsocket)),
     (7, "NetDll_setsockopt", traced!(net::net_setsockopt)),
+    (8, "NetDll_getsockopt", traced!(net::net_getsockopt)),
     (9, "NetDll_getsockname", traced!(net::net_getsockname)),
+    (10, "NetDll_getpeername", traced!(net::net_getpeername)),
     (11, "NetDll_bind", traced!(net::net_bind)),
     (12, "NetDll_connect", traced!(net::net_connect)),
     (13, "NetDll_listen", traced!(net::net_listen)),
@@ -430,8 +494,45 @@ pub const XAM: &[(u16, &str, GuestFn)] = &[
         "NetDll_WSAGetLastError",
         traced!(net::net_wsa_get_last_error),
     ),
+    (
+        28,
+        "NetDll_WSASetLastError",
+        traced!(net::net_wsa_set_last_error),
+    ),
+    (
+        29,
+        "NetDll_WSACreateEvent",
+        traced!(net::net_wsa_create_event),
+    ),
+    (
+        30,
+        "NetDll_WSACloseEvent",
+        traced!(net::net_wsa_close_event),
+    ),
+    (
+        33,
+        "NetDll_WSAWaitForMultipleEvents",
+        traced!(net::net_wsa_wait_for_multiple_events),
+    ),
+    (34, "NetDll___WSAFDIsSet", traced!(net::net_wsa_fd_is_set)),
     (51, "NetDll_XNetStartup", traced!(net::net_x_net_startup)),
     (52, "NetDll_XNetCleanup", traced!(net::net_x_net_cleanup)),
+    (53, "NetDll_XNetRandom", traced!(net::net_x_net_random)),
+    (
+        54,
+        "NetDll_XNetCreateKey",
+        traced!(net::net_x_net_create_key),
+    ),
+    (
+        55,
+        "NetDll_XNetRegisterKey",
+        traced!(net::net_x_net_register_key),
+    ),
+    (
+        56,
+        "NetDll_XNetUnregisterKey",
+        traced!(net::net_x_net_unregister_key),
+    ),
     (
         57,
         "NetDll_XNetXnAddrToInAddr",
@@ -447,10 +548,21 @@ pub const XAM: &[(u16, &str, GuestFn)] = &[
         "NetDll_XNetUnregisterInAddr",
         traced!(net::net_x_net_unregister_in_addr),
     ),
+    (65, "NetDll_XNetConnect", traced!(net::net_x_net_connect)),
     (
         66,
         "NetDll_XNetGetConnectStatus",
         traced!(net::net_x_net_get_connect_status),
+    ),
+    (
+        67,
+        "NetDll_XNetDnsLookup",
+        traced!(net::net_x_net_dns_lookup),
+    ),
+    (
+        68,
+        "NetDll_XNetDnsRelease",
+        traced!(net::net_x_net_dns_release),
     ),
     (
         69,
@@ -461,6 +573,11 @@ pub const XAM: &[(u16, &str, GuestFn)] = &[
         70,
         "NetDll_XNetQosLookup",
         traced!(net::net_x_net_qos_lookup),
+    ),
+    (
+        71,
+        "NetDll_XNetQosServiceLookup",
+        traced!(net::net_x_net_qos_service_lookup),
     ),
     (
         72,
@@ -476,6 +593,68 @@ pub const XAM: &[(u16, &str, GuestFn)] = &[
         75,
         "NetDll_XNetGetEthernetLinkStatus",
         traced!(net::net_x_net_get_ethernet_link_status),
+    ),
+    (
+        105,
+        "NetDll_XnpGetConfigStatus",
+        traced!(net::net_xnp_get_config_status),
+    ),
+    (
+        201,
+        "NetDll_XHttpStartup",
+        traced!(http::net_x_http_startup),
+    ),
+    (
+        202,
+        "NetDll_XHttpShutdown",
+        traced!(http::net_x_http_shutdown),
+    ),
+    (203, "NetDll_XHttpOpen", traced!(http::net_x_http_open)),
+    (
+        204,
+        "NetDll_XHttpCloseHandle",
+        traced!(http::net_x_http_close_handle),
+    ),
+    (
+        205,
+        "NetDll_XHttpConnect",
+        traced!(http::net_x_http_connect),
+    ),
+    (
+        206,
+        "NetDll_XHttpSetStatusCallback",
+        traced!(http::net_x_http_set_status_callback),
+    ),
+    (
+        207,
+        "NetDll_XHttpOpenRequest",
+        traced!(http::net_x_http_open_request),
+    ),
+    (
+        209,
+        "NetDll_XHttpSendRequest",
+        traced!(http::net_x_http_send_request, 4, 5),
+    ),
+    (
+        210,
+        "NetDll_XHttpReceiveResponse",
+        traced!(http::net_x_http_receive_response),
+    ),
+    (
+        211,
+        "NetDll_XHttpQueryHeaders",
+        traced!(http::net_x_http_query_headers),
+    ),
+    (
+        212,
+        "NetDll_XHttpReadData",
+        traced!(http::net_x_http_read_data),
+    ),
+    (216, "NetDll_XHttpDoWork", traced!(http::net_x_http_do_work)),
+    (
+        220,
+        "NetDll_XHttpCrackUrl",
+        traced!(http::net_x_http_crack_url),
     ),
     (
         309,
@@ -507,6 +686,21 @@ pub const XAM: &[(u16, &str, GuestFn)] = &[
     (417, "XamResetInactivity", xam::xam_reset_inactivity),
     (420, "XamLoaderLaunchTitle", xam::xam_loader_launch_title),
     (
+        422,
+        "XamLoaderSetLaunchData",
+        xam::xam_loader_set_launch_data,
+    ),
+    (
+        423,
+        "XamLoaderGetLaunchDataSize",
+        xam::xam_loader_get_launch_data_size,
+    ),
+    (
+        424,
+        "XamLoaderGetLaunchData",
+        xam::xam_loader_get_launch_data,
+    ),
+    (
         425,
         "XamLoaderTerminateTitle",
         xam::xam_loader_terminate_title,
@@ -514,6 +708,12 @@ pub const XAM: &[(u16, &str, GuestFn)] = &[
     (431, "XamTaskSchedule", xam::xam_task_schedule),
     (433, "XamTaskCloseHandle", xam::xam_task_close_handle),
     (435, "XamTaskShouldExit", xam::xam_task_should_exit),
+    (463, "XamGetCurrentTitleId", xam::xam_get_current_title_id),
+    (
+        473,
+        "XCustomGetLastActionPress",
+        xam::x_custom_get_last_action_press,
+    ),
     (490, "XamAlloc", xam::xam_alloc),
     (492, "XamFree", xam::xam_free),
     (
@@ -531,6 +731,11 @@ pub const XAM: &[(u16, &str, GuestFn)] = &[
         508,
         "XMsgStartIORequestEx",
         traced!(xam::x_msg_start_io_request_ex, 3, 4),
+    ),
+    (
+        520,
+        "XamUserGetDeviceContext",
+        profile::xam_user_get_device_context,
     ),
     (522, "XamUserGetXUID", profile::xam_user_get_xuid),
     (526, "XamUserGetName", profile::xam_user_get_name),
@@ -587,6 +792,7 @@ pub const XAM: &[(u16, &str, GuestFn)] = &[
     (592, "XamEnumerate", xam::xam_enumerate),
     (601, "XamContentCreateEx", xam::xam_content_create_ex),
     (602, "XamContentClose", xam::xam_content_close),
+    (603, "XamContentDelete", xam::xam_content_delete),
     (
         604,
         "XamContentCreateEnumerator",
@@ -603,6 +809,11 @@ pub const XAM: &[(u16, &str, GuestFn)] = &[
         xam::xam_content_set_thumbnail,
     ),
     (610, "XamContentGetCreator", xam::xam_content_get_creator),
+    (
+        613,
+        "XamContentGetDeviceState",
+        xam::xam_content_get_device_state,
+    ),
     (640, "XamGetExecutionId", xam::xam_get_execution_id),
     (642, "XamGetSystemVersion", xam::xam_get_system_version),
     (
@@ -613,6 +824,8 @@ pub const XAM: &[(u16, &str, GuestFn)] = &[
     (651, "XNotifyGetNext", xam::x_notify_get_next),
     (652, "XNotifyPositionUI", xam::x_notify_position_ui),
     (700, "XamShowSigninUI", traced!(xam::xam_show_signin_ui)),
+    (705, "XamShowKeyboardUI", xam::xam_show_keyboard_ui),
+    (709, "XamShowAchievementsUI", xam::xam_show_achievements_ui),
     (710, "XamShowPlayerReviewUI", xam::xam_show_player_review_ui),
     (711, "XamShowMarketplaceUI", xam::xam_show_marketplace_ui),
     (
@@ -672,4 +885,46 @@ pub const XAM: &[(u16, &str, GuestFn)] = &[
     (972, "XGetGameRegion", xam::x_get_game_region),
     (973, "XGetLanguage", xam::x_get_language),
     (977, "XGetVideoMode", xam::x_get_video_mode),
+    (978, "XamGetLanguage", xam::x_get_language),
+    (
+        1175,
+        "XamVoiceIsActiveProcess",
+        xam::xam_voice_is_active_process,
+    ),
+    (1189, "XamUserGetAgeGroup", profile::xam_user_get_age_group),
+    (1212, "XampXAuthStartup", traced!(http::xamp_x_auth_startup)),
+    (
+        1213,
+        "XampXAuthShutdown",
+        traced!(http::xamp_x_auth_shutdown),
+    ),
+    (1214, "XamGetToken", traced!(http::xam_get_token)),
+    (1215, "XamFreeToken", traced!(http::xam_free_token)),
+    (
+        1262,
+        "XampXAuthGetTitleBuffer",
+        traced!(http::xamp_x_auth_get_title_buffer),
+    ),
+    (1311, "XamLrcSetTitlePort", xam::xam_lrc_set_title_port),
+    (
+        1440,
+        "XampXAuthIsLocalSocketAllowed",
+        traced!(http::xamp_x_auth_is_local_socket_allowed),
+    ),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Imports are looked up by ordinal: one entry each, in order, so a
+    /// second entry for an ordinal cannot hide behind the first.
+    #[test]
+    fn tables_are_in_ordinal_order_without_repeats() {
+        for table in [XBOXKRNL, XAM] {
+            for pair in table.windows(2) {
+                assert!(pair[0].0 < pair[1].0, "{} then {}", pair[0].1, pair[1].1);
+            }
+        }
+    }
+}
