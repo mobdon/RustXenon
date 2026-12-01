@@ -4,12 +4,29 @@
 
 use std::sync::{Arc, OnceLock};
 use xenon_host::kernel::{self, files, gpu::Gpu, http, memory, net, objects, rtl, threads, Setup};
-use xenon_recomp::xex::Image;
+use xenon_recomp::xex::{Image, Import};
 use xenon_rt::{Context, GuestMemory, Runtime};
 
 const STATUS_TIMEOUT: u64 = 0x102;
+/// STATUS_NOT_FOUND, sign-extended as the kernel answers it.
+const NOT_FOUND: u64 = 0xFFFF_FFFF_C000_0225;
 /// The test executable's title id: made up, no real title's.
 const TITLE_ID: u32 = 0x1234_5678;
+
+/// Where the test image imports XboxHardwareInfo (342) and
+/// VdGlobalXamDevice (447): slots in the tests' scratch memory.
+const HARDWARE_INFO_SLOT: u32 = 0x5_0F00;
+const XAM_DEVICE_SLOT: u32 = 0x5_0F04;
+
+/// A kernel variable import of the test image.
+fn variable(ordinal: u16, address: u32) -> Import {
+    Import {
+        library: "xboxkrnl.exe".into(),
+        ordinal,
+        address,
+        thunk: false,
+    }
+}
 
 /// A minimal executable header: magic, sizes, one optional header (the
 /// default stack size).
@@ -85,7 +102,10 @@ fn shared_env() -> &'static Env {
             version: None,
             data: vec![0; 0x1000],
             sections: vec![],
-            imports: vec![],
+            imports: vec![
+                variable(342, HARDWARE_INFO_SLOT),
+                variable(447, XAM_DEVICE_SLOT),
+            ],
             exception_table: vec![],
         };
         // Guarded, as --guard-memory runs: any address the kernel does not
@@ -106,6 +126,7 @@ fn shared_env() -> &'static Env {
         });
         rt.set_override(THREAD_ENTRY, thread_entry);
         rt.set_override(QUICK_ENTRY, quick_entry);
+        rt.set_override(DPC_ENTRY, dpc_entry);
         kernel::install(
             &mut rt,
             &Setup {
@@ -2244,4 +2265,246 @@ fn local_profile_device_context_age_and_achievements() {
     let achievements = xam::xam_show_achievements_ui;
     assert_eq!(call(rt, &mut c, achievements, &[0, TITLE_ID as u64]), 0);
     assert_eq!(call(rt, &mut c, achievements, &[1, TITLE_ID as u64]), 1317);
+}
+
+#[test]
+fn other_modules_are_never_loaded() {
+    let e = env();
+    let rt = &e.rt;
+    let mut c = ctx(0x5_8000);
+    let (name, out) = (0x5_0300u32, 0x5_0340u32);
+    for module in ["xam.xex", "xboxkrnl.exe"] {
+        rt.mem.write_bytes(name, format!("{module}\0").as_bytes());
+        rt.mem.write_u32(out, 0xCCCC_CCCC);
+        let r = call(
+            rt,
+            &mut c,
+            rtl::xex_load_image,
+            &[name as u64, 0, 0, out as u64],
+        );
+        assert_eq!(r, NOT_FOUND, "{module}");
+        assert_eq!(rt.mem.read_u32(out), 0, "{module}: no handle");
+        rt.mem.write_u32(out, 0xCCCC_CCCC);
+        let r = call(
+            rt,
+            &mut c,
+            rtl::xex_get_module_handle,
+            &[name as u64, out as u64],
+        );
+        assert_eq!(r, NOT_FOUND, "{module}");
+        assert_eq!(rt.mem.read_u32(out), 0, "{module}: no handle");
+    }
+    // No handle pointer: still a clean failure.
+    assert_eq!(
+        call(rt, &mut c, rtl::xex_load_image, &[name as u64, 0, 0, 0]),
+        NOT_FOUND
+    );
+    // A lookup through the null handle fails and leaves a null result,
+    // which the new title tests before using it.
+    rt.mem.write_u32(out, 0xCCCC_CCCC);
+    let r = call(
+        rt,
+        &mut c,
+        rtl::xex_get_procedure_address,
+        &[0, 5, out as u64],
+    );
+    assert_eq!(r, NOT_FOUND);
+    assert_eq!(rt.mem.read_u32(out), 0);
+    // Unloading takes any handle, 0 included.
+    assert_eq!(call(rt, &mut c, rtl::xex_unload_image, &[0]), 0);
+}
+
+#[test]
+fn process_type_and_priority_stay_fixed() {
+    let e = env();
+    let rt = &e.rt;
+    let mut c = ctx(0x5_8000);
+    call(rt, &mut c, threads::ke_set_current_process_type, &[2]);
+    assert_eq!(
+        call(rt, &mut c, threads::ke_get_current_process_type, &[]),
+        1,
+        "still a title process"
+    );
+    call(
+        rt,
+        &mut c,
+        threads::ke_set_base_priority_thread,
+        &[0x5_0000, 2],
+    );
+    assert_eq!(
+        call(
+            rt,
+            &mut c,
+            threads::ke_query_base_priority_thread,
+            &[0x5_0000]
+        ),
+        0,
+        "normal priority"
+    );
+    assert_eq!(call(rt, &mut c, threads::nt_yield_execution, &[]), 0);
+}
+
+/// NtYieldExecution shares the zero-delay backoff: once a thread has yielded
+/// 64 times back to back, each further yield sleeps 200 us, so a guest
+/// spin-wait does not burn a whole host core.
+#[test]
+fn polled_yield_backs_off() {
+    const YIELDS_BEFORE_SLEEP: u32 = 64;
+    const SLEEP: std::time::Duration = std::time::Duration::from_micros(200);
+    // Ten sleeps take 2 ms, the gap that restarts the count, so a host stall
+    // that restarts it still makes the loop at least that long.
+    const SLEEPS: u32 = 10;
+    let e = env();
+    let rt = &e.rt;
+    let mut c = ctx(0x5_8000);
+    let start = std::time::Instant::now();
+    for _ in 0..YIELDS_BEFORE_SLEEP + SLEEPS {
+        assert_eq!(call(rt, &mut c, threads::nt_yield_execution, &[]), 0);
+    }
+    assert!(start.elapsed() >= SLEEP * SLEEPS, "{:?}", start.elapsed());
+}
+
+/// Guest routine used by the DPC test: records its four arguments, its
+/// control region (r13) and the word its first system argument points at.
+const DPC_ENTRY: u32 = 0x8200_0200;
+const DPC_SEEN: u32 = 0x5_0100;
+fn dpc_entry(rt: &Runtime, c: &mut Context) {
+    for (i, r) in [3, 4, 5, 6, 13].into_iter().enumerate() {
+        rt.mem.write_u32(DPC_SEEN + 4 * i as u32, c.r[r] as u32);
+    }
+    rt.mem
+        .write_u32(DPC_SEEN + 0x14, rt.mem.read_u32(c.r[5] as u32));
+}
+
+#[test]
+fn dpc_is_laid_out_and_runs_at_once_with_its_arguments() {
+    let e = env();
+    let rt = &e.rt;
+    let mut c = ctx(0x5_8000);
+    let (dpc, context, pcr) = (0x5_0000u32, 0x1234u32, 0x5_0400u32);
+    c.r[13] = pcr as u64;
+    fill_bytes(rt, dpc, 0x20);
+    fill_bytes(rt, DPC_SEEN, 0x18);
+    call(
+        rt,
+        &mut c,
+        threads::ke_initialize_dpc,
+        &[dpc as u64, DPC_ENTRY as u64, context as u64],
+    );
+    // KDPC: type 19 (16 bits), inserted and target processor bytes, an
+    // empty list entry, the routine, its context, two clear arguments.
+    assert_eq!(rt.mem.read_u16(dpc), 19);
+    assert_eq!((rt.mem.read_u8(dpc + 2), rt.mem.read_u8(dpc + 3)), (0, 0));
+    assert_eq!(rt.mem.read_u64(dpc + 4), 0);
+    let words = |rt: &Runtime, at: u32, n: u32| -> Vec<u32> {
+        (0..n).map(|i| rt.mem.read_u32(at + 4 * i)).collect()
+    };
+    assert_eq!(words(rt, dpc + 0xC, 4), [DPC_ENTRY, context, 0, 0]);
+    assert_eq!(rt.mem.read_u32(dpc + 0x1C), 0xCCCC_CCCC, "past the KDPC");
+    // The new title picks the target processor itself.
+    rt.mem.write_u8(dpc + 3, 2);
+
+    // Argument 1: a physical buffer through its 0xC0000000 view, which the
+    // routine reads as the bytes written through the 0xA0000000 view.
+    let p = call(
+        rt,
+        &mut c,
+        memory::mm_allocate_physical_memory_ex,
+        &[0, 0x1000, 4, 0, 0, 0x1000],
+    ) as u32;
+    rt.mem.write_u32(p, 0x5A5A_1234);
+    let arg1 = (p & 0x1FFF_FFFF) | 0xC000_0000;
+    let r = call(
+        rt,
+        &mut c,
+        threads::ke_insert_queue_dpc,
+        &[dpc as u64, arg1 as u64, 0x77],
+    );
+    assert_eq!(r, 1, "inserted");
+    assert_eq!(
+        words(rt, DPC_SEEN, 6),
+        [dpc, context, arg1, 0x77, pcr, 0x5A5A_1234],
+        "routine(dpc, context, argument 1, argument 2) on the caller's control region"
+    );
+    assert_eq!(words(rt, dpc + 0x14, 2), [arg1, 0x77]);
+    assert_eq!(rt.mem.read_u8(dpc + 3), 2, "target processor kept");
+    call(rt, &mut c, memory::mm_free_physical_memory, &[0, p as u64]);
+}
+
+#[test]
+fn interlocked_lists_pop_and_flush() {
+    let e = env();
+    let rt = &e.rt;
+    let mut c = ctx(0x5_8000);
+    let (head, a, b) = (0x5_0200u32, 0x5_0210u32, 0x5_0220u32);
+    // SLIST_HEADER: first entry, depth, sequence number.
+    let header = |first: u32, depth: u64| (u64::from(first) << 32) | (depth << 16) | 7;
+    // a then b, depth 2.
+    let two = |rt: &Runtime| {
+        rt.mem.write_u32(a, b);
+        rt.mem.write_u32(b, 0);
+        rt.mem.write_u64(head, header(a, 2));
+    };
+    let pop = |c: &mut Context| call(rt, c, objects::interlocked_pop_entry_slist, &[head as u64]);
+    let flush = |c: &mut Context| call(rt, c, objects::interlocked_flush_slist, &[head as u64]);
+    two(rt);
+    assert_eq!(pop(&mut c), a as u64);
+    assert_eq!(rt.mem.read_u64(head), header(b, 1));
+    assert_eq!(pop(&mut c), b as u64);
+    assert_eq!(rt.mem.read_u64(head), header(0, 0));
+    // An empty list gives 0 and stays as it was.
+    assert_eq!(pop(&mut c), 0);
+    assert_eq!(rt.mem.read_u64(head), header(0, 0));
+    assert_eq!(flush(&mut c), 0);
+    assert_eq!(rt.mem.read_u64(head), header(0, 0));
+    // A flush gives the old first entry, still linked to the rest.
+    two(rt);
+    assert_eq!(flush(&mut c), a as u64);
+    assert_eq!(rt.mem.read_u64(head), header(0, 0));
+    assert_eq!(rt.mem.read_u32(a), b);
+}
+
+#[test]
+fn critical_section_with_spin_count_is_a_plain_one() {
+    let e = env();
+    let rt = &e.rt;
+    let mut c = ctx(0x5_8000);
+    let (plain, spun) = (0x5_0500u32, 0x5_0540u32);
+    fill_bytes(rt, plain, 0x1C);
+    fill_bytes(rt, spun, 0x1C);
+    call(
+        rt,
+        &mut c,
+        objects::rtl_initialize_critical_section,
+        &[plain as u64],
+    );
+    let r = call(
+        rt,
+        &mut c,
+        objects::rtl_initialize_critical_section_and_spin_count,
+        &[spun as u64, 4000],
+    );
+    assert_eq!(r, 0, "STATUS_SUCCESS");
+    let mut x = [0u8; 0x1C];
+    let mut y = [0u8; 0x1C];
+    rt.mem.read_bytes(plain, &mut x);
+    rt.mem.read_bytes(spun, &mut y);
+    assert_eq!(x, y);
+}
+
+#[test]
+fn hardware_info_has_six_processors_and_no_flags() {
+    let e = env();
+    let rt = &e.rt;
+    let info = rt.mem.read_u32(HARDWARE_INFO_SLOT);
+    assert_ne!(info, 0);
+    assert_eq!(rt.mem.read_u32(info), 0, "flags (bit 0x10 included) clear");
+    assert_eq!(rt.mem.read_u8(info + 4), 6, "processors");
+    let mut rest = [0xFFu8; 11];
+    rt.mem.read_bytes(info + 5, &mut rest);
+    assert_eq!(rest, [0; 11]);
+    // The global system-library device stays a null pointer.
+    let device = rt.mem.read_u32(XAM_DEVICE_SLOT);
+    assert_ne!(device, 0);
+    assert_eq!(rt.mem.read_u32(device), 0);
 }

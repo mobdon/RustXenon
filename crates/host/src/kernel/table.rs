@@ -31,6 +31,16 @@ pub const XBOXKRNL: &[(u16, &str, GuestFn)] = &[
     ),
     (25, "ExTerminateThread", threads::ex_terminate_thread),
     (40, "HalReturnToFirmware", rtl::hal_return_to_firmware),
+    (
+        43,
+        "InterlockedFlushSList",
+        objects::interlocked_flush_slist,
+    ),
+    (
+        44,
+        "InterlockedPopEntrySList",
+        objects::interlocked_pop_entry_slist,
+    ),
     (52, "IoCheckShareAccess", files::io_check_share_access),
     (53, "IoCompleteRequest", files::io_complete_request),
     (55, "IoCreateDevice", files::io_create_device),
@@ -72,15 +82,22 @@ pub const XBOXKRNL: &[(u16, &str, GuestFn)] = &[
     ),
     (107, "KeLockL2", objects::ke_lock_l2),
     (108, "KeUnlockL2", objects::ke_unlock_l2),
+    (111, "KeInitializeDpc", threads::ke_initialize_dpc),
     (
         116,
         "KeInitializeSemaphore",
         objects::ke_initialize_semaphore,
     ),
+    (123, "KeInsertQueueDpc", threads::ke_insert_queue_dpc),
     (
         125,
         "KeLeaveCriticalRegion",
         objects::ke_leave_critical_region,
+    ),
+    (
+        129,
+        "KeQueryBasePriorityThread",
+        threads::ke_query_base_priority_thread,
     ),
     (
         131,
@@ -106,6 +123,11 @@ pub const XBOXKRNL: &[(u16, &str, GuestFn)] = &[
         153,
         "KeSetBasePriorityThread",
         threads::ke_set_base_priority_thread,
+    ),
+    (
+        154,
+        "KeSetCurrentProcessType",
+        threads::ke_set_current_process_type,
     ),
     (
         156,
@@ -210,6 +232,7 @@ pub const XBOXKRNL: &[(u16, &str, GuestFn)] = &[
     ),
     (255, "NtWriteFile", files::nt_write_file),
     (256, "NtWriteFileGather", files::nt_write_file_gather),
+    (257, "NtYieldExecution", threads::nt_yield_execution),
     (259, "ObCreateSymbolicLink", files::ob_create_symbolic_link),
     (260, "ObDeleteSymbolicLink", files::ob_delete_symbolic_link),
     (261, "ObDereferenceObject", objects::ob_dereference_object),
@@ -241,6 +264,11 @@ pub const XBOXKRNL: &[(u16, &str, GuestFn)] = &[
         302,
         "RtlInitializeCriticalSection",
         objects::rtl_initialize_critical_section,
+    ),
+    (
+        303,
+        "RtlInitializeCriticalSectionAndSpinCount",
+        objects::rtl_initialize_critical_section_and_spin_count,
     ),
     (
         304,
@@ -299,6 +327,8 @@ pub const XBOXKRNL: &[(u16, &str, GuestFn)] = &[
         "XexGetProcedureAddress",
         rtl::xex_get_procedure_address,
     ),
+    (409, "XexLoadImage", rtl::xex_load_image),
+    (417, "XexUnloadImage", rtl::xex_unload_image),
     (421, "__C_specific_handler", rtl::c_specific_handler),
     (
         433,

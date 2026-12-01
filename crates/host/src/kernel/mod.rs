@@ -17,8 +17,10 @@
 //! | `0x82000000..` | the executable image |
 //! | `0xA0000000..0xC0000000` | physical memory, 4 KB granularity |
 //!
-//! Physical memory is not mirrored at `0xC0000000` and `0xE0000000`; every
-//! physical allocation is handed out in the `0xA0000000` view.
+//! Every physical allocation is handed out in the `0xA0000000` view. Guest
+//! memory folds the console's other views of it, `0xC0000000` and
+//! `0xE0000000` (offset by 4 KB), onto that one, so an address a title
+//! translates to another view reaches the same bytes.
 
 pub mod audio;
 pub mod files;
@@ -60,6 +62,7 @@ pub const STATUS_OBJECT_NAME_COLLISION: u32 = 0xC000_0035;
 pub const STATUS_OBJECT_PATH_NOT_FOUND: u32 = 0xC000_003A;
 pub const STATUS_MUTANT_NOT_OWNED: u32 = 0xC000_0046;
 pub const STATUS_SEMAPHORE_LIMIT_EXCEEDED: u32 = 0xC000_0047;
+pub const STATUS_NOT_FOUND: u32 = 0xC000_0225;
 
 pub const ERROR_SUCCESS: u32 = 0;
 pub const ERROR_FILE_NOT_FOUND: u32 = 2;
@@ -304,6 +307,13 @@ const POOL: (u32, u32) = (0x0010_0000, 0x3F00_0000);
 const VIRT: (u32, u32) = (0x4000_0000, 0x7F00_0000);
 const PHYS: (u32, u32) = (0xA000_0000, 0xC000_0000);
 
+/// XboxHardwareInfo: 32-bit flags at +0, the processor count (a byte) at
+/// +4, then reserved and boot loader fields.
+const HARDWARE_INFO_SIZE: u32 = 0x10;
+const HARDWARE_INFO_PROCESSORS: u32 = 4;
+/// Hardware threads: three cores of two threads each.
+const HARDWARE_THREADS: u8 = 6;
+
 /// The function every unknown import gets: stops with its name.
 fn missing(_: &Runtime, _: &mut Context) {
     let at = crate::last_call();
@@ -369,6 +379,14 @@ pub fn install(rt: &mut Runtime, s: &Setup) {
     // Imported variables: the slot receives the variable's guest address.
     for (&ord, &slot) in &vars {
         let a = match ord {
+            // XboxHardwareInfo: no flags (the new title reads only bit
+            // 0x10, which must stay clear) and six processors.
+            342 => {
+                let a = alloc(HARDWARE_INFO_SIZE);
+                rt.mem
+                    .write_u8(a + HARDWARE_INFO_PROCESSORS, HARDWARE_THREADS);
+                a
+            }
             // XboxKrnlVersion: 2.0.17559.0
             344 => {
                 let a = alloc(8);
