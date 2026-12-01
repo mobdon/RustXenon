@@ -1,9 +1,11 @@
 
 // EDRAM ownership transfers between k_8_8_8_8 colour, kD24S8 and kD24FS8
-// targets, and between k_2_10_10_10 and its 7e3 form, on the same EDRAM
-// tiles (Xenia render_target_cache.cc, transfer
+// targets, between k_2_10_10_10 and its 7e3 form, and from a k_16_16 or
+// k_16_16_16_16 target to its own format at another pitch or sample count,
+// on the same EDRAM tiles (Xenia render_target_cache.cc, transfer
 // shaders of d3d12/vulkan_render_target_cache.cc): the other target's
-// pixels are drawn as the 32-bit EDRAM word with a fullscreen triangle.
+// pixels are drawn as the 32-bit EDRAM word (the fixed-point texel as it
+// is) with a fullscreen triangle.
 // Appended to resolve.wgsl, whose `src`, `depth_src`, `stencil_src`, `p`
 // and `depth_word` it uses. Entry points are `<source>_to_<destination>`.
 //
@@ -52,9 +54,12 @@ fn src_at(pos: vec4<f32>, swap: bool) -> vec2<u32> {
 }
 
 // Colour word layout of the source and the destination: 0 k_8_8_8_8,
-// 1 k_2_10_10_10 (Rgb10a2Unorm), 2 k_2_10_10_10_FLOAT (7e3, hosted as half).
+// 1 k_2_10_10_10 (Rgb10a2Unorm), 2 k_2_10_10_10_FLOAT (7e3, hosted as half),
+// 3 k_16_16 or k_16_16_16_16 to its own format (snorm16; a 64-bit texel is
+// no one word, so `color_to_color` copies it).
 override src_word: u32 = 0u;
 override dst_word: u32 = 0u;
+const SAME_FIXED16: u32 = 3u;
 
 // The colour texel as its EDRAM word: red in the low bits.
 fn color_word(pos: vec4<f32>, swap: bool) -> u32 {
@@ -160,6 +165,9 @@ fn depth_stencil_to_stencil(@builtin(position) pos: vec4<f32>) {
 
 @fragment
 fn color_to_color(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    if src_word == SAME_FIXED16 {
+        return textureLoad(src, src_at(pos, false), 0);
+    }
     return word_color(color_word(pos, false));
 }
 
