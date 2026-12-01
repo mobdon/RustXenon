@@ -353,11 +353,68 @@ const HARDWARE_INFO_PROCESSORS: u32 = 4;
 /// Hardware threads: three cores of two threads each.
 const HARDWARE_THREADS: u8 = 6;
 
+/// Bytes of the zeroed block an imported kernel variable the host does not
+/// know points at.
+const UNKNOWN_VARIABLE_SIZE: u32 = 0x100;
+
 /// The function every unknown import gets: stops with its name.
 fn missing(_: &Runtime, _: &mut Context) {
     let at = crate::last_call();
     let name = k().calls.get(&at).map(|x| x.0.clone()).unwrap_or_default();
     panic!("unimplemented import {name} (thunk {at:#010x})");
+}
+
+/// The name of import `ordinal` of `library`, and the host function a
+/// thunk for it gets (`None`: the host has none). An import the tables do
+/// not name is `library#ordinal`, with the library's own name when it is
+/// neither the kernel nor the system library.
+fn import_entry(library: &str, ordinal: u16) -> (String, Option<GuestFn>) {
+    let (tab, short) = match library {
+        "xboxkrnl.exe" => (table::XBOXKRNL, "xboxkrnl"),
+        "xam.xex" => (table::XAM, "xam"),
+        _ => (&[][..], library),
+    };
+    match tab.iter().find(|e| e.0 == ordinal) {
+        Some(e) => (e.1.to_string(), Some(e.2)),
+        None => (format!("{short}#{ordinal}"), None),
+    }
+}
+
+/// Imports the host only stands in for, logged once at start-up: a run
+/// that trips over one then names its cause in the first log.
+#[derive(Default)]
+struct StandIns {
+    /// Functions with no host function: they stop when called.
+    missing: Vec<String>,
+    /// Kernel variables the host does not know: a zeroed block.
+    zeroed: Vec<String>,
+    /// Variables of other libraries: their slots keep what the loader
+    /// left there.
+    unwritten: Vec<String>,
+}
+
+impl StandIns {
+    /// One line per kind of stand-in that any import got, names sorted.
+    fn lines(self) -> Vec<String> {
+        [
+            (
+                "imports with no host function (each stops the run when called)",
+                self.missing,
+            ),
+            ("kernel variables given a zeroed block", self.zeroed),
+            (
+                "variables of other libraries left unwritten",
+                self.unwritten,
+            ),
+        ]
+        .into_iter()
+        .filter(|(_, names)| !names.is_empty())
+        .map(|(what, mut names)| {
+            names.sort();
+            format!("[kernel] {what}: {}", names.join(", "))
+        })
+        .collect()
+    }
 }
 
 /// Writes the kernel's guest structures and puts host functions on every
@@ -400,19 +457,19 @@ pub fn install(rt: &mut Runtime, s: &Setup) {
     let mut calls = HashMap::new();
     let mut vars = HashMap::new();
     let mut tsb = 0;
+    let mut stand_ins = StandIns::default();
     for i in &s.image.imports {
-        let (tab, short) = match i.library.as_str() {
-            "xboxkrnl.exe" => (table::XBOXKRNL, "xboxkrnl"),
-            "xam.xex" => (table::XAM, "xam"),
-            _ => (&[][..], "?"),
-        };
-        let found = tab.iter().find(|e| e.0 == i.ordinal);
-        let name = found.map_or(format!("{short}#{}", i.ordinal), |e| e.1.to_string());
+        let (name, host) = import_entry(&i.library, i.ordinal);
         if i.thunk {
-            rt.set_override(i.address, found.map_or(missing as GuestFn, |e| e.2));
+            if host.is_none() {
+                stand_ins.missing.push(name.clone());
+            }
+            rt.set_override(i.address, host.unwrap_or(missing));
             calls.insert(i.address, (name, AtomicU64::new(0)));
         } else if i.library == "xboxkrnl.exe" {
             vars.insert(i.ordinal, i.address);
+        } else {
+            stand_ins.unwritten.push(name);
         }
     }
     // Imported variables: the slot receives the variable's guest address.
@@ -459,9 +516,15 @@ pub fn install(rt: &mut Runtime, s: &Setup) {
             }
             // Object types, monitor data, the global device pointer, the
             // calibration lock: zeroed blocks.
-            _ => alloc(0x100),
+            _ => {
+                stand_ins.zeroed.push(import_entry("xboxkrnl.exe", ord).0);
+                alloc(UNKNOWN_VARIABLE_SIZE)
+            }
         };
         rt.mem.write_u32(slot, a);
+    }
+    for line in stand_ins.lines() {
+        crate::log(&line);
     }
     rtl::install_game_log(rt, s.image);
     let thunks: Vec<u32> = calls.keys().copied().collect();
@@ -555,6 +618,37 @@ pub fn call_report() -> Vec<(String, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A known import gets its host function; an unknown one none, and a
+    /// library other than the kernel and the system library keeps its name.
+    #[test]
+    fn unknown_imports_are_named_by_their_library() {
+        let (name, host) = import_entry("xboxkrnl.exe", 3);
+        assert_eq!((name.as_str(), host.is_some()), ("DbgPrint", true));
+        let (name, host) = import_entry("xboxkrnl.exe", u16::MAX);
+        assert_eq!((name.as_str(), host.is_none()), ("xboxkrnl#65535", true));
+        let (name, host) = import_entry("other.xex", 3);
+        assert_eq!((name.as_str(), host.is_none()), ("other.xex#3", true));
+    }
+
+    /// Each kind of stand-in is one line, names sorted; none when every
+    /// import is covered.
+    #[test]
+    fn stand_ins_are_one_line_per_kind() {
+        assert!(StandIns::default().lines().is_empty());
+        let s = StandIns {
+            missing: vec!["xam#9".into(), "other.xex#3".into()],
+            zeroed: vec!["xboxkrnl#447".into()],
+            unwritten: vec![],
+        };
+        assert_eq!(
+            s.lines(),
+            [
+                "[kernel] imports with no host function (each stops the run when called): other.xex#3, xam#9",
+                "[kernel] kernel variables given a zeroed block: xboxkrnl#447",
+            ]
+        );
+    }
 
     /// A held lock is given up after the wait; a poisoned one is still read.
     #[test]
