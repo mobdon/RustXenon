@@ -823,10 +823,38 @@ pub fn rtl_raise_exception(rt: &Runtime, c: &mut Context) {
         ));
         return;
     }
+    let what = match code {
+        STATUS_NO_MEMORY => " (out of memory)".to_string(),
+        // Parameters: magic, the thrown object, its ThrowInfo.
+        CPP_EXCEPTION => format!(
+            " (C++ throw of {})",
+            thrown_type(rt, rt.mem.read_u32(r + 0x1C))
+        ),
+        _ => String::new(),
+    };
     panic!(
-        "guest raised exception {code:#010x} at {:#010x}",
+        "guest raised exception {code:#010x}{what} at {:#010x}",
         rt.mem.read_u32(r + 12)
     );
+}
+
+const STATUS_NO_MEMORY: u32 = 0xC000_0017;
+/// The compiler's C++ throw ("msc" in its low bytes).
+const CPP_EXCEPTION: u32 = 0xE06D_7363;
+
+/// The type name of a C++ throw (`.?AV<class>@@`) from its ThrowInfo: the
+/// first catchable type's descriptor. Every pointer is the title's data, so
+/// each read is checked first.
+fn thrown_type(rt: &Runtime, throw_info: u32) -> String {
+    let read = |a: u32| rt.mem.readable(a, 4).then(|| rt.mem.read_u32(a));
+    let name = read(throw_info.wrapping_add(0xC)) // the catchable type array
+        .and_then(|types| read(types.wrapping_add(4))) // its first catchable type
+        .and_then(|first| read(first.wrapping_add(4))) // that type's descriptor
+        .map(|d| d.wrapping_add(8))
+        .filter(|&n| rt.mem.readable(n, 64))
+        .map(|n| cstr(rt, n));
+    name.filter(|n| n.starts_with(".?A"))
+        .unwrap_or_else(|| "an unknown type".into())
 }
 pub fn rtl_unwind(_: &Runtime, _: &mut Context) {
     panic!("structured exception unwinding is not supported yet");
@@ -849,6 +877,22 @@ pub fn rtl_capture_context(rt: &Runtime, c: &mut Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ThrowInfo -> catchable type array -> first catchable type -> type
+    /// descriptor, whose name starts 8 bytes in; anything else is unknown.
+    #[test]
+    fn names_the_type_of_a_cpp_throw() {
+        let rt = Runtime::new(xenon_rt::GuestMemory::new(1 << 16));
+        let (info, types, first, desc) = (0x100, 0x200, 0x300, 0x400);
+        rt.mem.write_u32(info + 0xC, types);
+        rt.mem.write_u32(types, 1);
+        rt.mem.write_u32(types + 4, first);
+        rt.mem.write_u32(first + 4, desc);
+        rt.mem.write_bytes(desc + 8, b".?AVout_of_range@std@@\0");
+        assert_eq!(thrown_type(&rt, info), ".?AVout_of_range@std@@");
+        rt.mem.write_bytes(desc + 8, b"garbage\0");
+        assert_eq!(thrown_type(&rt, info), "an unknown type");
+    }
 
     #[test]
     fn calendar_round_trip() {

@@ -188,6 +188,13 @@ impl GuestMemory {
         self.len == 0
     }
 
+    /// Whether `n` bytes at `addr` can be read without stopping: inside
+    /// this memory and, when it is guarded, committed. For reports that
+    /// read guest data they cannot trust.
+    pub fn readable(&self, addr: u32, n: u32) -> bool {
+        alias(addr) as u64 + n as u64 <= self.len as u64 && crate::guard::readable(addr, n)
+    }
+
     /// Host pointer for `n` bytes at `addr`; stops with the address when the
     /// range is outside guest memory (one compare, and it keeps the pointer
     /// math sound).
@@ -515,6 +522,17 @@ mod simd {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A report's read of untrusted guest data says no past the end of a
+    /// small memory instead of letting the read stop the thread.
+    #[test]
+    fn readable_stops_at_the_end_of_memory() {
+        let m = GuestMemory::new(0x1000);
+        assert!(m.readable(0xFFC, 4));
+        assert!(!m.readable(0xFFD, 4));
+        assert!(!m.readable(0x8200_0000, 4));
+        assert!(!m.readable(u32::MAX, 4));
+    }
 
     /// Aligned vectors (the SIMD path on x86 with SSSE3) keep guest byte
     /// order, round-trip, and see writes through the 0xC0000000 view.

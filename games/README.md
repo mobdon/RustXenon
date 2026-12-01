@@ -103,6 +103,24 @@ f14–f31 at 0x00, r1 at 0x90, r13–r31 at 0x98, CR at 0x130, LR at 0x134, a
 type word at 0x138 that must be 0, and v64–v127 at 0x140, 0x540 bytes in
 all. A library with another layout stops at its first setjmp.
 
+### Error reports
+
+Two optional roles log a title's own error text before it runs, so a run
+that stops at a debug break says why:
+
+```toml
+[hooks]
+# A library's assert and error report: (object, type, id, message, source
+# file, line). Logged as [game error], then runs as before.
+error_report = 0x82000a00
+# The script machine's runtime error: (state, printf-style message, ...).
+# Logged as [script error], then runs as before.
+script_error = 0x82000b00
+```
+
+Each is wrapped at run time. Like every hook address it is also a function
+start, so run `xenon-recomp build` again after adding one.
+
 ### Finding a game's distance blur
 
 Without a `[[draw.no_distance_blur]]` entry the launcher's "Distance blur"
