@@ -808,3 +808,19 @@ pub const XAM: &[(u16, &str, GuestFn)] = &[
         traced!(http::xamp_x_auth_is_local_socket_allowed),
     ),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Imports are looked up by ordinal: one entry each, in order, so a
+    /// second entry for an ordinal cannot hide behind the first.
+    #[test]
+    fn tables_are_in_ordinal_order_without_repeats() {
+        for table in [XBOXKRNL, XAM] {
+            for pair in table.windows(2) {
+                assert!(pair[0].0 < pair[1].0, "{} then {}", pair[0].1, pair[1].1);
+            }
+        }
+    }
+}
