@@ -8677,6 +8677,17 @@ impl Drawer {
             self.timings.draws_waiting += 1;
             return Ok(false);
         };
+        // The shortcuts of `indices::topology` and the vertex translator,
+        // named when a title takes them, so a wrong picture says why.
+        if topology == wgpu::PrimitiveTopology::PointList {
+            report.warn("point lists drawn as 1-pixel points (PA_SU_POINT_SIZE ignored)");
+        }
+        if vs_t.info.point_size_export_ignored {
+            report.warn("vertex shader point size / edge flag / kill-vertex export dropped");
+        }
+        if !vs_t.info.writes_position {
+            report.warn("vertex shader without a position export: its draws stay at position 0 and show nothing");
+        }
         let surface = self.regs.get(regs::RB_SURFACE_INFO);
         // shortcut: MSAA targets are drawn with one sample per pixel (the
         // resolve then copies that sample); add samples if edges matter.
@@ -9711,6 +9722,7 @@ impl Drawer {
             report.warn("resolve rectangle taken from the window scissor (vertex fetch 0 is not a 6-dword rectangle)");
         }
         if rect.is_empty() {
+            report.warn("resolve with an empty rectangle skipped (no copy, no clears)");
             return Ok(false);
         }
         let copied = match r.copy_command {
@@ -9854,6 +9866,7 @@ impl Drawer {
             ..rect
         };
         if rect.is_empty() {
+            report.warn("resolve copy skipped: its rectangle starts at or past the destination pitch or the target width");
             return Ok(());
         }
         // The CPU path below stays for a destination resolve.wgsl does not
