@@ -474,14 +474,18 @@ pub fn rtl_fill_memory_ulong(rt: &Runtime, c: &mut Context) {
 
 /// NT status to Win32 error, for the codes titles test.
 pub fn rtl_nt_status_to_dos_error(rt: &Runtime, c: &mut Context) {
-    let s = arg(rt, c, 0);
-    let e = match s {
+    ret(c, dos_error(arg(rt, c, 0)));
+}
+
+/// The Win32 error for an NT status, as the console's kernel maps it.
+pub fn dos_error(s: u32) -> u32 {
+    match s {
         0 => 0,
         STATUS_TIMEOUT => 1460,
         STATUS_PENDING => 997,
         STATUS_NO_MORE_FILES => 18,
-        STATUS_INVALID_HANDLE => 6,
-        STATUS_INVALID_PARAMETER => 87,
+        STATUS_INVALID_HANDLE => ERROR_INVALID_HANDLE,
+        STATUS_INVALID_PARAMETER => ERROR_INVALID_PARAMETER,
         STATUS_NO_SUCH_FILE | STATUS_OBJECT_NAME_NOT_FOUND => 2,
         STATUS_OBJECT_PATH_NOT_FOUND => 3,
         STATUS_END_OF_FILE => 38,
@@ -491,8 +495,7 @@ pub fn rtl_nt_status_to_dos_error(rt: &Runtime, c: &mut Context) {
         STATUS_NOT_IMPLEMENTED => 1,
         _ if s & 0xFFFF_0000 == 0x8007_0000 => s & 0xFFFF,
         _ => 317,
-    };
-    ret(c, e);
+    }
 }
 
 // ---- time fields -------------------------------------------------------------
