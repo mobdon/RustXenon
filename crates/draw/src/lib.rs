@@ -8795,12 +8795,17 @@ impl Drawer {
                 report.warn("blending into a 16-bit snorm render target drawn without blending");
                 blends[rt] = None;
             }
+            if color[rt].is_some_and(|k| k.format.is_snorm16())
+                && formats::fixed16_output_scale(blends[rt]).is_none()
+            {
+                report.warn("16-bit fixed-point blend of texel factors drawn on values / 32");
+            }
         }
         let outputs: [Option<(u32, u32, i8, u32)>; 4] = std::array::from_fn(|rt| {
             let k = color[rt]?;
             // RB_COLOR_INFO bits 20..25: signed colour exponent bias.
             let bias = ((self.regs.get(regs::RB_COLOR_INFO_RT[rt]) << 6) as i32 >> 26) as i8;
-            let clamp = formats::output_clamp(k.format, blends[rt].is_some());
+            let clamp = formats::output_clamp(k.format, blends[rt]);
             if bias == 0 && clamp.is_none() {
                 return None;
             }
