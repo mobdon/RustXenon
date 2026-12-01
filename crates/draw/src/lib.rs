@@ -3015,6 +3015,28 @@ const INDEX_MEMO_BYTES: usize = 32 << 20;
 /// ranges are staged apart, so the gap between them is not uploaded.
 const WINDOW_GAP: u64 = 4096;
 
+/// Longest span a draw that may read past a buffer stages as one part. A
+/// title can pair a small vertex buffer with a table hundreds of MB away
+/// read at unknown indices; one part over both copied ~190 MB per draw.
+/// Beyond this the ranges are staged apart: a read past such a buffer then
+/// finds the next part's words instead of the guest's.
+const ONE_SPAN_MAX: u64 = 8 << 20;
+
+/// The gap below which a draw's vertex ranges (`[lo, hi)`, sorted) share a
+/// part: all of them when some fetch may read past its buffer (`clipped`),
+/// unless that one span would be longer than [`ONE_SPAN_MAX`].
+fn part_gap(clipped: bool, ranges: &[(u64, u64, u32)]) -> u64 {
+    let span = match (ranges.first(), ranges.iter().map(|r| r.1).max()) {
+        (Some(first), Some(hi)) => hi.saturating_sub(first.0),
+        _ => 0,
+    };
+    if clipped && span <= ONE_SPAN_MAX {
+        u64::MAX
+    } else {
+        WINDOW_GAP
+    }
+}
+
 /// A [`Drawer::texture_memo`] entry.
 struct TextureMemo {
     view: wgpu::TextureView,
@@ -7490,8 +7512,9 @@ impl Drawer {
         let mut parts = std::mem::take(parts);
         parts.clear();
         // A read past its constant's buffer must find the guest's word or 0,
-        // not another part's, so such a draw stages one span with no rebase.
-        let gap = if clipped { u64::MAX } else { WINDOW_GAP };
+        // not another part's, so such a draw stages one span with no rebase
+        // (when that span is not huge, see [`ONE_SPAN_MAX`]).
+        let gap = part_gap(clipped, ranges);
         for &(lo, hi, k) in ranges.iter() {
             match parts.last_mut() {
                 Some(p) if lo <= p.1.saturating_add(gap) => p.1 = p.1.max(hi),
@@ -12953,6 +12976,21 @@ fn vs_main(@builtin(vertex_index) host_index: u32, @builtin(instance_index) xe_i
         // Entirely past the buffer: nothing, and clipped.
         let (lo, hi, clipped) = fetch_range(a, 16, 2, &[r(4, true, 0, 1)], Some((20, 30)));
         assert_eq!((lo == hi, clipped), (true, true));
+    }
+
+    /// A draw that may read past a buffer stages one span, unless that
+    /// span would be huge (a buffer far from the others).
+    #[test]
+    fn part_gap_merges_clipped_draws_unless_the_span_is_huge() {
+        let near = [(0x1000, 0x2000, 0), (0x9000, 0xA000, 1)];
+        assert_eq!(part_gap(false, &near), WINDOW_GAP);
+        assert_eq!(part_gap(true, &near), u64::MAX);
+        let far = [
+            (0x0F4A_C500, 0x0F4B_8E6C, 95),
+            (0x1AF7_0000, 0x1AFF_0000, 91),
+        ];
+        assert_eq!(part_gap(true, &far), WINDOW_GAP);
+        assert_eq!(part_gap(true, &[]), u64::MAX);
     }
 
     /// Every destination the drawer writes resolves on the GPU, with the
