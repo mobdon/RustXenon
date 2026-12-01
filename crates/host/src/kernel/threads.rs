@@ -1,5 +1,6 @@
 //! Guest threads: creation (stack, processor control region, thread object,
-//! thread-local storage), termination, priorities and dynamic TLS slots.
+//! thread-local storage), termination, priorities, dynamic TLS slots and
+//! deferred procedure calls.
 //!
 //! r13 holds the thread's processor control region (PCR): +0 its
 //! thread-local data, +0x30 itself, +0x70/+0x74 the stack bounds, +0x100 the
@@ -283,6 +284,64 @@ pub fn ke_set_current_process_type(_: &Runtime, _: &mut Context) {}
 pub fn nt_yield_execution(_: &Runtime, c: &mut Context) {
     std::thread::yield_now();
     ret(c, STATUS_SUCCESS);
+}
+
+// ---- deferred procedure calls ----------------------------------------------
+
+/// KDPC fields: the object type (16 bits), the inserted and target
+/// processor numbers (a byte each), a list entry, then the routine, its
+/// context and the two system arguments.
+const DPC_OBJECT: u16 = 19;
+const DPC_INSERTED_NUMBER: u32 = 0x2;
+const DPC_TARGET_NUMBER: u32 = 0x3;
+const DPC_LIST_ENTRY: u32 = 0x4;
+const LIST_ENTRY_SIZE: u32 = 8;
+const DPC_ROUTINE: u32 = 0xC;
+const DPC_CONTEXT: u32 = 0x10;
+const DPC_ARGUMENT1: u32 = 0x14;
+const DPC_ARGUMENT2: u32 = 0x18;
+
+/// (dpc, routine, context)
+pub fn ke_initialize_dpc(rt: &Runtime, c: &mut Context) {
+    let (dpc, routine, context) = (arg(rt, c, 0), arg(rt, c, 1), arg(rt, c, 2));
+    rt.mem.write_u16(dpc, DPC_OBJECT);
+    rt.mem.write_u8(dpc + DPC_INSERTED_NUMBER, 0);
+    rt.mem.write_u8(dpc + DPC_TARGET_NUMBER, 0);
+    fill(rt, dpc + DPC_LIST_ENTRY, LIST_ENTRY_SIZE, 0);
+    rt.mem.write_u32(dpc + DPC_ROUTINE, routine);
+    rt.mem.write_u32(dpc + DPC_CONTEXT, context);
+    rt.mem.write_u32(dpc + DPC_ARGUMENT1, 0);
+    rt.mem.write_u32(dpc + DPC_ARGUMENT2, 0);
+}
+
+/// (dpc, argument 1, argument 2) -> inserted: runs
+/// routine(dpc, context, argument 1, argument 2) before returning, on the
+/// calling thread's stack and control region, and answers 1.
+///
+/// The console runs the routine later, at dispatch level on the target
+/// processor. Running it at once is as good for a routine that only
+/// records its argument and sets an event, which is all the new title's
+/// routine does. shortcut: a routine that takes a lock its inserter holds
+/// would deadlock, and one that must run after the inserter returns would
+/// run too early; queue DPCs to a host thread per processor when a title
+/// needs that.
+///
+/// Argument 1 may be an address in the `0xC0000000` view of physical
+/// memory, which a worker thread reads later. Guest memory folds that view
+/// (and `0xE0000000`) onto `0xA0000000`, so it is passed on unchanged.
+pub fn ke_insert_queue_dpc(rt: &Runtime, c: &mut Context) {
+    let (dpc, arg1, arg2) = (arg(rt, c, 0), arg(rt, c, 1), arg(rt, c, 2));
+    let routine = rt.mem.read_u32(dpc + DPC_ROUTINE);
+    assert!(routine != 0, "DPC {dpc:#010x} inserted without a routine");
+    rt.mem.write_u32(dpc + DPC_ARGUMENT1, arg1);
+    rt.mem.write_u32(dpc + DPC_ARGUMENT2, arg2);
+    let mut own = c.clone();
+    own.r[3] = dpc as u64;
+    own.r[4] = rt.mem.read_u32(dpc + DPC_CONTEXT) as u64;
+    own.r[5] = arg1 as u64;
+    own.r[6] = arg2 as u64;
+    rt.call(&mut own, routine);
+    ret(c, 1);
 }
 
 /// Converts a kernel timeout (100 ns units; negative is relative, positive

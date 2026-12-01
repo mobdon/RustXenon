@@ -106,6 +106,7 @@ fn shared_env() -> &'static Env {
         });
         rt.set_override(THREAD_ENTRY, thread_entry);
         rt.set_override(QUICK_ENTRY, quick_entry);
+        rt.set_override(DPC_ENTRY, dpc_entry);
         kernel::install(
             &mut rt,
             &Setup {
@@ -1519,4 +1520,71 @@ fn process_type_and_priority_stay_fixed() {
         "normal priority"
     );
     assert_eq!(call(rt, &mut c, threads::nt_yield_execution, &[]), 0);
+}
+
+/// Guest routine used by the DPC test: records its four arguments, its
+/// control region (r13) and the word its first system argument points at.
+const DPC_ENTRY: u32 = 0x8200_0200;
+const DPC_SEEN: u32 = 0x5_0100;
+fn dpc_entry(rt: &Runtime, c: &mut Context) {
+    for (i, r) in [3, 4, 5, 6, 13].into_iter().enumerate() {
+        rt.mem.write_u32(DPC_SEEN + 4 * i as u32, c.r[r] as u32);
+    }
+    rt.mem
+        .write_u32(DPC_SEEN + 0x14, rt.mem.read_u32(c.r[5] as u32));
+}
+
+#[test]
+fn dpc_is_laid_out_and_runs_at_once_with_its_arguments() {
+    let e = env();
+    let rt = &e.rt;
+    let mut c = ctx(0x5_8000);
+    let (dpc, context, pcr) = (0x5_0000u32, 0x1234u32, 0x5_0400u32);
+    c.r[13] = pcr as u64;
+    fill_bytes(rt, dpc, 0x20);
+    fill_bytes(rt, DPC_SEEN, 0x18);
+    call(
+        rt,
+        &mut c,
+        threads::ke_initialize_dpc,
+        &[dpc as u64, DPC_ENTRY as u64, context as u64],
+    );
+    // KDPC: type 19 (16 bits), inserted and target processor bytes, an
+    // empty list entry, the routine, its context, two clear arguments.
+    assert_eq!(rt.mem.read_u16(dpc), 19);
+    assert_eq!((rt.mem.read_u8(dpc + 2), rt.mem.read_u8(dpc + 3)), (0, 0));
+    assert_eq!(rt.mem.read_u64(dpc + 4), 0);
+    let words = |rt: &Runtime, at: u32, n: u32| -> Vec<u32> {
+        (0..n).map(|i| rt.mem.read_u32(at + 4 * i)).collect()
+    };
+    assert_eq!(words(rt, dpc + 0xC, 4), [DPC_ENTRY, context, 0, 0]);
+    assert_eq!(rt.mem.read_u32(dpc + 0x1C), 0xCCCC_CCCC, "past the KDPC");
+    // The new title picks the target processor itself.
+    rt.mem.write_u8(dpc + 3, 2);
+
+    // Argument 1: a physical buffer through its 0xC0000000 view, which the
+    // routine reads as the bytes written through the 0xA0000000 view.
+    let p = call(
+        rt,
+        &mut c,
+        memory::mm_allocate_physical_memory_ex,
+        &[0, 0x1000, 4, 0, 0, 0x1000],
+    ) as u32;
+    rt.mem.write_u32(p, 0x5A5A_1234);
+    let arg1 = (p & 0x1FFF_FFFF) | 0xC000_0000;
+    let r = call(
+        rt,
+        &mut c,
+        threads::ke_insert_queue_dpc,
+        &[dpc as u64, arg1 as u64, 0x77],
+    );
+    assert_eq!(r, 1, "inserted");
+    assert_eq!(
+        words(rt, DPC_SEEN, 6),
+        [dpc, context, arg1, 0x77, pcr, 0x5A5A_1234],
+        "routine(dpc, context, argument 1, argument 2) on the caller's control region"
+    );
+    assert_eq!(words(rt, dpc + 0x14, 2), [arg1, 0x77]);
+    assert_eq!(rt.mem.read_u8(dpc + 3), 2, "target processor kept");
+    call(rt, &mut c, memory::mm_free_physical_memory, &[0, p as u64]);
 }

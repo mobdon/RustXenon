@@ -17,8 +17,10 @@
 //! | `0x82000000..` | the executable image |
 //! | `0xA0000000..0xC0000000` | physical memory, 4 KB granularity |
 //!
-//! Physical memory is not mirrored at `0xC0000000` and `0xE0000000`; every
-//! physical allocation is handed out in the `0xA0000000` view.
+//! Every physical allocation is handed out in the `0xA0000000` view. Guest
+//! memory folds the console's other views of it, `0xC0000000` and
+//! `0xE0000000` (offset by 4 KB), onto that one, so an address a title
+//! translates to another view reaches the same bytes.
 
 pub mod audio;
 pub mod files;

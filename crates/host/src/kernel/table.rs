@@ -72,11 +72,13 @@ pub const XBOXKRNL: &[(u16, &str, GuestFn)] = &[
     ),
     (107, "KeLockL2", objects::ke_lock_l2),
     (108, "KeUnlockL2", objects::ke_unlock_l2),
+    (111, "KeInitializeDpc", threads::ke_initialize_dpc),
     (
         116,
         "KeInitializeSemaphore",
         objects::ke_initialize_semaphore,
     ),
+    (123, "KeInsertQueueDpc", threads::ke_insert_queue_dpc),
     (
         125,
         "KeLeaveCriticalRegion",
