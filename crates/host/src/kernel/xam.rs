@@ -148,11 +148,17 @@ pub const CONTENT_DATA: u32 = 0x134;
 /// Saved games: the content type a package without a `.meta` file (one
 /// made before they were kept) is listed as.
 const SAVED_GAME: u32 = 1;
+/// The one storage device: the hard disk.
+const HARD_DISK: u32 = 1;
 
+/// The package folder name of content data: its file name, cut to
+/// characters that are safe in one path component. A name of only dots
+/// (`.` or `..`) would name the content folder or the data folder itself,
+/// so it becomes the fallback name too.
 fn content_name(rt: &Runtime, data: u32) -> String {
     let mut name = cstr(rt, data + 0x108);
     name.retain(|ch| ch.is_ascii_alphanumeric() || "._-".contains(ch));
-    if name.is_empty() {
+    if name.chars().all(|ch| ch == '.') {
         name = "content".into();
     }
     name
@@ -171,7 +177,7 @@ fn backup_root() -> PathBuf {
 /// One content record as the guest reads it (on the hard disk, device 1).
 pub fn content_record(ty: u32, display: &str, file: &str) -> Vec<u8> {
     let mut r = vec![0; CONTENT_DATA as usize];
-    r[..4].copy_from_slice(&1u32.to_be_bytes());
+    r[..4].copy_from_slice(&HARD_DISK.to_be_bytes());
     r[4..8].copy_from_slice(&ty.to_be_bytes());
     for (i, ch) in display.encode_utf16().take(127).enumerate() {
         r[8 + 2 * i..10 + 2 * i].copy_from_slice(&ch.to_be_bytes());
@@ -281,6 +287,42 @@ pub fn xam_content_close(rt: &Runtime, c: &mut Context) {
     finish(rt, c, ov, ERROR_SUCCESS);
 }
 
+/// (user, content data, request block): removes the package folder and its
+/// `.meta` file. An open package (a root still linked to it) is refused,
+/// so a save being written is never half deleted.
+pub fn xam_content_delete(rt: &Runtime, c: &mut Context) {
+    let (data, ov) = (arg(rt, c, 1), arg(rt, c, 2));
+    let name = content_name(rt, data);
+    let dir = content_root().join(&name);
+    let open = k().links.lock().unwrap().iter().any(|l| l.1 == dir);
+    let result = if open {
+        ERROR_ACCESS_DENIED
+    } else if !dir.is_dir() {
+        ERROR_FILE_NOT_FOUND
+    } else if let Err(e) = std::fs::remove_dir_all(&dir) {
+        crate::log(&format!("[xam] cannot delete content {name:?}: {e}"));
+        ERROR_ACCESS_DENIED
+    } else {
+        // Without its folder the details are never listed; a stale one is
+        // only clutter, so a failure here does not fail the delete.
+        let _ = std::fs::remove_file(content_root().join(format!("{name}.meta")));
+        ERROR_SUCCESS
+    };
+    crate::log(&format!("[xam] delete content {name:?}: {result}"));
+    finish(rt, c, ov, result);
+}
+
+/// (device, request block): the hard disk is there; no other device is.
+pub fn xam_content_get_device_state(rt: &Runtime, c: &mut Context) {
+    let (id, ov) = (arg(rt, c, 0), arg(rt, c, 1));
+    let result = if id == HARD_DISK {
+        ERROR_SUCCESS
+    } else {
+        ERROR_DEVICE_NOT_CONNECTED
+    };
+    finish(rt, c, ov, result);
+}
+
 /// (user, device, type, flags, records per call, buffer size out, handle
 /// out): the packages of that type on the hard disk (device 0 is any).
 pub fn xam_content_create_enumerator(rt: &Runtime, c: &mut Context) {
@@ -295,7 +337,7 @@ pub fn xam_content_create_enumerator(rt: &Runtime, c: &mut Context) {
     if size != 0 {
         rt.mem.write_u32(size, CONTENT_DATA * per);
     }
-    let items: std::collections::VecDeque<_> = if matches!(dev, 0 | 1) {
+    let items: std::collections::VecDeque<_> = if matches!(dev, 0 | HARD_DISK) {
         content_list(&content_root())
             .into_iter()
             .filter(|x| x.1 == ty)
@@ -315,7 +357,7 @@ pub fn xam_content_create_enumerator(rt: &Runtime, c: &mut Context) {
 
 pub fn xam_content_get_device_data(rt: &Runtime, c: &mut Context) {
     let (id, p) = (arg(rt, c, 0), arg(rt, c, 1));
-    if id != 1 {
+    if id != HARD_DISK {
         return ret(c, ERROR_DEVICE_NOT_CONNECTED);
     }
     fill(rt, p, 0x50, 0);
@@ -364,6 +406,11 @@ pub fn xam_get_system_version(_: &Runtime, c: &mut Context) {
     ret(c, 0x2000_4497);
 }
 
+/// The running title's id, from its executable header.
+pub fn xam_get_current_title_id(_: &Runtime, c: &mut Context) {
+    ret(c, k().title_id);
+}
+
 pub fn xam_alloc(rt: &Runtime, c: &mut Context) {
     let (size, out) = (arg(rt, c, 1), arg(rt, c, 2));
     let a = super::memory::pool_take(rt, c, size, "pool (XamAlloc)");
@@ -382,8 +429,12 @@ pub fn x_get_av_pack(_: &Runtime, c: &mut Context) {
 pub fn x_get_game_region(_: &Runtime, c: &mut Context) {
     ret(c, 0x00FF);
 }
+/// The system language every language query answers: English.
+pub const LANGUAGE: u32 = 1;
+
+/// `XGetLanguage` and `XamGetLanguage`: [`LANGUAGE`].
 pub fn x_get_language(_: &Runtime, c: &mut Context) {
-    ret(c, 1); // English
+    ret(c, LANGUAGE);
 }
 pub fn x_get_video_mode(rt: &Runtime, c: &mut Context) {
     super::video::vd_query_video_mode(rt, c);
@@ -397,6 +448,38 @@ pub fn xam_loader_launch_title(rt: &Runtime, c: &mut Context) {
 }
 pub fn xam_loader_terminate_title(_: &Runtime, _: &mut Context) {
     panic!("guest asked to end the title");
+}
+
+/// (data, size): launch data for the next title. Dropped: launching a title
+/// stops the run ([`xam_loader_launch_title`]), so nothing could read it.
+pub fn xam_loader_set_launch_data(rt: &Runtime, c: &mut Context) {
+    crate::log(&format!(
+        "[xam] launch data of {} bytes dropped: no title is launched after this one",
+        arg(rt, c, 1)
+    ));
+    ret(c, ERROR_SUCCESS);
+}
+
+/// (size out): this title was not launched with data, so "not found" and
+/// a size of 0, as on a console.
+pub fn xam_loader_get_launch_data_size(rt: &Runtime, c: &mut Context) {
+    let out = arg(rt, c, 0);
+    if out == 0 {
+        return ret(c, ERROR_INVALID_PARAMETER);
+    }
+    rt.mem.write_u32(out, 0);
+    ret(c, ERROR_NOT_FOUND);
+}
+
+/// (buffer, size): no launch data, so "not found" and nothing written.
+pub fn xam_loader_get_launch_data(_: &Runtime, c: &mut Context) {
+    ret(c, ERROR_NOT_FOUND);
+}
+
+/// (user out, action out, user id out): false, no custom action was
+/// pressed: the system guide that offers them is never shown.
+pub fn x_custom_get_last_action_press(_: &Runtime, c: &mut Context) {
+    ret(c, 0);
 }
 
 /// Runs the task callback on a new thread with the message as argument.
@@ -561,11 +644,44 @@ pub fn xam_show_message_box_ui_ex(rt: &Runtime, c: &mut Context) {
     }
     finish(rt, c, ov, ERROR_SUCCESS);
 }
-/// Picks the hard disk (device 1).
+/// (user, flags, default text, title, description, result buffer, buffer
+/// characters, request block): the player accepts the default text at
+/// once, so the result is the default text (cut to fit) or empty. Without
+/// a buffer with room for the terminator there is nowhere to answer.
+pub fn xam_show_keyboard_ui(rt: &Runtime, c: &mut Context) {
+    let (default, buf, chars, ov) = (arg(rt, c, 2), arg(rt, c, 5), arg(rt, c, 6), arg(rt, c, 7));
+    if buf == 0 || chars == 0 {
+        return ret(c, ERROR_INVALID_PARAMETER);
+    }
+    let mut n = 0;
+    while default != 0 && n + 1 < chars {
+        let ch = rt.mem.read_u16(default + 2 * n);
+        if ch == 0 {
+            break;
+        }
+        rt.mem.write_u16(buf + 2 * n, ch);
+        n += 1;
+    }
+    rt.mem.write_u16(buf + 2 * n, 0);
+    finish(rt, c, ov, ERROR_SUCCESS);
+}
+/// (user, title): the screen closes at once.
+pub fn xam_show_achievements_ui(rt: &Runtime, c: &mut Context) {
+    let user = arg(rt, c, 0);
+    ret(
+        c,
+        if super::profile::signed_in(user) {
+            ERROR_SUCCESS
+        } else {
+            ERROR_NO_SUCH_USER
+        },
+    );
+}
+/// Picks the hard disk.
 pub fn xam_show_device_selector_ui(rt: &Runtime, c: &mut Context) {
     let (dev, ov) = (arg(rt, c, 4), arg(rt, c, 5));
     if dev != 0 {
-        rt.mem.write_u32(dev, 1);
+        rt.mem.write_u32(dev, HARD_DISK);
     }
     finish(rt, c, ov, ERROR_SUCCESS);
 }
@@ -583,6 +699,15 @@ pub fn xam_voice_submit_packet(_: &Runtime, c: &mut Context) {
 }
 pub fn xam_voice_close(_: &Runtime, c: &mut Context) {
     ret(c, 0);
+}
+/// False: no headset, so voice never runs in this process.
+pub fn xam_voice_is_active_process(_: &Runtime, c: &mut Context) {
+    ret(c, 0);
+}
+/// (port): accepted and ignored. The port is where a companion device
+/// would reach the title over the network, and there is no network.
+pub fn xam_lrc_set_title_port(_: &Runtime, c: &mut Context) {
+    ret(c, ERROR_SUCCESS);
 }
 pub fn xam_session_create_handle(rt: &Runtime, c: &mut Context) {
     let h = k().add_handle(Handle::Other(2));

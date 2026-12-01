@@ -182,6 +182,96 @@ pub fn mm_query_allocation_size(rt: &Runtime, c: &mut Context) {
     ret(c, find_any(arg(rt, c, 0)).map_or(0, |x| x.1));
 }
 
+/// (address, size, protection): ignored, because the host keeps no
+/// protection per page: committed guest memory is always read-write and
+/// `MmQueryAddressProtect` answers read-write, so a page the title makes
+/// read-only stays writable and a later query still agrees with it.
+pub fn mm_set_address_protect(_: &Runtime, _: &mut Context) {}
+
+/// (type, physical address, size, flags): the guest address that shows a
+/// physical range. All physical memory is always visible in the
+/// `0xA0000000` view (an address already in a physical view shows it
+/// as it is), so that is the mapping; nothing past physical memory can be
+/// mapped (device registers sit at fixed addresses), so that gets 0.
+pub fn mm_map_io_space(rt: &Runtime, c: &mut Context) {
+    let (a, size) = (arg(rt, c, 1), arg(rt, c, 2));
+    let physical_bytes = PHYS.1 - PHYS.0;
+    let mapped = if a >= PHYS.0 {
+        a
+    } else if a.checked_add(size).is_some_and(|end| end <= physical_bytes) {
+        PHYS.0 | a
+    } else {
+        crate::log(&format!(
+            "[kernel] mapping of {size:#x} bytes at physical {a:#010x} refused: not physical memory"
+        ));
+        0
+    };
+    ret(c, mapped);
+}
+
+/// Bytes of the statistics record: its size word, total physical pages,
+/// kernel pages, the title's and the system's usage (11 words each), the
+/// highest physical page.
+pub const STATISTICS_BYTES: u32 = 104;
+
+fn pages(bytes: u64) -> u32 {
+    bytes.div_ceil(PAGE.into()) as u32
+}
+
+/// (statistics out): memory use in the console's layout, from the host's
+/// heaps. The record's size word must be set first. The title's physical
+/// memory, pool and image count against the console's physical memory, so
+/// a title that sizes its caches from what is left sees close to a
+/// console's numbers; virtual memory does not (see below).
+pub fn mm_query_statistics(rt: &Runtime, c: &mut Context) {
+    let p = arg(rt, c, 0);
+    if p == 0 || rt.mem.read_u32(p) != STATISTICS_BYTES {
+        return ret(c, STATUS_INVALID_PARAMETER);
+    }
+    let kx = k();
+    let used = |h: &Mutex<crate::heap::Heap>| h.lock().unwrap().usage().0;
+    let (virt, phys, pool) = (used(&kx.virt), used(&kx.phys), used(&kx.pool));
+    let image = pages(rt.mem.read_u32(kx.module + 0x20).into());
+    let total = pages((PHYS.1 - PHYS.0).into());
+    // shortcut: the host keeps no commit state (a reservation takes its
+    // whole range from the virtual heap and a decommit does nothing), so
+    // the virtual heap measures reserved address space, and counting it
+    // here would leave a title that reserves large ranges up front with no
+    // available pages. It is left out, which over-reports what is left;
+    // that is harmless while the virtual heap is separate from the 512 MB
+    // physical heap. Track committed pages in nt_allocate_virtual_memory
+    // if a title is seen to size itself from its committed virtual memory.
+    let title_pages = pages(phys) + pages(pool) + image;
+    // The host's kernel runs outside guest memory; what it keeps in the
+    // pool is counted with the title's pool. Stacks come from the virtual
+    // heap and are left out with it; there is no title heap, page table or
+    // file cache in guest memory, and no system process.
+    let kernel_pages = 0;
+    let title = [
+        total.saturating_sub(title_pages),
+        VIRT.1 - VIRT.0,
+        virt as u32,
+        pages(phys),
+        pages(pool),
+        0,
+        image,
+        0,
+        // Reserved pages too, for want of commit state (see above).
+        pages(virt),
+        0,
+        0,
+    ];
+    let words = [STATISTICS_BYTES, total, kernel_pages]
+        .into_iter()
+        .chain(title)
+        .chain([0; 11])
+        .chain([total - 1]);
+    for (i, v) in words.enumerate() {
+        rt.mem.write_u32(p + 4 * i as u32, v);
+    }
+    ret(c, STATUS_SUCCESS);
+}
+
 pub fn ex_allocate_pool_type_with_tag(rt: &Runtime, c: &mut Context) {
     let size = arg(rt, c, 0);
     let a = take(rt, &k().pool, size, 16).unwrap_or(0);

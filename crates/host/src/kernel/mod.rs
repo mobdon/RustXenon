@@ -62,7 +62,9 @@ pub const STATUS_MUTANT_NOT_OWNED: u32 = 0xC000_0046;
 pub const STATUS_SEMAPHORE_LIMIT_EXCEEDED: u32 = 0xC000_0047;
 
 pub const ERROR_SUCCESS: u32 = 0;
+pub const ERROR_FILE_NOT_FOUND: u32 = 2;
 pub const ERROR_PATH_NOT_FOUND: u32 = 3;
+pub const ERROR_ACCESS_DENIED: u32 = 5;
 pub const ERROR_INVALID_HANDLE: u32 = 6;
 pub const ERROR_INVALID_PARAMETER: u32 = 87;
 pub const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
@@ -70,6 +72,7 @@ pub const ERROR_ALREADY_EXISTS: u32 = 183;
 pub const ERROR_NO_MORE_FILES: u32 = 18;
 pub const ERROR_IO_PENDING: u32 = 997;
 pub const ERROR_DEVICE_NOT_CONNECTED: u32 = 1167;
+pub const ERROR_NOT_FOUND: u32 = 1168;
 pub const ERROR_NOT_LOGGED_ON: u32 = 1245;
 pub const ERROR_NO_SUCH_USER: u32 = 1317;
 pub const ERROR_FUNCTION_FAILED: u32 = 1627;
@@ -83,6 +86,10 @@ pub const fn hresult_from_win32(code: u32) -> u32 {
         0x8007_0000 | (code & 0xFFFF)
     }
 }
+
+/// The invalid-argument result of the calls that answer a system result
+/// code (HRESULT) rather than a plain error code.
+pub const E_INVALIDARG: u32 = hresult_from_win32(ERROR_INVALID_PARAMETER);
 
 /// Handles: a guest object (by the guest address of its dispatcher header),
 /// an open file, a list being enumerated (records left, records per call),
@@ -110,6 +117,8 @@ pub struct Kernel {
     pub xex_header: u32,
     /// Guest module record (`XexExecutableModuleHandle` points at it).
     pub module: u32,
+    /// The title's id from the executable header (0 if it has none).
+    pub title_id: u32,
     /// Thread-local storage layout from the executable header.
     pub tls_slots: u32,
     pub tls_data: (u32, u32, u32),
@@ -289,6 +298,8 @@ pub struct Setup<'a> {
     pub net: net::NetMode,
 }
 
+/// The console's small page, the unit of physical memory.
+const PAGE: u32 = 0x1000;
 const POOL: (u32, u32) = (0x0010_0000, 0x3F00_0000);
 const VIRT: (u32, u32) = (0x4000_0000, 0x7F00_0000);
 const PHYS: (u32, u32) = (0xA000_0000, 0xC000_0000);
@@ -412,6 +423,7 @@ pub fn install(rt: &mut Runtime, s: &Setup) {
         next_handle: AtomicU32::new(0x1000),
         xex_header,
         module,
+        title_id: s.image.title_id.unwrap_or(0),
         tls_slots: tls.0.max(64),
         tls_data: tls.1,
         default_stack,

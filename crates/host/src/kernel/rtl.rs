@@ -205,15 +205,22 @@ pub fn wstr(rt: &Runtime, mut a: u32) -> String {
     String::from_utf16_lossy(&v)
 }
 
-/// Writes at most `n` bytes including the terminator; returns the length
-/// written, or -1 if it did not fit (the C library's `_vsnprintf`).
+/// Writes at most `n` bytes, as the C library's `_snprintf` and
+/// `_vsnprintf` do: shorter text gets its terminator and returns its
+/// length; text of exactly `n` bytes is stored without a terminator and
+/// still returns its length, because only text that lost bytes is an
+/// overflow; longer text stores its first `n` bytes and returns -1.
 fn put_limited(rt: &Runtime, dst: u32, n: u32, s: &str) -> u32 {
     let b = s.as_bytes();
-    if (b.len() as u32) < n {
+    let len = b.len() as u32;
+    if len < n {
         write_cstr(rt, dst, s);
-        b.len() as u32
+        return len;
+    }
+    rt.mem.write_bytes(dst, &b[..n as usize]);
+    if len == n {
+        len
     } else {
-        rt.mem.write_bytes(dst, &b[..n as usize]);
         u32::MAX
     }
 }
@@ -231,6 +238,23 @@ pub fn sprintf(rt: &Runtime, c: &mut Context) {
     );
     write_cstr(rt, dst, &s);
     ret(c, s.len() as u32);
+}
+
+/// (buffer, size, format, arguments...): `sprintf` with a size limit,
+/// through the same formatter; the arguments start in r6.
+pub fn snprintf(rt: &Runtime, c: &mut Context) {
+    let (dst, n, fmt) = (arg(rt, c, 0), arg(rt, c, 1), cstr(rt, arg(rt, c, 2)));
+    let s = format(
+        rt,
+        c,
+        &fmt,
+        Args::Regs {
+            next: 6,
+            stack: c.r[1] as u32 + 0x50,
+        },
+    );
+    let r = put_limited(rt, dst, n, &s);
+    ret(c, r);
 }
 
 pub fn vsnprintf(rt: &Runtime, c: &mut Context) {
@@ -623,7 +647,7 @@ pub fn ex_get_x_config_setting(rt: &Runtime, c: &mut Context) {
     let v: Option<Vec<u8>> = match (cat, set) {
         // user settings: language English, video flags, audio flags,
         // retail flags, time zone, region
-        (3, 9) => Some(1u32.to_be_bytes().to_vec()),
+        (3, 9) => Some(super::xam::LANGUAGE.to_be_bytes().to_vec()),
         (3, 10) => Some(0x0004_0000u32.to_be_bytes().to_vec()),
         (3, 11) => Some(0x0001_0001u32.to_be_bytes().to_vec()),
         (3, 1) => Some(0x40u32.to_be_bytes().to_vec()),

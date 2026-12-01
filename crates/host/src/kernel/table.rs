@@ -138,6 +138,7 @@ pub const XBOXKRNL: &[(u16, &str, GuestFn)] = &[
     ),
     (189, "MmFreePhysicalMemory", memory::mm_free_physical_memory),
     (190, "MmGetPhysicalAddress", memory::mm_get_physical_address),
+    (194, "MmMapIoSpace", memory::mm_map_io_space),
     (
         196,
         "MmQueryAddressProtect",
@@ -148,6 +149,8 @@ pub const XBOXKRNL: &[(u16, &str, GuestFn)] = &[
         "MmQueryAllocationSize",
         memory::mm_query_allocation_size,
     ),
+    (198, "MmQueryStatistics", memory::mm_query_statistics),
+    (199, "MmSetAddressProtect", memory::mm_set_address_protect),
     (
         204,
         "NtAllocateVirtualMemory",
@@ -206,6 +209,7 @@ pub const XBOXKRNL: &[(u16, &str, GuestFn)] = &[
         objects::nt_wait_for_multiple_objects_ex,
     ),
     (255, "NtWriteFile", files::nt_write_file),
+    (256, "NtWriteFileGather", files::nt_write_file_gather),
     (259, "ObCreateSymbolicLink", files::ob_create_symbolic_link),
     (260, "ObDeleteSymbolicLink", files::ob_delete_symbolic_link),
     (261, "ObDereferenceObject", objects::ob_dereference_object),
@@ -254,6 +258,7 @@ pub const XBOXKRNL: &[(u16, &str, GuestFn)] = &[
         rtl::rtl_nt_status_to_dos_error,
     ),
     (310, "RtlRaiseException", rtl::rtl_raise_exception),
+    (314, "_snprintf", rtl::snprintf),
     (315, "sprintf", rtl::sprintf),
     (319, "RtlTimeFieldsToTime", rtl::rtl_time_fields_to_time),
     (320, "RtlTimeToTimeFields", rtl::rtl_time_to_time_fields),
@@ -346,6 +351,11 @@ pub const XBOXKRNL: &[(u16, &str, GuestFn)] = &[
     (458, "VdQueryVideoMode", video::vd_query_video_mode),
     (467, "VdSetDisplayMode", video::vd_set_display_mode),
     (
+        468,
+        "VdSetDisplayModeOverride",
+        video::vd_set_display_mode_override,
+    ),
+    (
         469,
         "VdSetGraphicsInterruptCallback",
         video::vd_set_graphics_interrupt_callback,
@@ -404,6 +414,28 @@ pub const XBOXKRNL: &[(u16, &str, GuestFn)] = &[
     (603, "VdSwap", video::vd_swap),
     (617, "VdRetrainEDRAM", video::vd_retrain_edram),
     (618, "VdRetrainEDRAMWorker", video::vd_retrain_edram_worker),
+    (845, "XAudioEnableDucker", audio::x_audio_enable_ducker),
+    (848, "XAudioGetDuckerLevel", audio::x_audio_get_ducker_level),
+    (
+        849,
+        "XAudioGetDuckerThreshold",
+        audio::x_audio_get_ducker_threshold,
+    ),
+    (
+        851,
+        "XAudioGetDuckerAttackTime",
+        audio::x_audio_get_ducker_attack_time,
+    ),
+    (
+        853,
+        "XAudioGetDuckerReleaseTime",
+        audio::x_audio_get_ducker_release_time,
+    ),
+    (
+        855,
+        "XAudioGetDuckerHoldTime",
+        audio::x_audio_get_ducker_hold_time,
+    ),
 ];
 
 pub const XAM: &[(u16, &str, GuestFn)] = &[
@@ -624,6 +656,21 @@ pub const XAM: &[(u16, &str, GuestFn)] = &[
     (417, "XamResetInactivity", xam::xam_reset_inactivity),
     (420, "XamLoaderLaunchTitle", xam::xam_loader_launch_title),
     (
+        422,
+        "XamLoaderSetLaunchData",
+        xam::xam_loader_set_launch_data,
+    ),
+    (
+        423,
+        "XamLoaderGetLaunchDataSize",
+        xam::xam_loader_get_launch_data_size,
+    ),
+    (
+        424,
+        "XamLoaderGetLaunchData",
+        xam::xam_loader_get_launch_data,
+    ),
+    (
         425,
         "XamLoaderTerminateTitle",
         xam::xam_loader_terminate_title,
@@ -631,6 +678,12 @@ pub const XAM: &[(u16, &str, GuestFn)] = &[
     (431, "XamTaskSchedule", xam::xam_task_schedule),
     (433, "XamTaskCloseHandle", xam::xam_task_close_handle),
     (435, "XamTaskShouldExit", xam::xam_task_should_exit),
+    (463, "XamGetCurrentTitleId", xam::xam_get_current_title_id),
+    (
+        473,
+        "XCustomGetLastActionPress",
+        xam::x_custom_get_last_action_press,
+    ),
     (490, "XamAlloc", xam::xam_alloc),
     (492, "XamFree", xam::xam_free),
     (
@@ -648,6 +701,11 @@ pub const XAM: &[(u16, &str, GuestFn)] = &[
         508,
         "XMsgStartIORequestEx",
         traced!(xam::x_msg_start_io_request_ex, 3, 4),
+    ),
+    (
+        520,
+        "XamUserGetDeviceContext",
+        profile::xam_user_get_device_context,
     ),
     (522, "XamUserGetXUID", profile::xam_user_get_xuid),
     (526, "XamUserGetName", profile::xam_user_get_name),
@@ -704,6 +762,7 @@ pub const XAM: &[(u16, &str, GuestFn)] = &[
     (592, "XamEnumerate", xam::xam_enumerate),
     (601, "XamContentCreateEx", xam::xam_content_create_ex),
     (602, "XamContentClose", xam::xam_content_close),
+    (603, "XamContentDelete", xam::xam_content_delete),
     (
         604,
         "XamContentCreateEnumerator",
@@ -720,6 +779,11 @@ pub const XAM: &[(u16, &str, GuestFn)] = &[
         xam::xam_content_set_thumbnail,
     ),
     (610, "XamContentGetCreator", xam::xam_content_get_creator),
+    (
+        613,
+        "XamContentGetDeviceState",
+        xam::xam_content_get_device_state,
+    ),
     (640, "XamGetExecutionId", xam::xam_get_execution_id),
     (642, "XamGetSystemVersion", xam::xam_get_system_version),
     (
@@ -730,6 +794,8 @@ pub const XAM: &[(u16, &str, GuestFn)] = &[
     (651, "XNotifyGetNext", xam::x_notify_get_next),
     (652, "XNotifyPositionUI", xam::x_notify_position_ui),
     (700, "XamShowSigninUI", traced!(xam::xam_show_signin_ui)),
+    (705, "XamShowKeyboardUI", xam::xam_show_keyboard_ui),
+    (709, "XamShowAchievementsUI", xam::xam_show_achievements_ui),
     (710, "XamShowPlayerReviewUI", xam::xam_show_player_review_ui),
     (711, "XamShowMarketplaceUI", xam::xam_show_marketplace_ui),
     (
@@ -789,6 +855,13 @@ pub const XAM: &[(u16, &str, GuestFn)] = &[
     (972, "XGetGameRegion", xam::x_get_game_region),
     (973, "XGetLanguage", xam::x_get_language),
     (977, "XGetVideoMode", xam::x_get_video_mode),
+    (978, "XamGetLanguage", xam::x_get_language),
+    (
+        1175,
+        "XamVoiceIsActiveProcess",
+        xam::xam_voice_is_active_process,
+    ),
+    (1189, "XamUserGetAgeGroup", profile::xam_user_get_age_group),
     (1212, "XampXAuthStartup", traced!(http::xamp_x_auth_startup)),
     (
         1213,
@@ -802,6 +875,7 @@ pub const XAM: &[(u16, &str, GuestFn)] = &[
         "XampXAuthGetTitleBuffer",
         traced!(http::xamp_x_auth_get_title_buffer),
     ),
+    (1311, "XamLrcSetTitlePort", xam::xam_lrc_set_title_port),
     (
         1440,
         "XampXAuthIsLocalSocketAllowed",
