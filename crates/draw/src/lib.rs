@@ -435,9 +435,6 @@ struct Kept {
     scale: u32,
 }
 
-/// Replays per bucket of the tiny-texture notes (a frame is 1-6 replays).
-const TINY_BUCKET_REPLAYS: u64 = 100;
-
 /// Kept resolve buffers are written back and dropped past this many bytes.
 const MIRROR_LIMIT: u64 = 256 << 20;
 
@@ -2525,6 +2522,10 @@ pub struct Drawer {
     /// The scaled copies over the front buffer at the last swap that had a
     /// kept resolve but no whole-frame copy, for the run log.
     sharp_miss: String,
+    /// Tiny float textures looked up from anything but a kept resolve, and
+    /// the last one (see [`Drawer::texture`]), for the run log.
+    tiny_misses: u64,
+    tiny_last: String,
     /// Swaps under [`Drawer::sharp_front`] at a scale above 1: from a
     /// scaled copy, and at guest size because no kept resolve held the
     /// front buffer, because the CPU wrote it since, or because no scaled
@@ -4092,6 +4093,8 @@ impl Drawer {
             limit_drops: [0; 2],
             kept_forgotten: 0,
             sharp_miss: String::new(),
+            tiny_misses: 0,
+            tiny_last: String::new(),
             sharp_frames: [0; 4],
             decode_in_batch: std::env::var("XENON_DECODE_IN_BATCH").as_deref() != Ok("0"),
             late: None,
@@ -4690,6 +4693,14 @@ impl Drawer {
             wgsl.len(),
             wgsl.iter().sum::<usize>().div_ceil(1024),
             self.texture_sets.len(),
+        ) + &format!(
+            ", tiny float textures not from a kept resolve {}{}",
+            self.tiny_misses,
+            if self.tiny_last.is_empty() {
+                String::new()
+            } else {
+                format!(" (last: {})", self.tiny_last)
+            }
         ) + &self.sharp_line()
             + &self.wgpu_line()
     }
@@ -7624,23 +7635,34 @@ impl Drawer {
             return Ok((view, sampler));
         }
         let addr = u64::from(fetch.base_address & PHYSICAL_MASK);
-        // A tiny texture (an exposure or average-luminance value the final
-        // pass reads) that does not come from a kept resolve, once per
-        // source and 100 replays: a frame whose brightness value came from
-        // stale guest bytes or zeros instead of the GPU's resolve is drawn
-        // blown out or black.
-        let tiny = (fetch.width() <= 4 && fetch.height() <= 4).then(|| {
+        // A tiny float texture (an exposure or average-luminance value the
+        // final pass reads) that does not come from a kept resolve is
+        // counted for the run log, the last one named: a frame whose
+        // brightness value came from stale guest bytes or zeros instead of
+        // the GPU's resolve is drawn blown out or black.
+        use xenon_texture::TextureFormat as F;
+        let float = matches!(
+            fetch.format.data_format(),
+            F::K16Float
+                | F::K16_16Float
+                | F::K16_16_16_16Float
+                | F::K32Float
+                | F::K32_32Float
+                | F::K32_32_32_32Float
+        );
+        let tiny = (float && fetch.width() <= 4 && fetch.height() <= 4).then(|| {
             format!(
-                "tiny texture {}x{} {:?} at {addr:08x} (replays {}00)",
+                "{}x{} {:?} at {addr:08x} in replay {}",
                 fetch.width(),
                 fetch.height(),
                 fetch.format.data_format(),
-                self.replays / TINY_BUCKET_REPLAYS
+                self.replays
             )
         });
-        let source = |report: &mut Report, what: &str| {
+        let source = |me: &mut Self, what: &str| {
             if let Some(t) = &tiny {
-                report.warn(format!("{t} from {what}"));
+                me.tiny_misses += 1;
+                me.tiny_last = format!("{t} from {what}");
             }
         };
         if let Ok(len) = xenon_texture::bytes_needed(&fetch) {
@@ -7658,16 +7680,16 @@ impl Drawer {
             }
         }
         if let Some(view) = suspect.and_then(|s| self.restore_suspect(constant, s, mem, report)) {
-            source(report, "a restored cache entry");
+            source(self, "a restored cache entry");
             return Ok((view, sampler));
         }
         let view = match self.guest_texture(n, &fetch, &*mem, report) {
             Ok(v) => {
-                source(report, "guest memory");
+                source(self, "guest memory");
                 v
             }
             Err(why) => {
-                source(report, "zeros");
+                source(self, "zeros");
                 report.warn(format!("{why}; drawn with zeros"));
                 self.zero_texture.clone()
             }
