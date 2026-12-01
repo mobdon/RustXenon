@@ -11029,6 +11029,9 @@ fn decode_level(
     float32: bool,
 ) -> Result<(wgpu::TextureFormat, u32, u32, Vec<u8>), xenon_texture::Error> {
     let (dimension, layers) = host_shape(fetch);
+    // shortcut: 3D and stacked textures get only this base level
+    // (xenon_texture::mip_level refuses them), so their LODs past 0 sample
+    // it; decode their mips when a title's volume or array texture has them.
     if bc && dimension == wgpu::TextureDimension::D2 && layers == 1 {
         if let Some((format, blocks)) = bc_blocks(fetch, bytes)? {
             return Ok((format, fetch.width(), fetch.height(), blocks));
