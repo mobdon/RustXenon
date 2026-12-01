@@ -10,12 +10,14 @@
 //! Contents: guest CPU state, big-endian guest memory, the call choke point,
 //! and the helpers that translated instructions call (`ops` for integer,
 //! `fpu` for scalar floating point, `vmx` for the vector unit), plus
-//! concurrent guest threads (`Runtime::spawn`) and the host objects behind
-//! guest locks, events and semaphores (`sync`).
+//! concurrent guest threads (`Runtime::spawn`), the host objects behind
+//! guest locks, events and semaphores (`sync`), and the C library's setjmp
+//! and longjmp as a Rust unwind (`jump`).
 
 pub mod cpu;
 pub mod fpu;
 pub mod guard;
+pub mod jump;
 pub mod mem;
 pub mod ops;
 pub mod runtime;

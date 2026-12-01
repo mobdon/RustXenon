@@ -65,6 +65,10 @@ pub struct Context {
     /// Null until the host sets it; `Runtime::spawn` and `clone` reset it,
     /// so it never names another host thread's record.
     pub host: ThreadSlot,
+    /// The setjmp calls of the generated frames running on this context
+    /// ([`crate::jump`]). A clone starts empty, so assigning a clone over a
+    /// live context drops them.
+    pub(crate) jumps: crate::jump::Jumps,
 }
 
 /// A pointer that belongs to one host thread. Cloning gives null, so a
@@ -126,6 +130,7 @@ impl Default for Context {
             calls: 0,
             thread: ThreadSlot::NULL,
             host: ThreadSlot::NULL,
+            jumps: Default::default(),
         }
     }
 }
