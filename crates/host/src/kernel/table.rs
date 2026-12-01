@@ -138,6 +138,7 @@ pub const XBOXKRNL: &[(u16, &str, GuestFn)] = &[
     ),
     (189, "MmFreePhysicalMemory", memory::mm_free_physical_memory),
     (190, "MmGetPhysicalAddress", memory::mm_get_physical_address),
+    (194, "MmMapIoSpace", memory::mm_map_io_space),
     (
         196,
         "MmQueryAddressProtect",
@@ -148,6 +149,8 @@ pub const XBOXKRNL: &[(u16, &str, GuestFn)] = &[
         "MmQueryAllocationSize",
         memory::mm_query_allocation_size,
     ),
+    (198, "MmQueryStatistics", memory::mm_query_statistics),
+    (199, "MmSetAddressProtect", memory::mm_set_address_protect),
     (
         204,
         "NtAllocateVirtualMemory",

@@ -1505,3 +1505,65 @@ fn gathered_pages_are_written_in_order() {
         0xC000_0008
     );
 }
+
+#[test]
+fn memory_statistics_follow_the_heaps() {
+    let e = env();
+    let rt = &e.rt;
+    let mut c = ctx(0x4_F000);
+    let p = 0x4_0000;
+    // The size word comes first: a wrong one is refused, nothing written.
+    fill_bytes(rt, p, memory::STATISTICS_BYTES);
+    rt.mem.write_u32(p, 0);
+    let r = call(rt, &mut c, memory::mm_query_statistics, &[p as u64]);
+    assert_eq!(r as u32, 0xC000_000D);
+    assert_eq!(rt.mem.read_u32(p + 4), 0xCCCC_CCCC);
+    let query = |c: &mut Context| {
+        rt.mem.write_u32(p, memory::STATISTICS_BYTES);
+        assert_eq!(call(rt, c, memory::mm_query_statistics, &[p as u64]), 0);
+        // (available pages, physical pages)
+        (rt.mem.read_u32(p + 12), rt.mem.read_u32(p + 24))
+    };
+    let before = query(&mut c);
+    // 512 MB of 4 KB pages, the highest one, the virtual range, the image.
+    assert_eq!(rt.mem.read_u32(p + 4), 0x2_0000);
+    assert_eq!(rt.mem.read_u32(p + 100), 0x1_FFFF);
+    assert_eq!(rt.mem.read_u32(p + 16), 0x3F00_0000);
+    assert_eq!(rt.mem.read_u32(p + 36), 1);
+    // Three more physical pages in use: three fewer available.
+    let a = call(
+        rt,
+        &mut c,
+        memory::mm_allocate_physical_memory_ex,
+        &[0, 0x3000, 4, 0, 0, 0x1000],
+    );
+    let during = query(&mut c);
+    call(rt, &mut c, memory::mm_free_physical_memory, &[0, a]);
+    assert_eq!(during, (before.0 - 3, before.1 + 3));
+    assert_eq!(query(&mut c), before);
+}
+
+#[test]
+fn io_space_is_the_physical_view_and_protection_stays_read_write() {
+    let e = env();
+    let rt = &e.rt;
+    let mut c = ctx(0x4_F000);
+    let map = |c: &mut Context, a: u64, size: u64| {
+        call(rt, c, memory::mm_map_io_space, &[2, a, size, 0x404]) as u32
+    };
+    assert_eq!(map(&mut c, 0x0012_3400, 0x40), 0xA012_3400);
+    assert_eq!(map(&mut c, 0xA012_3400, 0x40), 0xA012_3400);
+    // Past the end of physical memory, or not memory at all.
+    assert_eq!(map(&mut c, 0x1FFF_FFF0, 0x40), 0);
+    assert_eq!(map(&mut c, 0x7FEA_0000, 0x40), 0);
+    let a = call(
+        rt,
+        &mut c,
+        memory::ex_allocate_pool_type_with_tag,
+        &[0x40, 0, 0],
+    );
+    // Read only (2) is not kept: the block still reads as read-write (4).
+    call(rt, &mut c, memory::mm_set_address_protect, &[a, 0x40, 2]);
+    assert_eq!(call(rt, &mut c, memory::mm_query_address_protect, &[a]), 4);
+    call(rt, &mut c, memory::ex_free_pool, &[a]);
+}
