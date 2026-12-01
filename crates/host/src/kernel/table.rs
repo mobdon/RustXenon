@@ -585,6 +585,11 @@ pub const XAM: &[(u16, &str, GuestFn)] = &[
         "XMsgStartIORequestEx",
         traced!(xam::x_msg_start_io_request_ex, 3, 4),
     ),
+    (
+        520,
+        "XamUserGetDeviceContext",
+        profile::xam_user_get_device_context,
+    ),
     (522, "XamUserGetXUID", profile::xam_user_get_xuid),
     (526, "XamUserGetName", profile::xam_user_get_name),
     (
@@ -672,6 +677,8 @@ pub const XAM: &[(u16, &str, GuestFn)] = &[
     (651, "XNotifyGetNext", xam::x_notify_get_next),
     (652, "XNotifyPositionUI", xam::x_notify_position_ui),
     (700, "XamShowSigninUI", traced!(xam::xam_show_signin_ui)),
+    (705, "XamShowKeyboardUI", xam::xam_show_keyboard_ui),
+    (709, "XamShowAchievementsUI", xam::xam_show_achievements_ui),
     (710, "XamShowPlayerReviewUI", xam::xam_show_player_review_ui),
     (711, "XamShowMarketplaceUI", xam::xam_show_marketplace_ui),
     (
@@ -737,5 +744,6 @@ pub const XAM: &[(u16, &str, GuestFn)] = &[
         "XamVoiceIsActiveProcess",
         xam::xam_voice_is_active_process,
     ),
+    (1189, "XamUserGetAgeGroup", profile::xam_user_get_age_group),
     (1311, "XamLrcSetTitlePort", xam::xam_lrc_set_title_port),
 ];

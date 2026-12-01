@@ -1444,6 +1444,13 @@ fn fill_bytes(rt: &Runtime, p: u32, n: u32) {
     rt.mem.write_bytes(p, &vec![0xCC; n as usize]);
 }
 
+/// Writes a zero-terminated big-endian UTF-16 string at `p`.
+fn write_wide(rt: &Runtime, p: u32, s: &str) {
+    for (i, ch) in s.encode_utf16().chain([0]).enumerate() {
+        rt.mem.write_u16(p + 2 * i as u32, ch);
+    }
+}
+
 #[test]
 fn snprintf_reads_arguments_from_r6_then_the_stack_and_truncates() {
     let e = env();
@@ -1709,4 +1716,72 @@ fn title_id_language_and_no_launch_data() {
         0
     );
     assert_eq!(rt.mem.read_u64(0x4_0408), 0xCCCC_CCCC_CCCC_CCCC);
+}
+
+#[test]
+fn keyboard_answers_its_default_text() {
+    use xenon_host::kernel::xam;
+    let e = env();
+    let rt = &e.rt;
+    let mut c = ctx(0x4_F000);
+    write_wide(rt, 0x4_0000, "Name");
+    let (buf, ov) = (0x4_0100u32, 0x4_0200u32);
+    let keyboard = |c: &mut Context, default: u64, buf: u64, chars: u64, ov: u64| {
+        call(
+            rt,
+            c,
+            xam::xam_show_keyboard_ui,
+            &[0, 0, default, 0, 0, buf, chars, ov],
+        )
+    };
+    fill_bytes(rt, buf, 0x40);
+    rt.mem.write_u32(ov + 0xC, 0); // no event
+    assert_eq!(keyboard(&mut c, 0x4_0000, buf as u64, 16, ov as u64), 997);
+    assert_eq!(rt.mem.read_u32(ov), 0);
+    assert_eq!(rtl::wstr(rt, buf), "Name");
+    // Cut to fit with its terminator; the rest of the buffer untouched.
+    fill_bytes(rt, buf, 0x40);
+    assert_eq!(keyboard(&mut c, 0x4_0000, buf as u64, 3, 0), 0);
+    assert_eq!(rtl::wstr(rt, buf), "Na");
+    assert_eq!(rt.mem.read_u16(buf + 6), 0xCCCC);
+    // No default text: empty.
+    assert_eq!(keyboard(&mut c, 0, buf as u64, 16, 0), 0);
+    assert_eq!(rt.mem.read_u16(buf), 0);
+    // Nowhere to answer.
+    assert_eq!(keyboard(&mut c, 0x4_0000, 0, 16, 0), 87);
+    fill_bytes(rt, buf, 0x40);
+    assert_eq!(keyboard(&mut c, 0x4_0000, buf as u64, 0, 0), 87);
+    assert_eq!(rt.mem.read_u16(buf), 0xCCCC);
+}
+
+#[test]
+fn local_profile_device_context_age_and_achievements() {
+    use xenon_host::kernel::{profile, xam};
+    let e = env();
+    let rt = &e.rt;
+    let mut c = ctx(0x4_F000);
+    let out = 0x4_0000u32;
+    let context = profile::xam_user_get_device_context;
+    for user in [0, 0xFF] {
+        rt.mem.write_u32(out, 0xCCCC_CCCC);
+        assert_eq!(call(rt, &mut c, context, &[user, 0, out as u64]), 0);
+        assert_eq!(rt.mem.read_u32(out), 0);
+    }
+    rt.mem.write_u32(out, 0xCCCC_CCCC);
+    let r = call(rt, &mut c, context, &[1, 0, out as u64]);
+    assert_eq!((r as u32, rt.mem.read_u32(out)), (0x8007_048F, 0));
+    assert_eq!(call(rt, &mut c, context, &[0, 0, 0]) as u32, 0x8007_0057);
+    let age = profile::xam_user_get_age_group;
+    assert_eq!(call(rt, &mut c, age, &[0, out as u64, 0]), 0);
+    assert_eq!(rt.mem.read_u32(out), 2, "adult");
+    rt.mem.write_u32(out, 0xCCCC_CCCC);
+    assert_eq!(call(rt, &mut c, age, &[1, out as u64, 0]), 1317);
+    assert_eq!(rt.mem.read_u32(out), 0xCCCC_CCCC);
+    assert_eq!(call(rt, &mut c, age, &[0, 0, 0]), 87);
+    rt.mem.write_u32(0x4_0100 + 0xC, 0); // no event
+    assert_eq!(call(rt, &mut c, age, &[0, out as u64, 0x4_0100]), 997);
+    assert_eq!(rt.mem.read_u32(0x4_0100), 0);
+    let achievements = xam::xam_show_achievements_ui;
+    assert_eq!(call(rt, &mut c, achievements, &[0, TITLE_ID as u64]), 0);
+    assert_eq!(call(rt, &mut c, achievements, &[1, TITLE_ID as u64]), 1317);
 }

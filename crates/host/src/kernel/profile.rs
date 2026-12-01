@@ -30,8 +30,44 @@ const DEFAULTS: [(u32, u32); 7] = [
     (0x1004_0022, 1),
 ];
 
-fn signed_in(user: u32) -> bool {
+/// Whether `user` (a controller port) has the signed-in profile.
+pub(super) fn signed_in(user: u32) -> bool {
     user == 0
+}
+
+/// The user index that means "any signed-in user".
+const ANY_USER: u32 = 0xFF;
+
+/// (user, device type, context out): the controller port the user plays
+/// on, which for the one profile is port 0. Titles that see an error take
+/// 0 anyway, so 0 is written on every path that has somewhere to write.
+pub fn xam_user_get_device_context(rt: &Runtime, c: &mut Context) {
+    let (user, out) = (arg(rt, c, 0), arg(rt, c, 2));
+    if out == 0 {
+        return ret(c, E_INVALIDARG);
+    }
+    rt.mem.write_u32(out, 0);
+    if !signed_in(user) && user & 0xFF != ANY_USER {
+        return ret(c, hresult(ERROR_DEVICE_NOT_CONNECTED));
+    }
+    ret(c, ERROR_SUCCESS);
+}
+
+/// The age group of an adult profile (child 0, teen 1, adult 2).
+const AGE_GROUP_ADULT: u32 = 2;
+
+/// (user, age group out, request block): the local profile is an adult's,
+/// so the title applies no child or teen limits.
+pub fn xam_user_get_age_group(rt: &Runtime, c: &mut Context) {
+    let (user, out, ov) = (arg(rt, c, 0), arg(rt, c, 1), arg(rt, c, 2));
+    if out == 0 {
+        return ret(c, ERROR_INVALID_PARAMETER);
+    }
+    if !signed_in(user) {
+        return ret(c, ERROR_NO_SUCH_USER);
+    }
+    rt.mem.write_u32(out, AGE_GROUP_ADULT);
+    finish(rt, c, ov, ERROR_SUCCESS);
 }
 
 pub fn xam_user_get_signin_state(rt: &Runtime, c: &mut Context) {

@@ -647,7 +647,40 @@ pub fn xam_show_message_box_ui_ex(rt: &Runtime, c: &mut Context) {
     }
     finish(rt, c, ov, ERROR_SUCCESS);
 }
-/// Picks the hard disk (device 1).
+/// (user, flags, default text, title, description, result buffer, buffer
+/// characters, request block): the player accepts the default text at
+/// once, so the result is the default text (cut to fit) or empty. Without
+/// a buffer with room for the terminator there is nowhere to answer.
+pub fn xam_show_keyboard_ui(rt: &Runtime, c: &mut Context) {
+    let (default, buf, chars, ov) = (arg(rt, c, 2), arg(rt, c, 5), arg(rt, c, 6), arg(rt, c, 7));
+    if buf == 0 || chars == 0 {
+        return ret(c, ERROR_INVALID_PARAMETER);
+    }
+    let mut n = 0;
+    while default != 0 && n + 1 < chars {
+        let ch = rt.mem.read_u16(default + 2 * n);
+        if ch == 0 {
+            break;
+        }
+        rt.mem.write_u16(buf + 2 * n, ch);
+        n += 1;
+    }
+    rt.mem.write_u16(buf + 2 * n, 0);
+    finish(rt, c, ov, ERROR_SUCCESS);
+}
+/// (user, title): the screen closes at once.
+pub fn xam_show_achievements_ui(rt: &Runtime, c: &mut Context) {
+    let user = arg(rt, c, 0);
+    ret(
+        c,
+        if super::profile::signed_in(user) {
+            ERROR_SUCCESS
+        } else {
+            ERROR_NO_SUCH_USER
+        },
+    );
+}
+/// Picks the hard disk.
 pub fn xam_show_device_selector_ui(rt: &Runtime, c: &mut Context) {
     let (dev, ov) = (arg(rt, c, 4), arg(rt, c, 5));
     if dev != 0 {
