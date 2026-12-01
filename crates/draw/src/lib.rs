@@ -11267,6 +11267,9 @@ fn texel_decode(
     let fixed16 = |variant: u32| FIXED16_MODE + variant + if snorm { FIXED16_SNORM } else { 0 };
     Some(match (fetch.format.data_format(), host) {
         (F::K8_8_8_8, H::Rgba8Unorm) => (0, 4, 4),
+        // shortcut: k_2_10_10_10 (scene copies too) hosts as Rgba8Unorm, so
+        // each 10-bit channel loses its 2 low bits here as on the CPU path;
+        // host it as Rgb10a2Unorm on both paths if banding shows in them.
         (F::K2_10_10_10, H::Rgba8Unorm) => (1, 4, 4),
         (F::K32Float, H::Rgba32Float) => (0, 4, 16),
         (F::K32Float, H::Rgba16Float) => (1, 4, 8),
