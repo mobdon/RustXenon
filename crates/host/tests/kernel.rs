@@ -1137,6 +1137,8 @@ fn stall_report_names_the_lock_holder() {
     // the type byte no dispatcher object has.
     let not_an_object = 0x3_2200;
     rt.mem.write_u32(not_an_object, 0x8200_1234);
+    // The signal word, which the report reads as the event's state.
+    rt.mem.write_u32(not_an_object + 4, 0);
     objects::get(rt, not_an_object);
     assert_eq!(
         objects::describe(rt, not_an_object),
