@@ -8369,13 +8369,22 @@ impl Drawer {
         }
         let (host, levels, on_gpu) = self.decode_levels(fetch, bytes, base, base_len, &mips)?;
         let (width, height) = (levels[0].0, levels[0].1);
-        if width > self.max_dim || height > self.max_dim {
-            return Err(format!("texture {width}x{height}"));
+        let shape = host_shape(fetch);
+        // 3D textures and array layers have their own, often lower, limits.
+        let limits = self.device.limits();
+        let (max_dim, max_depth) = match shape.0 {
+            wgpu::TextureDimension::D3 => (
+                limits.max_texture_dimension_3d,
+                limits.max_texture_dimension_3d,
+            ),
+            _ => (self.max_dim, limits.max_texture_array_layers),
+        };
+        if width > max_dim || height > max_dim || shape.1 > max_depth {
+            return Err(format!("texture {width}x{height}x{}", shape.1));
         }
         // GPU bytes, the levels left as zeros included (a layered texture
         // has its base alone: mip_fetches lays out only single-slice 2D
         // chains).
-        let shape = host_shape(fetch);
         let (bw, bh) = host.block_dimensions();
         let block = u64::from(host.block_copy_size(None).unwrap_or(4)) * u64::from(shape.1);
         let blocks = |w: u32, h: u32| u64::from(w.div_ceil(bw)) * u64::from(h.div_ceil(bh));
