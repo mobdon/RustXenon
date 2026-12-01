@@ -304,7 +304,7 @@ impl DrawSide {
             Ok(r) => {
                 self.stats.add(&r, busy, span.watch, &span.counts);
                 for u in r.unsupported.iter().chain(&r.warnings) {
-                    capture::note(u);
+                    capture::note("draw", u);
                 }
                 for f in r.frames {
                     self.frames_drawn += 1;
@@ -839,19 +839,80 @@ pub mod capture {
         }
     }
 
-    /// Logs each drawer note once (again after 4096 distinct notes, when
-    /// the set is cleared so that per-texture log lines stay bounded).
-    pub fn note(s: &str) {
-        static SEEN: std::sync::LazyLock<Mutex<std::collections::HashSet<String>>> =
+    /// Logs `s` as `[tag] s` once, and at most [`NOTES_PER_REASON`] texts
+    /// of one reason (see [`Notes::admit`]). The drawer, the command
+    /// processor and the video calls share one record, so this logs with
+    /// or without `--render`.
+    pub fn note(tag: &str, s: &str) {
+        static NOTES: std::sync::LazyLock<Mutex<Notes>> =
             std::sync::LazyLock::new(Default::default);
-        let mut v = SEEN.lock().unwrap();
-        if !v.contains(s) {
-            if v.len() >= 4096 {
-                v.clear();
-            }
-            crate::log(&format!("[draw] {s}"));
-            v.insert(s.to_string());
+        let line = NOTES.lock().unwrap().admit(s);
+        if let Some(line) = line {
+            crate::log(&format!("[{tag}] {line}"));
         }
+    }
+
+    /// Distinct texts of one reason (the text with its numbers masked, see
+    /// [`reason_of`]) that [`note`] logs: enough to show which few
+    /// addresses or textures a problem hits, few enough that one bad
+    /// pointer does not bury the rest of the log.
+    pub(super) const NOTES_PER_REASON: u32 = 8;
+    /// Texts [`note`] remembers before it forgets them all: this bounds the
+    /// record, and a problem that keeps happening shows again.
+    pub(super) const NOTES_REMEMBERED: usize = 4096;
+
+    /// What [`note`] has logged.
+    #[derive(Default)]
+    pub(super) struct Notes {
+        /// Every text seen, logged or held back.
+        texts: std::collections::HashSet<String>,
+        /// Texts seen per reason.
+        reasons: std::collections::HashMap<String, u32>,
+    }
+
+    impl Notes {
+        /// The line to log for `s`: none for a text seen before or for a
+        /// reason past [`NOTES_PER_REASON`] texts; the last text logged
+        /// for a reason says that the rest are held back.
+        pub(super) fn admit(&mut self, s: &str) -> Option<String> {
+            if self.texts.contains(s) {
+                return None;
+            }
+            if self.texts.len() >= NOTES_REMEMBERED {
+                *self = Notes::default();
+            }
+            self.texts.insert(s.to_string());
+            let seen = self.reasons.entry(reason_of(s)).or_default();
+            *seen += 1;
+            match *seen {
+                n if n < NOTES_PER_REASON => Some(s.to_string()),
+                NOTES_PER_REASON => Some(format!("{s} (more lines like this are not logged)")),
+                _ => None,
+            }
+        }
+    }
+
+    /// `s` with each number (a word that starts with a digit: decimal, or
+    /// hex such as `0x1F00`) replaced by `#`, so texts that differ only in
+    /// an address or a size share one reason. Names with digits in them
+    /// (`D24S8`, `k_8_8_8_8`) are kept: they tell reasons apart.
+    pub(super) fn reason_of(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        let (mut in_word, mut in_number) = (false, false);
+        for c in s.chars() {
+            let word = c.is_alphanumeric() || c == '_';
+            if word && !in_word {
+                in_number = c.is_ascii_digit();
+                if in_number {
+                    out.push('#');
+                }
+            }
+            if !(word && in_number) {
+                out.push(c);
+            }
+            in_word = word;
+        }
+        out
     }
 
     /// The capture schedule, run by the GPU thread after each ring span.
@@ -1333,6 +1394,46 @@ mod tests {
         g.rec.record_words(&mem, &words);
         assert!(swapped(&g.take_commands()));
         assert_eq!(g.rec.commands.capacity(), 0);
+    }
+
+    /// Numbers, decimal or hex, are masked; names with digits are not.
+    #[test]
+    fn note_reasons_mask_numbers_not_names() {
+        assert_eq!(
+            capture::reason_of("MEM_WRITE to unmapped 0x0012ABCD"),
+            "MEM_WRITE to unmapped #"
+        );
+        assert_eq!(
+            capture::reason_of("1280 bytes of D24S8 at 0x10..0x20, k_8_8_8_8 count=3"),
+            "# bytes of D24S8 at #..#, k_8_8_8_8 count=#"
+        );
+    }
+
+    /// A text logs once; texts of one reason log up to the limit, the last
+    /// saying so, while other reasons still log; past the memory limit
+    /// everything is forgotten.
+    #[test]
+    fn notes_log_a_text_once_and_a_reason_a_few_times() {
+        use capture::{Notes, NOTES_PER_REASON, NOTES_REMEMBERED};
+        let mut n = Notes::default();
+        let at = |a: u32| format!("vertex data at 0x{a:08X} not readable");
+        assert_eq!(n.admit(&at(0)), Some(at(0)));
+        assert_eq!(n.admit(&at(0)), None);
+        for a in 1..NOTES_PER_REASON - 1 {
+            assert_eq!(n.admit(&at(a)), Some(at(a)));
+        }
+        let last = n.admit(&at(0x99)).unwrap();
+        assert!(
+            last.starts_with(&at(0x99)) && last.ends_with("are not logged)"),
+            "{last}"
+        );
+        assert_eq!(n.admit(&at(0x100)), None);
+        let other = "draw without both shaders loaded";
+        assert_eq!(n.admit(other).as_deref(), Some(other));
+        for i in 0..NOTES_REMEMBERED as u32 {
+            n.admit(&format!("filler {i}"));
+        }
+        assert_eq!(n.admit(&at(0)), Some(at(0)));
     }
 
     #[test]
