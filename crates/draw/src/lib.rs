@@ -435,6 +435,9 @@ struct Kept {
     scale: u32,
 }
 
+/// Replays per bucket of the tiny-texture notes (a frame is 1-6 replays).
+const TINY_BUCKET_REPLAYS: u64 = 100;
+
 /// Kept resolve buffers are written back and dropped past this many bytes.
 const MIRROR_LIMIT: u64 = 256 << 20;
 
@@ -7621,9 +7624,28 @@ impl Drawer {
             return Ok((view, sampler));
         }
         let addr = u64::from(fetch.base_address & PHYSICAL_MASK);
+        // Where a tiny texture (an exposure or average-luminance value the
+        // final pass reads) came from, once per source and 100 replays: a frame
+        // whose brightness value came from stale guest bytes or zeros
+        // instead of the GPU's resolve is drawn blown out or black.
+        let tiny = (fetch.width() <= 4 && fetch.height() <= 4).then(|| {
+            format!(
+                "tiny texture {}x{} {:?} at {addr:08x} (replays {}00)",
+                fetch.width(),
+                fetch.height(),
+                fetch.format.data_format(),
+                self.replays / TINY_BUCKET_REPLAYS
+            )
+        });
+        let source = |report: &mut Report, what: &str| {
+            if let Some(t) = &tiny {
+                report.warn(format!("{t} from {what}"));
+            }
+        };
         if let Ok(len) = xenon_texture::bytes_needed(&fetch) {
             let end = addr + len as u64;
             if let Some((view, lo, hi)) = self.kept_texture(&fetch, constant, addr, end, mem)? {
+                source(report, "a kept resolve");
                 self.timings.textures_kept += 1;
                 self.timings.kept_bytes += hi - lo;
                 let m = TextureMemo::new(view.clone(), vec![(lo, hi)], None, vec![], self.replays);
@@ -7636,14 +7658,20 @@ impl Drawer {
             }
         }
         if let Some(view) = suspect.and_then(|s| self.restore_suspect(constant, s, mem, report)) {
+            source(report, "a restored cache entry");
             return Ok((view, sampler));
         }
-        let view = self
-            .guest_texture(n, &fetch, &*mem, report)
-            .unwrap_or_else(|why| {
+        let view = match self.guest_texture(n, &fetch, &*mem, report) {
+            Ok(v) => {
+                source(report, "guest memory");
+                v
+            }
+            Err(why) => {
+                source(report, "zeros");
                 report.warn(format!("{why}; drawn with zeros"));
                 self.zero_texture.clone()
-            });
+            }
+        };
         Ok((view, sampler))
     }
 
