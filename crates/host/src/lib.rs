@@ -1093,24 +1093,31 @@ fn stop(why: &str) -> ! {
             ));
         }
     }
-    // Captured here, on the stopping thread; named on the report's thread,
-    // inside its time limit, since naming reads the program's symbols.
+    // Captured here, on the stopping thread (for a wild access on Linux,
+    // on the small signal stack the fault handler runs on; the rt crate's
+    // guard test checks a capture fits there). Named on a thread of its own,
+    // since naming reads the program's symbols, which can be slow.
     let host_stack = std::backtrace::Backtrace::force_capture();
     // Taken before the report, whose lines would push these off the screen.
     let mut lines = tail();
     lines.push("The full report follows in rustxenon-play.log.".into());
-    let stop_report = move || {
-        log(&guest_frames_line(&host_stack.to_string()));
-        report();
-    };
     // The kernel is installed before RT is set; without it there is
-    // nothing to report.
-    if RT.get().is_some() && !finishes_within(STOP_REPORT_WAIT, stop_report) {
-        log(&format!(
-            "the report stopped after {} s, likely on a lock the stopped thread holds \
-             (its last line above shows where); stopping anyway",
-            STOP_REPORT_WAIT.as_secs()
-        ));
+    // nothing to report. Each part has its own time limit, so slow symbol
+    // loading cannot cost the report its time.
+    if RT.get().is_some() {
+        let guest_functions = stop_step(
+            "naming the guest functions on the host stack",
+            "still loading the program's symbols",
+            move || guest_frames_line(&host_stack.to_string()),
+        );
+        if let Some(line) = guest_functions {
+            log(&line);
+        }
+        stop_step(
+            "the report",
+            "waiting on a lock the stopped thread holds (its last line above shows where)",
+            report,
+        );
     }
     show(101, lines)
 }
@@ -1171,23 +1178,47 @@ fn is_guest_function(name: &str) -> bool {
     digits(address, true) && (suffix.is_empty() || suffix == "_at" || part(suffix))
 }
 
-/// Longest a stop waits for its report. The report reads state behind many
-/// locks, and the panic hook runs before unwinding frees the ones the
-/// stopping thread holds: waiting on one of those would keep the stop
-/// screen and the exit away for good.
+/// Longest a stop waits for each part of its report. The report reads
+/// state behind many locks, and the panic hook runs before unwinding frees
+/// the ones the stopping thread holds: waiting on one of those would keep
+/// the stop screen and the exit away for good.
 const STOP_REPORT_WAIT: Duration = Duration::from_secs(5);
 
-/// Runs `f` on a thread of its own and waits for it at most `limit`:
-/// whether it finished. A thread that did not is left behind.
-fn finishes_within(limit: Duration, f: impl FnOnce() + Send + 'static) -> bool {
+/// Runs `f` on a thread of its own and waits at most `limit` for its
+/// result: `None` if it did not finish (the thread is left behind and its
+/// result dropped), an error if no thread could be started.
+fn run_within<T: Send + 'static>(
+    limit: Duration,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> std::io::Result<Option<T>> {
     let (done, wait) = std::sync::mpsc::channel();
-    let spawned = std::thread::Builder::new()
+    std::thread::Builder::new()
         .name("stop-report".into())
         .spawn(move || {
-            f();
-            let _ = done.send(());
-        });
-    spawned.is_ok() && wait.recv_timeout(limit).is_ok()
+            let _ = done.send(f());
+        })?;
+    Ok(wait.recv_timeout(limit).ok())
+}
+
+/// One part of a stop's report, `what`, run with [`run_within`] and
+/// [`STOP_REPORT_WAIT`]: its result, or `None` after a line that says why
+/// there is none. `likely` says what a part that runs out of time is
+/// likely doing.
+fn stop_step<T: Send + 'static>(
+    what: &str,
+    likely: &str,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let why = match run_within(STOP_REPORT_WAIT, f) {
+        Ok(Some(result)) => return Some(result),
+        Ok(None) => format!(
+            "{what} did not finish within {} s, likely {likely}; going on without it",
+            STOP_REPORT_WAIT.as_secs()
+        ),
+        Err(e) => format!("could not start {what}: {e}"),
+    };
+    log(&why);
+    None
 }
 
 fn report() {
@@ -1405,7 +1436,8 @@ mod tests {
     }
 
     /// A stop report stuck on a lock is left behind after the wait, so the
-    /// stop still reaches its screen and exit.
+    /// stop still reaches its screen and exit; one that finishes hands back
+    /// its result.
     #[test]
     fn a_report_stuck_on_a_held_lock_is_left_behind() {
         use std::time::{Duration, Instant};
@@ -1413,10 +1445,12 @@ mod tests {
         let held = HELD.lock().unwrap();
         let wait = Duration::from_millis(100);
         let t = Instant::now();
-        assert!(!super::finishes_within(wait, || drop(HELD.lock())));
+        let stuck = super::run_within(wait, || drop(HELD.lock()));
+        assert!(matches!(stuck, Ok(None)), "{stuck:?}");
         assert!(t.elapsed() >= wait && t.elapsed() < 20 * wait);
         drop(held);
-        assert!(super::finishes_within(Duration::from_secs(10), || {}));
+        let done = super::run_within(Duration::from_secs(10), || 7);
+        assert!(matches!(done, Ok(Some(7))), "{done:?}");
     }
 
     /// Generated functions are picked out of a backtrace's frame lines,
