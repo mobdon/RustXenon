@@ -1490,3 +1490,33 @@ fn other_modules_are_never_loaded() {
     // Unloading takes any handle, 0 included.
     assert_eq!(call(rt, &mut c, rtl::xex_unload_image, &[0]), 0);
 }
+
+#[test]
+fn process_type_and_priority_stay_fixed() {
+    let e = env();
+    let rt = &e.rt;
+    let mut c = ctx(0x5_8000);
+    call(rt, &mut c, threads::ke_set_current_process_type, &[2]);
+    assert_eq!(
+        call(rt, &mut c, threads::ke_get_current_process_type, &[]),
+        1,
+        "still a title process"
+    );
+    call(
+        rt,
+        &mut c,
+        threads::ke_set_base_priority_thread,
+        &[0x5_0000, 2],
+    );
+    assert_eq!(
+        call(
+            rt,
+            &mut c,
+            threads::ke_query_base_priority_thread,
+            &[0x5_0000]
+        ),
+        0,
+        "normal priority"
+    );
+    assert_eq!(call(rt, &mut c, threads::nt_yield_execution, &[]), 0);
+}

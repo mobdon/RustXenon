@@ -83,6 +83,11 @@ pub const XBOXKRNL: &[(u16, &str, GuestFn)] = &[
         objects::ke_leave_critical_region,
     ),
     (
+        129,
+        "KeQueryBasePriorityThread",
+        threads::ke_query_base_priority_thread,
+    ),
+    (
         131,
         "KeQueryPerformanceFrequency",
         rtl::ke_query_performance_frequency,
@@ -106,6 +111,11 @@ pub const XBOXKRNL: &[(u16, &str, GuestFn)] = &[
         153,
         "KeSetBasePriorityThread",
         threads::ke_set_base_priority_thread,
+    ),
+    (
+        154,
+        "KeSetCurrentProcessType",
+        threads::ke_set_current_process_type,
     ),
     (
         156,
@@ -206,6 +216,7 @@ pub const XBOXKRNL: &[(u16, &str, GuestFn)] = &[
         objects::nt_wait_for_multiple_objects_ex,
     ),
     (255, "NtWriteFile", files::nt_write_file),
+    (257, "NtYieldExecution", threads::nt_yield_execution),
     (259, "ObCreateSymbolicLink", files::ob_create_symbolic_link),
     (260, "ObDeleteSymbolicLink", files::ob_delete_symbolic_link),
     (261, "ObDereferenceObject", objects::ob_dereference_object),

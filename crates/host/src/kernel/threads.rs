@@ -250,17 +250,39 @@ pub fn ke_set_affinity_thread(rt: &Runtime, c: &mut Context) {
     ret(c, prev);
 }
 
+/// The base priority increment of a thread at normal priority.
+const NORMAL_PRIORITY: u32 = 0;
+
+/// Priorities are not kept: host threads all run at one priority, so the
+/// previous priority is always normal.
 pub fn ke_set_base_priority_thread(_: &Runtime, c: &mut Context) {
-    ret(c, 0);
+    ret(c, NORMAL_PRIORITY);
+}
+
+/// Every thread reports normal priority (see [`ke_set_base_priority_thread`]).
+pub fn ke_query_base_priority_thread(_: &Runtime, c: &mut Context) {
+    ret(c, NORMAL_PRIORITY);
 }
 
 pub fn ke_set_disable_boost_thread(_: &Runtime, c: &mut Context) {
     ret(c, 0);
 }
 
-/// 1 = title process.
+/// The process type of a title.
+const TITLE_PROCESS: u32 = 1;
+
+/// Always a title process: a title's graphics runtime picks its code paths
+/// by this, and the ones for a title are those that work here.
 pub fn ke_get_current_process_type(_: &Runtime, c: &mut Context) {
-    ret(c, 1);
+    ret(c, TITLE_PROCESS);
+}
+
+/// Ignored, so [`ke_get_current_process_type`] keeps answering a title.
+pub fn ke_set_current_process_type(_: &Runtime, _: &mut Context) {}
+
+pub fn nt_yield_execution(_: &Runtime, c: &mut Context) {
+    std::thread::yield_now();
+    ret(c, STATUS_SUCCESS);
 }
 
 /// Converts a kernel timeout (100 ns units; negative is relative, positive
