@@ -280,7 +280,7 @@ fn mem_write_after_the_resolve_takes_the_guest_path() {
 }
 
 /// A fetch of the destination as a format the GPU does not decode
-/// (k_5_6_5) takes the guest path; the same-bits k_8_8_8_8_A view and
+/// (k_6_5_5) takes the guest path; the same-bits k_8_8_8_8_A view and
 /// k_2_10_10_10 are decoded there.
 #[test]
 fn other_fetch_formats_take_the_guest_path() {
@@ -911,8 +911,6 @@ const FETCH_2_10_10_10: u32 = 7;
 const FETCH_2_10_10_10_AS_16_16_16_16: u32 = 54;
 const FETCH_16_16: u32 = 25;
 const FETCH_16_16_16_16: u32 = 26;
-/// Fetch sign bits of X, Y, Z and W all signed (TextureSign 1).
-const ALL_SIGNED: u32 = 0x55 << 2;
 
 /// A 16-bit fixed-point target holding negatives resolved to and fetched
 /// as k_16_16_16_16 read unsigned, as a light buffer and its bloom
@@ -1418,7 +1416,7 @@ const MIP: u32 = DEST + W * H * 8;
 /// one mip at MIP, sampling levels `min`..=1, all filters linear.
 fn mip_fetch(min: u32) -> [u32; 6] {
     let mut f = fetch(FETCH_16_16_16_16_EXPAND, 2, IDENTITY);
-    f[0] |= 0x55 << 2;
+    f[0] |= ALL_SIGNED;
     f[3] |= 1 | (1 << 19) | (1 << 21) | (1 << 23);
     f[4] = (min << 2) | (1 << 6);
     f[5] |= MIP;

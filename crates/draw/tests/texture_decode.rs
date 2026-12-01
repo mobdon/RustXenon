@@ -15,12 +15,20 @@ const ZX1Y: u16 = 4 | (5 << 6) | (1 << 9);
 /// Fetch constant of a 64x64 texture of `format`, tiled or linear, with
 /// mip levels `min` to 6 (32x32 down to 1x1) after the base.
 fn fetch(format: u32, endian: u32, swizzle: u16, tiled: bool, min: u32) -> [u32; 6] {
+    let mut c = level_fetch(format, endian, swizzle, tiled, 64, 64);
+    c[4] = (min << 2) | (6 << 6);
+    c
+}
+
+/// Fetch constant of one `w` x `h` level of `format` and no mips, tiled
+/// or linear, at pitch `w` (a multiple of 32).
+fn level_fetch(format: u32, endian: u32, swizzle: u16, tiled: bool, w: u32, h: u32) -> [u32; 6] {
     [
-        2 | (2 << 22) | (u32::from(tiled) << 31), // pitch 64
+        2 | ((w >> 5) << 22) | (u32::from(tiled) << 31),
         format | (endian << 6) | TEXTURE,
-        63 | (63 << 13),
+        (w - 1) | ((h - 1) << 13),
         u32::from(swizzle) << 1,
-        (min << 2) | (6 << 6),
+        0,
         DEST | (1 << 9), // mip address, 2D
     ]
 }
@@ -119,9 +127,6 @@ fn floats_decode_on_the_gpu_as_on_the_cpu() {
     }
 }
 
-/// Fetch sign bits (dword 0) of X, Y, Z and W all signed (TextureSign 1).
-const ALL_SIGNED: u32 = 0x55 << 2;
-
 /// k_16_16_16_16 and k_16_16 read unsigned and with every component
 /// signed, to 32- and 16-bit float hosts, over guest bytes holding every
 /// 16-bit value: unorm and snorm round as the CPU's f32 division does.
@@ -138,11 +143,8 @@ fn fixed16_decodes_on_the_gpu_as_on_the_cpu() {
                 (ALL_SIGNED, 1, IDENTITY),
                 (ALL_SIGNED, 2, ZX1Y),
             ] {
-                // One ROW x rows level, no mips.
-                let mut c = fetch(format, endian, swizzle, true, 0);
-                c[0] = (c[0] & !(0x1FF << 22)) | ((ROW >> 5) << 22) | sign;
-                c[2] = (ROW - 1) | ((rows - 1) << 13);
-                c[4] = 0;
+                let mut c = level_fetch(format, endian, swizzle, true, ROW, rows);
+                c[0] |= sign;
                 let Some((gpu, levels)) = same_texels_of(c, &every_value, float32) else {
                     return;
                 };
@@ -186,7 +188,7 @@ fn bc_blocks_detile_on_the_gpu_as_on_the_cpu() {
 /// Linear layouts and other formats stay on the CPU.
 #[test]
 fn other_layouts_decode_on_the_cpu() {
-    // k_8_8_8_8 linear, k_5_6_5 tiled
+    // k_8_8_8_8 linear, k_6_5_5 tiled
     for c in [
         fetch(6, 2, IDENTITY, false, 0),
         fetch(5, 1, IDENTITY, true, 0),
