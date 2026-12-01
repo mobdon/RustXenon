@@ -303,6 +303,8 @@ fn start_vblank(rt: std::sync::Arc<Runtime>, irq: std::sync::Arc<Mutex<Context>>
         .filter(|_| std::env::var("XENON_VBLANK").as_deref() != Ok("timer"));
     let spawned = std::thread::Builder::new()
         .name("vblank".into())
+        // It runs the title's interrupt callback (and DPCs it inserts).
+        .stack_size(xenon_rt::runtime::THREAD_STACK)
         .spawn(move || {
             use std::sync::mpsc::RecvTimeoutError;
             let mut display = window.clone().map(start_display_vsync);
@@ -359,6 +361,8 @@ pub fn start(rt: std::sync::Arc<Runtime>) {
     let _ = gpu_to_cpu;
     std::thread::Builder::new()
         .name("gpu".into())
+        // It runs the title's interrupt callback (and DPCs it inserts).
+        .stack_size(xenon_rt::runtime::THREAD_STACK)
         .spawn(move || {
             let (ctx, _) = super::threads::new_context(&rt, 64 << 10);
             let irq = std::sync::Arc::new(Mutex::new(ctx));

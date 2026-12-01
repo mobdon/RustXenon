@@ -22,6 +22,8 @@ pub fn x_audio_register_render_driver_client(rt: &Runtime, c: &mut Context) {
         let rt = crate::runtime();
         std::thread::Builder::new()
             .name(format!("audio-{n}"))
+            // It runs the title's render callback.
+            .stack_size(xenon_rt::runtime::THREAD_STACK)
             .spawn(move || {
                 let (base, _) = super::threads::new_context(&rt, 64 << 10);
                 let period = std::time::Duration::from_nanos(5_333_333);

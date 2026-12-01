@@ -20,10 +20,10 @@ use crate::{Context, GuestMemory};
 /// A recompiled (or hand-written override) guest function.
 pub type GuestFn = fn(&Runtime, &mut Context);
 
-/// Host stack for each guest thread. Recompiled code nests host calls as
-/// deep as the guest does, with larger frames; the guest's own stack lives
-/// in guest memory.
-const THREAD_STACK: usize = 16 << 20;
+/// Host stack for each guest thread, and for each host thread that runs
+/// guest callbacks. Recompiled code nests host calls as deep as the guest
+/// does, with larger frames; the guest's own stack lives in guest memory.
+pub const THREAD_STACK: usize = 16 << 20;
 
 /// Largest flat call table, in slots (8 bytes each): 128 MB of host memory,
 /// 64 MB of guest code. A larger span keeps the hash maps only.
