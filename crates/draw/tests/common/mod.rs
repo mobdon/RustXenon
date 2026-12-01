@@ -264,6 +264,10 @@ pub const COPY_NULL: u32 = 3 << 20;
 pub const CLEAR_COLOR: u32 = 1 << 8;
 pub const CLEAR_DEPTH: u32 = 1 << 9;
 
+/// Texture fetch constant sign bits (dword 0) of X, Y, Z and W all signed
+/// (TextureSign 1).
+pub const ALL_SIGNED: u32 = 0x55 << 2;
+
 /// RB_COPY_DEST_INFO: k8in32, `format` (`xenos::ColorFormat`), exponent
 /// bias (6-bit signed) and red/blue swap.
 pub fn dest_info(format: u32, exp_bias: i32, swap: bool) -> u32 {

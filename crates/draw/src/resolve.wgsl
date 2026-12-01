@@ -419,9 +419,8 @@ struct DecodeParams {
     // Rgba16Float, 2 k_16_16_16_16_FLOAT to Rgba16Float, 3 k_24_8 and 5
     // k_24_8_FLOAT to Rgba32Float, 4 k_24_8 and 6 k_24_8_FLOAT to
     // Rgba16Float, 7 k_16_16_FLOAT to Rgba16Float, 8 k_32_32_FLOAT to
-    // Rgba32Float, 9 k_32_32_FLOAT to Rgba16Float; 10 to 17 the 16-bit
-    // fixed-point formats (is_fixed16_mode): k_16_16_16_16 (+0) or k_16_16
-    // (+2), unorm (+0) or snorm (+1), to Rgba32Float (+0) or Rgba16Float (+4).
+    // Rgba32Float, 9 k_32_32_FLOAT to Rgba16Float; from FIXED16_MODE the
+    // 16-bit fixed-point formats (is_fixed16_mode).
     mode: u32,
     // Texels out per texel read on each axis (0 as 1): a guest texture
     // drawn at a scale above 1 where no scaled copy holds its rows.
@@ -533,22 +532,37 @@ fn decode_float(@builtin(global_invocation_id) id: vec3<u32>) {
 
 // The decode_float modes that make Rgba32Float texels.
 fn is_f32_mode() -> bool {
-    let fixed32 = is_fixed16_mode() && dp.mode < FIXED16_MODE + 4u;
+    let fixed32 = is_fixed16_mode() && !fixed16_has(FIXED16_TO_HALF);
     return dp.mode == 0u || dp.mode == 3u || dp.mode == 5u || dp.mode == 8u || fixed32;
 }
 
-// The first decode_float mode of the 16-bit fixed-point formats.
+// The first decode_float mode of the 16-bit fixed-point formats; the
+// FIXED16_* bits added to it pick the variant, FIXED16_MODES modes in all.
+// texel_decode in lib.rs builds the modes from Rust constants with the
+// same names and values: change both together.
 const FIXED16_MODE: u32 = 10u;
+// Every field read as snorm, not unorm.
+const FIXED16_SNORM: u32 = 1u;
+// k_16_16 (two fields, read as XYYY), not k_16_16_16_16.
+const FIXED16_TWO_FIELDS: u32 = 2u;
+// To Rgba16Float, not Rgba32Float.
+const FIXED16_TO_HALF: u32 = 4u;
+const FIXED16_MODES: u32 = 8u;
 
 fn is_fixed16_mode() -> bool {
-    return dp.mode >= FIXED16_MODE && dp.mode < FIXED16_MODE + 8u;
+    return dp.mode >= FIXED16_MODE && dp.mode < FIXED16_MODE + FIXED16_MODES;
+}
+
+// Whether the fixed-point mode has variant `bit` (a FIXED16_* bit).
+fn fixed16_has(bit: u32) -> bool {
+    return ((dp.mode - FIXED16_MODE) & bit) != 0u;
 }
 
 // A 16-bit fixed-point field as xenon_texture convert::texel reads it:
 // unorm, or in the snorm modes two's complement over 32767 with the most
 // negative clamped to -1.
 fn fixed16(raw: u32) -> f32 {
-    if ((dp.mode - FIXED16_MODE) & 1u) == 0u {
+    if !fixed16_has(FIXED16_SNORM) {
         return unorm_exact(raw, 16u);
     }
     if raw == 0x8000u {
@@ -616,7 +630,7 @@ fn texel_float(id: vec2<u32>) -> vec4<u32> {
     var one = 0x3F800000u;
     let fixed = is_fixed16_mode();
     if dp.mode == 2u || dp.mode == 7u || fixed {
-        if dp.mode == 2u || (fixed && ((dp.mode - FIXED16_MODE) & 2u) == 0u) {
+        if dp.mode == 2u || (fixed && !fixed16_has(FIXED16_TWO_FIELDS)) {
             let o = dp.offset + (tiled_b(x, y, dp.pitch, 3u) >> 2u);
             let lo = swap_endian(guest[o], dp.endian);
             let hi = swap_endian(guest[o + 1u], dp.endian);
