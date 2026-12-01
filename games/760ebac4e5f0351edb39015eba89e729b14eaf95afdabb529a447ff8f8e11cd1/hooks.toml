@@ -137,15 +137,25 @@ script_set_char_velocity = 0x825c5cf0
 # Gives a player another model, which must be loaded (player, model hash;
 # 0 is the game's own).
 script_set_player_model = 0x825b43b8
-# Not a native: runs for each bullet hit, and makes the explosion of an
-# exploding bullet. It reads the two [data] entries below first.
-bullet_hit = 0x826560c8
+# An explosion at a point (x, y, z, kind, size, sound flag, hidden flag,
+# camera shake). Kind 0, size 1.0, -1.0 shake: as the game's own exploding
+# sniper rounds.
+script_add_explosion = 0x8257ff80
+# Not a native: applies the hits of one shot or blow (r4 the shooter, r6 a
+# list of up to 40 hits of 0x60 bytes in order along the shot, each a word
+# that is 0 for no hit and the point hit at +0x10; r7 how many). It only
+# reads the list.
+weapon_hits = 0x8226e598
+# Not a native: the player's character (-> its address; 0 for none). It
+# takes nothing and only reads.
+player_character = 0x8225cf80
 
 [data]
-# The add-on pack the game runs, as a word (0 is the base game).
-addon_pack = 0x82b39504
-# A byte that is not 0 while the game's own explosive bullets cheat is on.
-explosive_bullets = 0x82bf9a97
+# Not data: where the game's code goes on after it calls weapon_hits for a
+# gun's shot, one that hits at once and a travelling bullet (sniper
+# rifles). Its other calls are blows and vehicles' guns.
+instant_hit_return = 0x8226f314
+delayed_hit_return = 0x8226efc8
 
 # The final composite blends in a blur by depth; its c211 sets the ramp
 # from near to far. All zero leaves far scenery sharp. The game has four

@@ -36,7 +36,8 @@ fn no_blur_in(text: &str, sha256: &str) -> Vec<xenon_draw::PsConstant> {
 
 /// One of a hook file's tables of role names and guest addresses.
 type Table = fn(&xenon_recomp::hooks::Hooks) -> &std::collections::BTreeMap<String, u32>;
-/// The functions by role, and the pieces of the game's data by role.
+/// The functions by role, and the other addresses by role: pieces of the
+/// game's data, and places in its code such as where a call returns.
 const HOOKS: Table = |h| &h.hooks;
 const DATA: Table = |h| &h.data;
 
@@ -71,8 +72,9 @@ pub(crate) fn roles<const N: usize>(sha256: &str, names: [&str; N]) -> Option<[u
     all(each_role(sha256, names))
 }
 
-/// The addresses of the pieces of the game's data `names` (the hook file's
-/// `[data]`) for the executable `sha256`, when it names them all.
+/// The addresses of the roles `names` in the hook file's `[data]` (pieces
+/// of the game's data, or places in its code that are not function starts)
+/// for the executable `sha256`, when it names them all.
 pub(crate) fn data<const N: usize>(sha256: &str, names: [&str; N]) -> Option<[u32; N]> {
     hook_file(sha256).and_then(|t| all(each_in(t, sha256, DATA, names)))
 }

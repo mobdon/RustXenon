@@ -138,13 +138,21 @@ enum N {
     /// Builds a player a new character with another model; 0 is the
     /// game's own. It does not check that the model is loaded.
     SetPlayerModel,
-    /// Not a native: the game runs it for each bullet hit, and it makes
-    /// the explosion of an exploding bullet. Wrapped, never called.
-    BulletHit,
+    /// An explosion at a point: x, y, z, its kind, size, sound, whether
+    /// it is hidden, and its camera shake.
+    AddExplosion,
+    /// Not a native: the game hands it the hits of each shot (r4 the
+    /// shooter, r6 the hit list, r7 its length), and of other blows.
+    /// Wrapped, never called.
+    WeaponHits,
+    /// Not a native: the address of the player's character, as its
+    /// result; 0 while there is none. It only reads, so the wrapper of
+    /// [`N::WeaponHits`] calls it on whatever thread the game shoots on.
+    PlayerCharacter,
 }
 
 /// Each native's role name, in the order of [`N`].
-const ROLES: [(N, &str); 64] = [
+const ROLES: [(N, &str); 66] = [
     (N::Wait, "script_wait"),
     (N::GameTimer, "script_game_timer"),
     (N::AddMoney, "script_add_money"),
@@ -208,7 +216,9 @@ const ROLES: [(N, &str); 64] = [
     (N::CharVelocity, "script_char_velocity"),
     (N::SetCharVelocity, "script_set_char_velocity"),
     (N::SetPlayerModel, "script_set_player_model"),
-    (N::BulletHit, "bullet_hit"),
+    (N::AddExplosion, "script_add_explosion"),
+    (N::WeaponHits, "weapon_hits"),
+    (N::PlayerCharacter, "player_character"),
 ];
 /// How many of [`ROLES`], from the first, the menu cannot run without. A
 /// game's hook file may lack any role after them, or the build its
@@ -226,11 +236,36 @@ const TELEPORT: [N; 6] = [
     N::SetCharPosition,
 ];
 const SUPER_JUMP: [N; 3] = [N::CharInAir, N::CharVelocity, N::SetCharVelocity];
-/// The pieces of the game's data the explosive bullets toggle sets, by role
-/// in the hook file's `[data]`: the word holding the add-on pack the game
-/// runs, and the byte that is not 0 while the game's own explosive bullets
-/// cheat is on.
-const BULLET_DATA: [&str; 2] = ["addon_pack", "explosive_bullets"];
+/// What the explosive bullets row needs: [`N::WeaponHits`] is [`ABSENT`]
+/// unless it was wrapped, which needs [`N::PlayerCharacter`] too.
+const EXPLOSIVE_BULLETS: [N; 2] = [N::WeaponHits, N::AddExplosion];
+/// Where the game's code goes on after its call of [`N::WeaponHits`] for a
+/// gun's shot, by role in the hook file's `[data]`: a shot that hits at
+/// once, and a travelling bullet (sniper rifles). Its other calls are
+/// blows and vehicles' guns.
+const SHOT_RETURNS: [&str; 2] = ["instant_hit_return", "delayed_hit_return"];
+/// A shot's hit list as [`N::WeaponHits`] gets it: entries of `HIT_BYTES`,
+/// at most `MAX_HITS`, in order along the shot, so things it went through
+/// (glass) come first. Each starts with a word that is 0 for no hit; the
+/// point hit, x, y and z, is at `HIT_POINT`.
+const HIT_BYTES: u32 = 0x60;
+const MAX_HITS: u32 = 40;
+const HIT_POINT: u32 = 0x10;
+/// The most impacts waiting for their explosion: the game keeps no more
+/// than 8 explosions of this kind at once and drops the rest.
+const MAX_IMPACTS: usize = 8;
+/// The explosion at an impact, as the game's own exploding sniper rounds
+/// make it: its first kind (a grenade's), at the kind's own size, heard,
+/// not hidden, with the kind's own camera shake.
+const IMPACT_KIND: u32 = 0;
+const IMPACT_SIZE: f32 = 1.0;
+const IMPACT_HEARD: u32 = 1;
+const IMPACT_HIDDEN: u32 = 0;
+const IMPACT_SHAKE: f32 = -1.0;
+/// No impact this close to the player explodes (the game's units, metres).
+/// In runs, a blast 1.7 m away killed the player and one 6.5 m away still
+/// knocked them back and hurt them.
+const SAFE_DISTANCE: f32 = 8.0;
 
 /// Text lines: the title, the largest tab's rows, the status line and the
 /// tab names, with room to spare.
@@ -321,18 +356,15 @@ const AT_ONCE: u32 = 1;
 static STATE: Mutex<Option<Cheats>> = Mutex::new(None);
 static WAIT: OnceLock<GuestFn> = OnceLock::new();
 static HASH_KEY: OnceLock<GuestFn> = OnceLock::new();
-static BULLET_HIT: OnceLock<GuestFn> = OnceLock::new();
-/// What [`bullet_hit`] sets around the game's function.
-static BULLETS: OnceLock<Bullets> = OnceLock::new();
-/// Whether the explosive bullets toggle is on. The game handles a bullet
-/// hit on a thread of its own choosing, which cannot wait for the menu.
+static WEAPON_HITS: OnceLock<GuestFn> = OnceLock::new();
+/// What [`weapon_hits`] needs of the game.
+static SHOTS: OnceLock<Shots> = OnceLock::new();
+/// Whether the explosive bullets toggle is on. The game handles a shot on
+/// a thread of its own choosing, which cannot wait for the menu.
 static EXPLOSIVE: AtomicBool = AtomicBool::new(false);
-/// The bullet hits now inside the game's function with the toggle on, on
-/// any thread, and what they changed.
-static HITS: Mutex<Hits> = Mutex::new(Hits {
-    inside: 0,
-    before: (0, 0),
-});
+/// Where the player's shots stopped since the menu's last tick, which
+/// makes their explosions: natives are called from a script only.
+static IMPACTS: Mutex<Vec<[f32; 3]>> = Mutex::new(Vec::new());
 /// The menu's number was dialled; the next tick opens the menu.
 static DIALLED: AtomicBool = AtomicBool::new(false);
 /// Whether the menu is installed, for [`game_pad`].
@@ -367,10 +399,10 @@ pub fn install(rt: &mut Runtime, sha256: &str, home: &Path, net: NetMode) {
     if let Some(i) = natives[..REQUIRED].iter().position(|&a| a == ABSENT) {
         return log(&format!("off: this build lacks the native {}", names[i]));
     }
-    let hit = &mut natives[N::BulletHit as usize];
-    let data = crate::hook_roles::data(sha256, BULLET_DATA);
-    if !wrap_bullet_hit(rt, *hit, config.explosive_bullets_pack, data) {
-        *hit = ABSENT;
+    let (hits, player_character) = (N::WeaponHits as usize, natives[N::PlayerCharacter as usize]);
+    let returns = crate::hook_roles::data(sha256, SHOT_RETURNS);
+    if !wrap_weapon_hits(rt, natives[hits], player_character, returns) {
+        natives[hits] = ABSENT;
     }
     let block = crate::kernel::k().pool_alloc(rt, BLOCK_BYTES);
     *STATE.lock().unwrap() = Some(Cheats::new(rt, natives, block, config, dir));
@@ -384,13 +416,11 @@ pub fn install(rt: &mut Runtime, sha256: &str, home: &Path, net: NetMode) {
     log("on: click both sticks (C and X on the keyboard) to open it");
 }
 
-/// The add-on pack and the flag the game checks before it makes a bullet
-/// explode, and where it reads them.
-struct Bullets {
-    pack_at: u32,
-    /// The pack whose bullets may explode.
-    pack: u32,
-    flag_at: u32,
+/// Where the game's calls of [`N::WeaponHits`] for a gun's shot return to,
+/// and its function that names the player's character.
+struct Shots {
+    returns: [u32; 2],
+    player_character: u32,
 }
 
 /// Whether the byte at `at` is none of the game's to read: past its
@@ -400,80 +430,89 @@ fn outside(rt: &Runtime, at: u32) -> bool {
     at as usize >= rt.mem.len() || !xenon_rt::guard::readable(at, 1)
 }
 
-/// Wraps the game's bullet-hit function at `hit` for the explosive bullets
-/// toggle, when the game has one, the player's file names the `pack` whose
-/// bullets may explode and the hook file names `data`, the addresses of
-/// [`BULLET_DATA`]. Returns whether it did: without, the menu has no such
-/// row.
-fn wrap_bullet_hit(rt: &mut Runtime, hit: u32, pack: Option<u32>, data: Option<[u32; 2]>) -> bool {
-    let (Some(pack), Some([pack_at, flag_at])) = (pack, data) else {
+/// Wraps the game's function at `hits`, the role of [`N::WeaponHits`], for
+/// the explosive bullets toggle, when the game has it, the function
+/// `player_character` of [`N::PlayerCharacter`] and the `returns` of [`SHOT_RETURNS`].
+/// Returns whether it did: without, the menu has no such row.
+fn wrap_weapon_hits(
+    rt: &mut Runtime,
+    hits: u32,
+    player_character: u32,
+    returns: Option<[u32; 2]>,
+) -> bool {
+    let Some(returns) = returns.filter(|_| hits != ABSENT && player_character != ABSENT) else {
         return false;
     };
-    let pack_end = pack_at.saturating_add(3);
-    if hit == ABSENT || [pack_at, pack_end, flag_at].iter().any(|&a| outside(rt, a)) {
-        return false;
-    }
-    let _ = BULLETS.set(Bullets {
-        pack_at,
-        pack,
-        flag_at,
+    let _ = SHOTS.set(Shots {
+        returns,
+        player_character,
     });
-    crate::hook_roles::wrap(rt, [hit], [(&BULLET_HIT, bullet_hit)], "cheat menu");
+    crate::hook_roles::wrap(rt, [hits], [(&WEAPON_HITS, weapon_hits)], "cheat menu");
     true
 }
 
-/// The wrapped bullet-hit function. The game makes a bullet explode only
-/// while it runs one add-on pack and its own explosive bullets cheat is on.
-/// While the menu's toggle is on, both read so for this one call, in any
-/// pack. The game's own flag is put back, so nothing that clears it (a
-/// death, a save load) switches the toggle off, and the game's own cheat
-/// still works alone.
-// shortcut: game code on another thread that reads the pack word during the call sees the add-on's number, and a change it makes to the word or the flag then is undone, wrap the check's own read if anything else changes while shooting.
-fn bullet_hit(rt: &Runtime, c: &mut Context) {
-    let original = BULLET_HIT.get().unwrap();
+/// The wrapped [`N::WeaponHits`]. While the toggle is on, a shot of the
+/// player's gun notes where it stopped, and the menu's next tick makes an
+/// explosion there. Every gun's shot comes here; the game's own exploding
+/// rounds go off in one pack, for sniper rifles only.
+fn weapon_hits(rt: &Runtime, c: &mut Context) {
     let on = EXPLOSIVE.load(Ordering::Relaxed);
-    let Some(b) = BULLETS.get().filter(|_| on) else {
-        return original(rt, c);
+    let shot = SHOTS
+        .get()
+        .filter(|s| on && s.returns.contains(&(c.lr as u32)));
+    if let Some(s) = shot {
+        note_impact(rt, c, s);
+    }
+    (WEAPON_HITS.get().unwrap())(rt, c)
+}
+
+/// Notes where the shot in `c`'s arguments stopped, when the player fired
+/// it and it hit something.
+fn note_impact(rt: &Runtime, c: &Context, s: &Shots) {
+    let Some(at) = impact(&rt.mem, c.r[6] as u32, c.r[7] as u32 as i32) else {
+        return;
     };
-    hit_starts(&rt.mem, b);
-    original(rt, c);
-    hit_ends(&rt.mem, b);
-}
-
-/// The bullet hits inside the game's function with the toggle on. Hits on
-/// two threads can overlap: were each to put back what it found, the later
-/// one would put back what the earlier one set, for good.
-struct Hits {
-    inside: u32,
-    /// The pack word and the flag before the first of them.
-    before: (u32, u8),
-}
-
-/// [`HITS`]; a panic in one hit leaves it usable for the next.
-fn hits() -> std::sync::MutexGuard<'static, Hits> {
-    HITS.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// A hit goes into the game's function: the first one in keeps what the
-/// game has at `b`'s addresses and sets what makes a bullet explode.
-fn hit_starts(m: &xenon_rt::GuestMemory, b: &Bullets) {
-    let mut hits = hits();
-    if hits.inside == 0 {
-        hits.before = (m.read_u32(b.pack_at), m.read_u8(b.flag_at));
-        m.write_u32(b.pack_at, b.pack);
-        m.write_u8(b.flag_at, 1);
+    // Only compared, never read: the shooter may be a vehicle.
+    let shooter = c.r[4] as u32;
+    if shooter == 0 || shooter != player_character(rt, c, s.player_character) {
+        return;
     }
-    hits.inside += 1;
+    let mut impacts = impacts();
+    if impacts.len() < MAX_IMPACTS {
+        impacts.push(at);
+    }
 }
 
-/// A hit comes back out: the last one out puts the game's own back.
-fn hit_ends(m: &xenon_rt::GuestMemory, b: &Bullets) {
-    let mut hits = hits();
-    hits.inside -= 1;
-    if hits.inside == 0 {
-        m.write_u32(b.pack_at, hits.before.0);
-        m.write_u8(b.flag_at, hits.before.1);
-    }
+/// The address of the player's character, from the game's own function at
+/// `at`, run on a copy of the shot's context `c`; 0 for none.
+fn player_character(rt: &Runtime, c: &Context, at: u32) -> u32 {
+    let mut own = c.clone();
+    rt.call(&mut own, at);
+    own.r[3] as u32
+}
+
+/// Where a shot stopped: the point of the last of the first `count`
+/// entries of its hit list at `list` that hit something, as those before
+/// it are things it went through. None for a miss.
+fn impact(m: &xenon_rt::GuestMemory, list: u32, count: i32) -> Option<[f32; 3]> {
+    let count = count.clamp(0, MAX_HITS as i32) as u32;
+    let hit = (0..count)
+        .rev()
+        .map(|i| list + i * HIT_BYTES)
+        .find(|&e| m.read_u32(e) != 0)?;
+    let word = |k: u32| f32::from_bits(m.read_u32(hit + HIT_POINT + 4 * k));
+    Some([word(0), word(1), word(2)])
+}
+
+/// Whether the points `a` and `b` are closer than [`SAFE_DISTANCE`].
+fn near(a: [f32; 3], b: [f32; 3]) -> bool {
+    let squared: f32 = (0..3).map(|i| (a[i] - b[i]).powi(2)).sum();
+    squared < SAFE_DISTANCE * SAFE_DISTANCE
+}
+
+/// [`IMPACTS`]; a panic while one is noted leaves it usable for the next.
+fn impacts() -> std::sync::MutexGuard<'static, Vec<[f32; 3]>> {
+    IMPACTS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// A line in the game's log, under the mod's name.
@@ -771,7 +810,7 @@ impl Cheats {
         let (toggle, models) = (Row::Toggle, c.models.len());
         let extra = [
             (
-                self.has(&[N::BulletHit]),
+                self.has(&EXPLOSIVE_BULLETS),
                 Tab::Weapons,
                 toggle(Toggle::ExplosiveBullets),
                 0,
@@ -847,11 +886,13 @@ impl Cheats {
         if before.is_some_and(|b| !reached(now, b)) {
             // A save load set the game's clock back to the save's. What was
             // timed on the old clock would wait for it to catch up, for
-            // hours: the refresh is due now, and the message and the
-            // vehicle being loaded belong to the game that was left.
+            // hours: the refresh is due now, and the message, the vehicle
+            // being loaded and the shots' impacts belong to the game that
+            // was left.
             self.refresh_at = now;
             self.status = None;
             self.loading = None;
+            impacts().clear();
         }
         (before != Some(now)).then_some(now)
     }
@@ -860,6 +901,8 @@ impl Cheats {
     /// (None until a script names them) holding `buttons`: the toggles
     /// that are on, a pending spawn, the asked-for action and the drawing.
     fn tick(&mut self, rt: &Runtime, c: &mut Context, now: u32, player: Option<u32>, buttons: u16) {
+        // Taken every frame, first, so none waits for a later frame.
+        let impacts = std::mem::take(&mut *impacts());
         let Some(player) = player else {
             return;
         };
@@ -872,17 +915,7 @@ impl Cheats {
         // nothing of the old pack may be asked for after that. Not with the
         // refresh below: a save load sets the game's clock to the save's,
         // which can put the next refresh hours off.
-        let pack = {
-            // Not while a bullet hit on another thread has the pack word
-            // set, and none may set it while the game is asked: the menu
-            // would start over for a pack the game does not run.
-            let hits = hits();
-            if hits.inside == 0 {
-                self.call(rt, c, N::Pack, []).result
-            } else {
-                self.pack
-            }
-        };
+        let pack = self.call(rt, c, N::Pack, []).result;
         if pack != self.pack {
             self.use_pack(rt, pack);
         }
@@ -920,6 +953,9 @@ impl Cheats {
         let Some(me) = self.fresh(rt, c, me) else {
             return;
         };
+        if explosive && !impacts.is_empty() {
+            self.explode(rt, c, me, &impacts);
+        }
         if self.menu.is_open() {
             self.draw(rt, c, me, now);
         }
@@ -927,6 +963,25 @@ impl Cheats {
 
     fn say(&mut self, text: String, now: u32) {
         self.status = Some((text, now.wrapping_add(STATUS_MS)));
+    }
+
+    /// An explosion at each of `impacts`, where shots of the player's
+    /// stopped, but none within [`SAFE_DISTANCE`] of the player `me`.
+    fn explode(&self, rt: &Runtime, c: &mut Context, me: Me, impacts: &[[f32; 3]]) {
+        let (f, int, slot) = (Arg::Float, Arg::Int, Arg::Slot);
+        let at = self.call(
+            rt,
+            c,
+            N::CharPosition,
+            [int(me.char), slot(0), slot(0), slot(0)],
+        );
+        let me_at = [0, 1, 2].map(|i| at.slot_f32(i));
+        let (kind, size, heard) = (int(IMPACT_KIND), f(IMPACT_SIZE), int(IMPACT_HEARD));
+        let (hidden, shake) = (int(IMPACT_HIDDEN), f(IMPACT_SHAKE));
+        for &[x, y, z] in impacts.iter().filter(|&&p| !near(p, me_at)) {
+            let args = [f(x), f(y), f(z), kind, size, heard, hidden, shake];
+            self.call(rt, c, N::AddExplosion, args);
+        }
     }
 
     fn act(&mut self, rt: &Runtime, c: &mut Context, me: Me, a: Action, now: u32) {
@@ -1646,7 +1701,7 @@ mod tests {
         let lock = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         *world_lock() = Some(World::default());
         let mut rt = Runtime::new(xenon_rt::GuestMemory::new(1 << 16));
-        let fns = fakes!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63);
+        let fns = fakes!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64 65);
         let mut natives = [0; ROLES.len()];
         for (i, f) in fns.into_iter().enumerate() {
             natives[i] = FAKE + 4 * i as u32;
@@ -2581,12 +2636,19 @@ mod tests {
         // The hook file lacks one native of several a row needs.
         s.main = full;
         let all = s.natives;
-        for n in TELEPORT {
+        let needs = [
+            (&TELEPORT[..], Row::Teleport),
+            (&EXPLOSIVE_BULLETS[..], Row::Toggle(ExplosiveBullets)),
+        ];
+        for (n, row) in needs
+            .into_iter()
+            .flat_map(|(ns, r)| ns.iter().map(move |&n| (n, r)))
+        {
             s.natives = all;
             s.natives[n as usize] = ABSENT;
             s.use_pack(&rt, 0);
             s.menu.open();
-            assert!(!has_row(&mut s, Row::Teleport), "{n:?}");
+            assert!(!has_row(&mut s, row), "{n:?}");
             assert!(has_row(&mut s, Row::Model));
         }
         // It lacks them all: the menu as it was before them, and working.
@@ -2794,94 +2856,198 @@ mod tests {
         );
     }
 
-    /// The stand-in game's pack word and explosive bullets flag, where its
-    /// bullet-hit function notes what it read of them, and the pack whose
-    /// bullets may explode.
-    const PACK_AT: u32 = 0xf010;
-    const FLAG_AT: u32 = 0xf020;
-    const SEEN: u32 = 0xf030;
-    const PACK: u32 = 2;
-    /// The game's bullet-hit function: notes the pack and flag it reads.
-    fn game_hit(rt: &Runtime, _: &mut Context) {
-        rt.mem.write_u32(SEEN, rt.mem.read_u32(PACK_AT));
-        rt.mem.write_u8(SEEN + 4, rt.mem.read_u8(FLAG_AT));
+    /// The stand-in game's shots: where its code goes on after each kind of
+    /// call of its hit function at `HITS_FN`, its function that names the
+    /// player's character at `PLAYER_CHARACTER_FN` (it reads `PLAYER_AT`), and a
+    /// shot's hit list at `HIT_LIST`. The hit function counts its runs at
+    /// `RAN`, and notes the weapon it was given (r3) at `RAN + 4`.
+    const SHOT_RETURN: u32 = FAKE - 0x300;
+    const SNIPER_RETURN: u32 = FAKE - 0x304;
+    const BLOW_RETURN: u32 = FAKE - 0x308;
+    const RETURNS: Option<[u32; 2]> = Some([SHOT_RETURN, SNIPER_RETURN]);
+    const HITS_FN: u32 = FAKE - 0x100;
+    const PLAYER_CHARACTER_FN: u32 = FAKE - 0x200;
+    const PLAYER_AT: u32 = 0xf040;
+    const RAN: u32 = 0xf050;
+    const HIT_LIST: u32 = 0xc000;
+    const PLAYER_CHARACTER: u32 = 0x4000_1230;
+    const WEAPON: u32 = 0x4000_2000;
+    /// A non-zero first word of a hit list entry: what was hit.
+    const SOMETHING: u32 = 0x4000_0100;
+    const GLASS: [f32; 3] = [1.0, 2.0, 3.0];
+    const WALL: [f32; 3] = [-4.5, 5.0, 60.25];
+    /// Points just within and just past [`SAFE_DISTANCE`] of the stand-in
+    /// game's player, who stands at 10, 20, 30.
+    const BESIDE: [f32; 3] = [10.0, 20.0 + SAFE_DISTANCE - 0.1, 30.0];
+    const JUST_PAST: [f32; 3] = [10.0, 20.0, 30.0 - SAFE_DISTANCE - 0.1];
+    const NO_BLASTS: Vec<[f32; 3]> = Vec::new();
+
+    fn game_player_character(rt: &Runtime, c: &mut Context) {
+        c.r[3] = rt.mem.read_u32(PLAYER_AT) as u64;
     }
 
-    #[test]
-    fn explosive_bullets_set_the_games_checks_for_each_hit_alone() {
-        let _ = BULLET_HIT.set(game_hit);
-        let _ = BULLETS.set(Bullets {
-            pack_at: PACK_AT,
-            pack: PACK,
-            flag_at: FLAG_AT,
+    fn game_hits(rt: &Runtime, c: &mut Context) {
+        rt.mem.write_u32(RAN, rt.mem.read_u32(RAN) + 1);
+        rt.mem.write_u32(RAN + 4, c.r[3] as u32);
+    }
+
+    /// A runtime and menu whose game has the stand-ins above, the player's
+    /// character set, and the hit function wrapped when `wrapped`.
+    fn shooting_rig(wrapped: bool) -> (Runtime, Cheats, std::sync::MutexGuard<'static, ()>) {
+        let (mut rt, s, l) = rig();
+        rt.register(HITS_FN, game_hits);
+        rt.register(PLAYER_CHARACTER_FN, game_player_character);
+        rt.mem.write_u32(PLAYER_AT, PLAYER_CHARACTER);
+        if wrapped {
+            assert!(wrap_weapon_hits(
+                &mut rt,
+                HITS_FN,
+                PLAYER_CHARACTER_FN,
+                RETURNS
+            ));
+        }
+        (rt, s, l)
+    }
+
+    /// A shot of `shooter`'s whose call of the hit function returns to
+    /// `to`, with the hit list `hits` (None: an entry that hit nothing).
+    fn shoot(rt: &Runtime, to: u32, shooter: u32, hits: &[Option<[f32; 3]>]) {
+        for (i, hit) in hits.iter().enumerate() {
+            let entry = HIT_LIST + i as u32 * HIT_BYTES;
+            rt.mem
+                .write_u32(entry, if hit.is_some() { SOMETHING } else { 0 });
+            for (k, v) in hit.unwrap_or_default().into_iter().enumerate() {
+                rt.mem
+                    .write_u32(entry + HIT_POINT + 4 * k as u32, v.to_bits());
+            }
+        }
+        let mut c = Context::new();
+        c.lr = to as u64;
+        (c.r[3], c.r[4]) = (WEAPON as u64, shooter as u64);
+        (c.r[6], c.r[7]) = (HIT_LIST as u64, hits.len() as u64);
+        rt.call(&mut c, HITS_FN);
+    }
+
+    /// The points of the next frame's explosions, each made as the game's
+    /// own exploding rounds make theirs.
+    fn blasts(rt: &Runtime, s: &mut Cheats) -> Vec<[f32; 3]> {
+        let shape = [
+            IMPACT_KIND,
+            IMPACT_SIZE.to_bits(),
+            IMPACT_HEARD,
+            IMPACT_HIDDEN,
+            IMPACT_SHAKE.to_bits(),
+        ];
+        let calls = frame(rt, s, 0);
+        let each = only(&calls, N::AddExplosion).into_iter().map(|a| {
+            assert_eq!(a[3..], shape);
+            [0, 1, 2].map(|k| f32::from_bits(a[k]))
         });
-        let (rt, mut s, _l) = rig();
-        // A bullet hits: what the game read meanwhile, and what is there
-        // afterwards.
-        let hit = |rt: &Runtime| {
-            bullet_hit(rt, &mut Context::new());
-            let m = &rt.mem;
-            let seen = (m.read_u32(SEEN), m.read_u8(SEEN + 4));
-            (seen, (m.read_u32(PACK_AT), m.read_u8(FLAG_AT)))
-        };
-        frame(&rt, &mut s, 0);
-        assert_eq!(hit(&rt), ((0, 0), (0, 0)), "off: the game's own");
-        press(&rt, &mut s, Toggle::ExplosiveBullets);
-        assert_eq!(hit(&rt), ((PACK, 1), (0, 0)), "on, and put back");
-        // What the game itself has there comes back as it was.
-        rt.mem.write_u32(PACK_AT, 1);
-        rt.mem.write_u8(FLAG_AT, 7);
-        assert_eq!(hit(&rt), ((PACK, 1), (1, 7)));
-        // The menu starting over (another pack) switches the toggle off.
-        run_pack(&rt, &mut s, 1);
-        assert_eq!(hit(&rt), ((1, 7), (1, 7)));
-        // Two hits on two threads overlap: the first one out leaves the
-        // other its checks, and the last one out puts back the game's own,
-        // not what the first one set.
-        let b = BULLETS.get().unwrap();
-        let now = |rt: &Runtime| (rt.mem.read_u32(PACK_AT), rt.mem.read_u8(FLAG_AT));
-        hit_starts(&rt.mem, b);
-        hit_starts(&rt.mem, b);
-        hit_ends(&rt.mem, b);
-        assert_eq!(now(&rt), (PACK, 1));
-        // Meanwhile the menu does not ask the game its pack: the answer
-        // may be the number set here, and the menu would start over.
-        world(|w| w.pack = PACK);
-        frame(&rt, &mut s, 0);
-        assert_eq!(s.pack, 1);
-        hit_ends(&rt.mem, b);
-        assert_eq!(now(&rt), (1, 7));
-        frame(&rt, &mut s, 0);
-        assert_eq!(s.pack, PACK, "asked again after the hit");
+        each.collect()
     }
 
     #[test]
-    fn bullet_hit_is_wrapped_only_with_all_it_needs() {
-        /// Where the stand-in game's bullet-hit function is.
-        const HIT: u32 = FAKE - 0x100;
-        const DATA: Option<[u32; 2]> = Some([PACK_AT, FLAG_AT]);
-        let (mut rt, _s, _l) = rig();
-        rt.register(HIT, game_hit);
-        let end = rt.mem.len() as u32;
-        // The pack a hit reads with the toggle on: the menu's when wrapped.
-        let seen = |rt: &Runtime| {
-            EXPLOSIVE.store(true, Ordering::Relaxed);
-            rt.call(&mut Context::new(), HIT);
-            EXPLOSIVE.store(false, Ordering::Relaxed);
-            rt.mem.read_u32(SEEN)
-        };
-        // No wrapper for a game without the hook file's data, a file
-        // without the pack, a build without the function, or data outside
-        // the game's memory (the pack word's last byte too).
-        assert!(!wrap_bullet_hit(&mut rt, HIT, Some(PACK), None));
-        assert!(!wrap_bullet_hit(&mut rt, HIT, None, DATA));
-        assert!(!wrap_bullet_hit(&mut rt, ABSENT, Some(PACK), DATA));
-        let past = Some([end - 3, FLAG_AT]);
-        assert!(!wrap_bullet_hit(&mut rt, HIT, Some(PACK), past));
-        let past = Some([PACK_AT, end]);
-        assert!(!wrap_bullet_hit(&mut rt, HIT, Some(PACK), past));
-        assert_eq!(seen(&rt), 0, "the game's function alone");
-        assert!(wrap_bullet_hit(&mut rt, HIT, Some(PACK), DATA));
-        assert_eq!(seen(&rt), PACK);
+    fn explosive_bullets_blow_up_where_the_players_shots_stop() {
+        let (rt, mut s, _l) = shooting_rig(true);
+        let ran = |rt: &Runtime| rt.mem.read_u32(RAN);
+        frame(&rt, &mut s, 0);
+        shoot(&rt, SHOT_RETURN, PLAYER_CHARACTER, &[Some(WALL)]);
+        assert_eq!((blasts(&rt, &mut s), ran(&rt)), (NO_BLASTS, 1), "off");
+        press(&rt, &mut s, Toggle::ExplosiveBullets);
+        // Through glass into a wall: one explosion, at the wall, the next
+        // frame. The game's own function still runs.
+        shoot(
+            &rt,
+            SHOT_RETURN,
+            PLAYER_CHARACTER,
+            &[Some(GLASS), Some(WALL), None],
+        );
+        assert_eq!((blasts(&rt, &mut s), ran(&rt)), (vec![WALL], 2));
+        assert_eq!(rt.mem.read_u32(RAN + 4), WEAPON, "its own arguments");
+        assert_eq!(blasts(&rt, &mut s), NO_BLASTS, "once");
+        // A sniper rifle's travelling bullet too.
+        shoot(&rt, SNIPER_RETURN, PLAYER_CHARACTER, &[Some(GLASS)]);
+        assert_eq!(blasts(&rt, &mut s), vec![GLASS]);
+        // None right beside the player, where it would knock them down.
+        shoot(&rt, SHOT_RETURN, PLAYER_CHARACTER, &[Some(BESIDE)]);
+        shoot(&rt, SHOT_RETURN, PLAYER_CHARACTER, &[Some(JUST_PAST)]);
+        assert_eq!(blasts(&rt, &mut s), vec![JUST_PAST]);
+        // Not someone else's shot, a blow or a vehicle's gun, a miss, a
+        // list that hit nothing, nor a shot while the game has no player.
+        shoot(&rt, SHOT_RETURN, PLAYER_CHARACTER + 0x10, &[Some(WALL)]);
+        shoot(&rt, BLOW_RETURN, PLAYER_CHARACTER, &[Some(WALL)]);
+        shoot(&rt, SHOT_RETURN, PLAYER_CHARACTER, &[]);
+        shoot(&rt, SHOT_RETURN, PLAYER_CHARACTER, &[None, None]);
+        rt.mem.write_u32(PLAYER_AT, 0);
+        shoot(&rt, SHOT_RETURN, 0, &[Some(WALL)]);
+        rt.mem.write_u32(PLAYER_AT, PLAYER_CHARACTER);
+        assert_eq!((blasts(&rt, &mut s), ran(&rt)), (NO_BLASTS, 10));
+        // A save load sets the game's clock back: a shot from just before
+        // it belongs to the game that was left.
+        shoot(&rt, SHOT_RETURN, PLAYER_CHARACTER, &[Some(WALL)]);
+        world(|w| w.time = 0);
+        assert_eq!(blasts(&rt, &mut s), NO_BLASTS);
+        // A burst faster than the game keeps explosions: the rest go.
+        for _ in 0..MAX_IMPACTS + 2 {
+            shoot(&rt, SHOT_RETURN, PLAYER_CHARACTER, &[Some(WALL)]);
+        }
+        assert_eq!(blasts(&rt, &mut s), vec![WALL; MAX_IMPACTS]);
+        // A shot just before the menu starts over (another pack), which
+        // switches the toggle off: no explosion, then or later.
+        shoot(&rt, SHOT_RETURN, PLAYER_CHARACTER, &[Some(WALL)]);
+        world(|w| w.pack = 1);
+        assert_eq!(blasts(&rt, &mut s), NO_BLASTS);
+        shoot(&rt, SHOT_RETURN, PLAYER_CHARACTER, &[Some(WALL)]);
+        assert_eq!(blasts(&rt, &mut s), NO_BLASTS);
+    }
+
+    #[test]
+    fn a_shot_stops_at_its_last_hit_within_the_lists_room() {
+        let m = xenon_rt::GuestMemory::new(1 << 16);
+        let entry = |i: u32| HIT_LIST + i * HIT_BYTES;
+        // The last entry there is room for, and one past it.
+        for i in [MAX_HITS - 1, MAX_HITS] {
+            m.write_u32(entry(i), SOMETHING);
+            m.write_u32(entry(i) + HIT_POINT, (i as f32).to_bits());
+        }
+        let x = |count: i32| impact(&m, HIT_LIST, count).map(|p| p[0]);
+        let last = (MAX_HITS - 1) as f32;
+        assert_eq!(x(MAX_HITS as i32 + 5), Some(last), "no further than room");
+        assert_eq!(x(MAX_HITS as i32), Some(last));
+        assert_eq!(x(MAX_HITS as i32 - 1), None);
+        assert_eq!(x(0), None);
+        assert_eq!(x(-1), None, "a count below 0 is a miss");
+    }
+
+    #[test]
+    fn weapon_hits_is_wrapped_only_with_all_it_needs() {
+        let (mut rt, mut s, _l) = shooting_rig(false);
+        frame(&rt, &mut s, 0);
+        press(&rt, &mut s, Toggle::ExplosiveBullets);
+        // No wrapper for a game without the hook file's returns, or a
+        // build without either function.
+        assert!(!wrap_weapon_hits(
+            &mut rt,
+            HITS_FN,
+            PLAYER_CHARACTER_FN,
+            None
+        ));
+        assert!(!wrap_weapon_hits(
+            &mut rt,
+            ABSENT,
+            PLAYER_CHARACTER_FN,
+            RETURNS
+        ));
+        assert!(!wrap_weapon_hits(&mut rt, HITS_FN, ABSENT, RETURNS));
+        shoot(&rt, SHOT_RETURN, PLAYER_CHARACTER, &[Some(WALL)]);
+        assert_eq!(blasts(&rt, &mut s), NO_BLASTS, "the game's function alone");
+        assert!(wrap_weapon_hits(
+            &mut rt,
+            HITS_FN,
+            PLAYER_CHARACTER_FN,
+            RETURNS
+        ));
+        shoot(&rt, SHOT_RETURN, PLAYER_CHARACTER, &[Some(WALL)]);
+        assert_eq!(blasts(&rt, &mut s), vec![WALL]);
     }
 }

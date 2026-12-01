@@ -61,7 +61,8 @@ value = [0.0, 0.0, 0.0, 0.0]
 ```
 
 Every hook address is also registered as a function start. A `[data]`
-address is not: it names data the host reads or writes at run time. Unknown keys are
+address is not: it names data the host reads or writes at run time, or a
+place in code it compares with, such as where a call returns. Unknown keys are
 an error, so a typo is caught. `xenon-recomp scan` prints the SHA-256 and
 picks this file up from `games/<sha256>/hooks.toml` by itself.
 

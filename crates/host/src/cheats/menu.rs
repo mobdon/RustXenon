@@ -80,7 +80,7 @@ pub enum Toggle {
     NoGravity,
     /// A jump on foot goes far higher.
     SuperJump,
-    /// Every bullet hit explodes.
+    /// Each shot of the player's guns explodes where it stops.
     ExplosiveBullets,
 }
 
