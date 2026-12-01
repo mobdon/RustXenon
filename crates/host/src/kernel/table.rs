@@ -619,6 +619,7 @@ pub const XAM: &[(u16, &str, GuestFn)] = &[
     (592, "XamEnumerate", xam::xam_enumerate),
     (601, "XamContentCreateEx", xam::xam_content_create_ex),
     (602, "XamContentClose", xam::xam_content_close),
+    (603, "XamContentDelete", xam::xam_content_delete),
     (
         604,
         "XamContentCreateEnumerator",
@@ -635,6 +636,11 @@ pub const XAM: &[(u16, &str, GuestFn)] = &[
         xam::xam_content_set_thumbnail,
     ),
     (610, "XamContentGetCreator", xam::xam_content_get_creator),
+    (
+        613,
+        "XamContentGetDeviceState",
+        xam::xam_content_get_device_state,
+    ),
     (640, "XamGetExecutionId", xam::xam_get_execution_id),
     (642, "XamGetSystemVersion", xam::xam_get_system_version),
     (

@@ -1589,3 +1589,64 @@ fn ducker_settings_are_zero() {
         assert_eq!(call(rt, &mut c, get, &[0]) as u32, 0x8007_0057);
     }
 }
+
+#[test]
+fn content_delete_removes_a_closed_package_only() {
+    use xenon_host::kernel::xam;
+    let e = env();
+    let rt = &e.rt;
+    let mut c = ctx(0x4_F000);
+    let data = e.game.parent().unwrap().join("data");
+    // A type no other test lists, so a left-over package changes nothing.
+    let ty = 0x0009_0000;
+    rt.mem.write_bytes(0x4_0000, b"del\0");
+    content_data(rt, 0x4_0100, ty, "To delete", "DEL1");
+    rt.mem.write_u32(0x4_F054, 0); // no request block (ninth argument)
+    let r = call(
+        rt,
+        &mut c,
+        xam::xam_content_create_ex,
+        &[0, 0x4_0000, 0x4_0100, 4, 0x4_0400, 0, 0, 0],
+    );
+    assert_eq!(r, 0);
+    let dir = data.join("content/DEL1");
+    std::fs::write(dir.join("save.bin"), b"x").unwrap();
+    let delete =
+        |c: &mut Context, p: u64, ov: u64| call(rt, c, xam::xam_content_delete, &[0, p, ov]);
+    // Open: refused, nothing removed.
+    assert_eq!(delete(&mut c, 0x4_0100, 0), 5);
+    assert!(dir.join("save.bin").exists());
+    call(rt, &mut c, xam::xam_content_close, &[0x4_0000, 0]);
+    assert_eq!(delete(&mut c, 0x4_0100, 0), 0);
+    assert!(!dir.exists());
+    assert!(!data.join("content/DEL1.meta").exists());
+    // Gone: not found, also through a request block.
+    assert_eq!(delete(&mut c, 0x4_0100, 0), 2);
+    rt.mem.write_u32(0x4_0500 + 0xC, 0); // no event
+    assert_eq!(delete(&mut c, 0x4_0100, 0x4_0500), 997);
+    assert_eq!(rt.mem.read_u32(0x4_0500), 2);
+    // A name of dots names no package: the content and data folders stay.
+    for name in [".", ".."] {
+        content_data(rt, 0x4_0100, ty, "Dots", name);
+        assert_eq!(delete(&mut c, 0x4_0100, 0), 2, "{name}");
+        assert!(data.join("content").is_dir(), "{name}");
+        assert!(data.join("cache").is_dir(), "{name}");
+    }
+}
+
+#[test]
+fn only_the_hard_disk_is_connected() {
+    use xenon_host::kernel::xam;
+    let e = env();
+    let rt = &e.rt;
+    let mut c = ctx(0x4_F000);
+    let state = xam::xam_content_get_device_state;
+    assert_eq!(call(rt, &mut c, state, &[1, 0]), 0);
+    assert_eq!(call(rt, &mut c, state, &[2, 0]), 1167);
+    rt.mem.write_u32(0x4_0000 + 0xC, 0); // no event
+    assert_eq!(call(rt, &mut c, state, &[2, 0x4_0000]), 997);
+    assert_eq!(
+        (rt.mem.read_u32(0x4_0000), rt.mem.read_u32(0x4_0018)),
+        (1167, 0x8007_048F)
+    );
+}
