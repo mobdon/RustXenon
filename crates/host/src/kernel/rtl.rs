@@ -233,6 +233,23 @@ pub fn sprintf(rt: &Runtime, c: &mut Context) {
     ret(c, s.len() as u32);
 }
 
+/// (buffer, size, format, arguments...): `sprintf` with a size limit,
+/// through the same formatter; the arguments start in r6.
+pub fn snprintf(rt: &Runtime, c: &mut Context) {
+    let (dst, n, fmt) = (arg(rt, c, 0), arg(rt, c, 1), cstr(rt, arg(rt, c, 2)));
+    let s = format(
+        rt,
+        c,
+        &fmt,
+        Args::Regs {
+            next: 6,
+            stack: c.r[1] as u32 + 0x50,
+        },
+    );
+    let r = put_limited(rt, dst, n, &s);
+    ret(c, r);
+}
+
 pub fn vsnprintf(rt: &Runtime, c: &mut Context) {
     let (dst, n, fmt, list) = (
         arg(rt, c, 0),

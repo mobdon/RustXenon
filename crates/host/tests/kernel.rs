@@ -1441,3 +1441,25 @@ fn media_player_says_the_title_controls_playback() {
 fn fill_bytes(rt: &Runtime, p: u32, n: u32) {
     rt.mem.write_bytes(p, &vec![0xCC; n as usize]);
 }
+
+#[test]
+fn snprintf_reads_arguments_from_r6_then_the_stack_and_truncates() {
+    let e = env();
+    let rt = &e.rt;
+    let mut c = ctx(0x4_F000);
+    rt.mem.write_bytes(0x4_0000, b"%d %d %d %d %d %s\0");
+    rt.mem.write_bytes(0x4_0040, b"six\0");
+    // The sixth argument is the first on the stack (sp+0x50).
+    rt.mem.write_u64(0x4_F050, 0x4_0040);
+    let args = [0x4_0100, 64, 0x4_0000, 1, 2, 3, 4, 5];
+    assert_eq!(call(rt, &mut c, rtl::snprintf, &args), 13);
+    assert_eq!(kernel::cstr(rt, 0x4_0100), "1 2 3 4 5 six");
+    // Too long: as many bytes as fit, no terminator, and -1.
+    rt.mem.write_bytes(0x4_0080, b"hello world\0");
+    fill_bytes(rt, 0x4_0200, 8);
+    let r = call(rt, &mut c, rtl::snprintf, &[0x4_0200, 5, 0x4_0080]);
+    assert_eq!(r, u64::MAX);
+    let mut b = [0u8; 6];
+    rt.mem.read_bytes(0x4_0200, &mut b);
+    assert_eq!(&b, b"hello\xCC");
+}

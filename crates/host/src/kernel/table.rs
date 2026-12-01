@@ -254,6 +254,7 @@ pub const XBOXKRNL: &[(u16, &str, GuestFn)] = &[
         rtl::rtl_nt_status_to_dos_error,
     ),
     (310, "RtlRaiseException", rtl::rtl_raise_exception),
+    (314, "_snprintf", rtl::snprintf),
     (315, "sprintf", rtl::sprintf),
     (319, "RtlTimeFieldsToTime", rtl::rtl_time_fields_to_time),
     (320, "RtlTimeToTimeFields", rtl::rtl_time_to_time_fields),
