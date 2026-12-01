@@ -265,6 +265,39 @@ fn main() {
         blocks,
     )
     .unwrap();
+    // setjmp and longjmp end to end (tests/setjmp.rs): a caller whole, and
+    // split so that the part it resumes in keeps registers in locals.
+    let (setjmp, thrower, longjmp) = (start + 0x1000, start + 0x2000, start + 0x3000);
+    // addi r3,r1,96; bl setjmp; cmpwi cr6,r3,0; beq cr6,+8; blr;
+    // bl thrower; li r3,-1; blr
+    let words = [
+        0x3861_0060,
+        0x4800_0FFD,
+        0x2F03_0000,
+        0x419A_0008,
+        0x4E80_0020,
+        0x4800_1FED,
+        0x3860_FFFF,
+        0x4E80_0020,
+    ];
+    let mut sj = String::from(xenon_recomp::emit::PRELUDE);
+    let block = xenon_recomp::emit::block_function;
+    sj.push_str(&block("sj_caller", start, &words, &[], 4000, Some(setjmp)));
+    let split = block("sj_caller_split", start, &words, &[], 2, Some(setjmp));
+    let promoted = split.matches(xenon_recomp::emit::PROMOTED).count();
+    sj.push_str(&split);
+    sj.push_str(&xenon_recomp::emit::longjmp("sj_longjmp"));
+    let _ = writeln!(
+        sj,
+        "pub const START: u32 = {start:#x};\npub const SETJMP: u32 = {setjmp:#x};\n\
+         pub const THROWER: u32 = {thrower:#x};\npub const LONGJMP: u32 = {longjmp:#x};\n\
+         pub const SJ_PROMOTED_PARTS: usize = {promoted};"
+    );
+    std::fs::write(
+        Path::new(&std::env::var("OUT_DIR").unwrap()).join("setjmp.rs"),
+        sj,
+    )
+    .unwrap();
     // Keep the build script's view of the translator fresh.
     println!("cargo:rerun-if-changed=../recomp/src");
 }
