@@ -58,6 +58,48 @@ pub struct Video {
     pub interrupt: Option<(u32, u32)>,
 }
 
+impl Video {
+    /// Sets the command ring; returns its log line when it changed, so a
+    /// title that sets the same ring again logs it once.
+    fn set_ring(&mut self, ring: u32, log2: u32) -> Option<String> {
+        let changed = (self.ring, self.ring_log2) != (ring, log2);
+        (self.ring, self.ring_log2) = (ring, log2);
+        changed.then(|| {
+            format!(
+                "[video] command ring at 0x{ring:08X}, {} dwords",
+                ring_words(log2)
+            )
+        })
+    }
+
+    /// Sets the graphics interrupt callback `f` (none when 0) with its
+    /// argument `user`; returns its log line when it changed.
+    fn set_interrupt(&mut self, f: u32, user: u32) -> Option<String> {
+        let new = (f != 0).then_some((f, user));
+        let changed = self.interrupt != new;
+        self.interrupt = new;
+        changed.then(|| match new {
+            Some(_) => {
+                format!("[video] graphics interrupt callback 0x{f:08X}, argument 0x{user:08X}")
+            }
+            None => "[video] graphics interrupt callback cleared".into(),
+        })
+    }
+}
+
+/// Dwords in a command ring of 2^(`log2` + 3) bytes, VdInitializeRingBuffer's
+/// size argument; at least 1. A size past 32 bits, which no real ring has,
+/// gives 1 rather than a shift overflow.
+fn ring_words(log2: u32) -> u32 {
+    (log2.checked_add(3))
+        .and_then(|shift| 1u32.checked_shl(shift))
+        .map_or(1, |bytes| (bytes / 4).max(1))
+}
+
+/// Graphics interrupt sources, as the title's callback gets them in r3.
+const INTERRUPT_VBLANK: u32 = 0;
+const INTERRUPT_COMMAND: u32 = 1;
+
 /// GPU register file in guest memory, and the ring write pointer register.
 pub const GPU_REGS: u32 = 0x7FC8_0000;
 
@@ -104,9 +146,11 @@ pub fn vd_get_current_display_gamma(rt: &Runtime, c: &mut Context) {
 }
 
 pub fn vd_initialize_ring_buffer(rt: &Runtime, c: &mut Context) {
-    let mut v = k().video.lock().unwrap();
-    v.ring = arg(rt, c, 0);
-    v.ring_log2 = arg(rt, c, 1);
+    let (ring, log2) = (arg(rt, c, 0), arg(rt, c, 1));
+    let line = k().video.lock().unwrap().set_ring(ring, log2);
+    if let Some(line) = line {
+        crate::log(&line);
+    }
 }
 
 pub fn vd_enable_ring_buffer_r_ptr_write_back(rt: &Runtime, c: &mut Context) {
@@ -115,7 +159,10 @@ pub fn vd_enable_ring_buffer_r_ptr_write_back(rt: &Runtime, c: &mut Context) {
 
 pub fn vd_set_graphics_interrupt_callback(rt: &Runtime, c: &mut Context) {
     let (f, user) = (arg(rt, c, 0), arg(rt, c, 1));
-    k().video.lock().unwrap().interrupt = (f != 0).then_some((f, user));
+    let line = k().video.lock().unwrap().set_interrupt(f, user);
+    if let Some(line) = line {
+        crate::log(&line);
+    }
 }
 
 pub fn vd_get_system_command_buffer(rt: &Runtime, c: &mut Context) {
@@ -213,6 +260,15 @@ fn raise(rt: &Runtime, irq: &Mutex<Context>, source: u32, cpu: u32) {
         crate::cpu_profile::interrupt(|| rt.call(&mut c, f));
         // The callback retires frames; wake a thread waiting on that.
         crate::frame_wait::frames_retired();
+    } else {
+        // Expected for vertical blanks before the title sets its callback;
+        // a command interrupt dropped this way can leave a fence unretired.
+        let why = if source == INTERRUPT_VBLANK {
+            "vertical blank with no graphics interrupt callback set; not delivered"
+        } else {
+            "command processor interrupt with no graphics interrupt callback set; not delivered"
+        };
+        super::gpu::capture::note("video", why);
     }
 }
 
@@ -220,7 +276,7 @@ fn raise(rt: &Runtime, irq: &Mutex<Context>, source: u32, cpu: u32) {
 fn vblank(rt: &Runtime, irq: &Mutex<Context>) {
     super::gpu::VBLANKS.fetch_add(1, Ordering::Relaxed);
     VBLANK_PACE.lock().unwrap().mark(Instant::now());
-    raise(rt, irq, 0, 2);
+    raise(rt, irq, INTERRUPT_VBLANK, 2);
 }
 
 /// When the vertical blank after one due at `due` is, woken at `now`: a
@@ -376,7 +432,7 @@ pub fn start(rt: std::sync::Arc<Runtime>) {
                 for mask in std::mem::take(&mut g.interrupts) {
                     for cpu in (0..6).filter(|n| mask >> n & 1 != 0) {
                         let prev = STATE.swap(3, Ordering::Relaxed);
-                        raise(&rt2, &irq, 1, cpu);
+                        raise(&rt2, &irq, INTERRUPT_COMMAND, cpu);
                         STATE.store(prev, Ordering::Relaxed);
                     }
                 }
@@ -520,7 +576,7 @@ pub fn start(rt: std::sync::Arc<Runtime>) {
                     (v.ring, v.ring_log2, v.writeback)
                 };
                 if ring != 0 {
-                    let words = ((1u32 << (log2 + 3)) / 4).max(1);
+                    let words = ring_words(log2);
                     let w = rt.mem.read_u32(GPU_REGS + 4 * CP_RB_WPTR) % words;
                     super::gpu::STATE.store(1, Ordering::Relaxed);
                     if rptr != w {
@@ -547,6 +603,41 @@ pub fn start(rt: std::sync::Arc<Runtime>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Ring and callback setup log a line when they change, not when a
+    /// title sets the same again.
+    #[test]
+    fn ring_and_callback_setup_log_once_per_change() {
+        let mut v = Video::default();
+        assert_eq!(
+            v.set_ring(0x0123_4000, 10).as_deref(),
+            Some("[video] command ring at 0x01234000, 2048 dwords")
+        );
+        assert_eq!(v.set_ring(0x0123_4000, 10), None);
+        assert!(v.set_ring(0x0123_4000, 11).is_some());
+        assert_eq!(
+            v.set_interrupt(0x8200_1000, 0x40).as_deref(),
+            Some("[video] graphics interrupt callback 0x82001000, argument 0x00000040")
+        );
+        assert_eq!(v.set_interrupt(0x8200_1000, 0x40), None);
+        assert_eq!(
+            v.set_interrupt(0, 0x40).as_deref(),
+            Some("[video] graphics interrupt callback cleared")
+        );
+        assert_eq!(v.interrupt, None);
+        // Never set: clearing changes nothing.
+        assert_eq!(Video::default().set_interrupt(0, 0), None);
+    }
+
+    /// A ring of 2^(log2 + 3) bytes; sizes past 32 bits give one dword.
+    #[test]
+    fn ring_words_follow_the_size_argument() {
+        assert_eq!(ring_words(0), 2);
+        assert_eq!(ring_words(10), 2048);
+        assert_eq!(ring_words(28), 1 << 29);
+        assert_eq!(ring_words(29), 1);
+        assert_eq!(ring_words(u32::MAX), 1);
+    }
 
     #[test]
     fn a_late_vertical_blank_skips_rather_than_bursts() {
