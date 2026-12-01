@@ -13,6 +13,8 @@ use crate::Error;
 
 /// Pitch and height of tiled storage are multiples of this many blocks.
 pub const TILE_BLOCKS: u32 = 32;
+/// Depth slices of a 3D tile (32x32 blocks by 4 slices).
+const TILE_DEPTH: u32 = 4;
 
 /// Rounds a pitch or height in blocks up to the 32-block tile size.
 pub fn align_to_tile(blocks: u32) -> u32 {
@@ -111,6 +113,87 @@ pub fn tiled_extent_2d(
             _ => 0x400 << log2,
         };
     u32::try_from(end).map_err(|_| Error::BadLayout("tiled surface larger than 4 GiB"))
+}
+
+/// Bytes a tiled 3D surface of `width` x `height` x `depth` blocks touches
+/// from its start, `height_aligned` rows (a multiple of 32) per depth
+/// slice: one past the furthest block of the 32x32x4 tile the last block
+/// is in, the furthest tile (as Xenia's `GetTiledAddressUpperBound3D`
+/// bounds it). Its blocks are checked one by one, as 3D addressing
+/// interleaves them. `pitch_blocks` is rounded up to 32.
+pub fn tiled_extent_3d(
+    width: u32,
+    height: u32,
+    depth: u32,
+    pitch_blocks: u32,
+    height_aligned: u32,
+    bytes_per_block: u32,
+) -> Result<u32, Error> {
+    let log2 = block_log2(bytes_per_block)?;
+    let pitch = aligned_pitch(pitch_blocks)?;
+    if width == 0 || height == 0 || depth == 0 {
+        return Ok(0);
+    }
+    if height_aligned % TILE_BLOCKS != 0 || height_aligned < height {
+        return Err(Error::BadLayout("3D slice height not whole tiles"));
+    }
+    let last_tile = |v: u32, size: u32| (v - 1) & !(size - 1);
+    let (x0, y0) = (
+        last_tile(width, TILE_BLOCKS),
+        last_tile(height, TILE_BLOCKS),
+    );
+    let z0 = last_tile(depth, TILE_DEPTH);
+    let mut end = 0;
+    for z in z0..z0 + TILE_DEPTH {
+        for y in y0..y0 + TILE_BLOCKS {
+            for x in x0..x0 + TILE_BLOCKS {
+                end = end.max(tiled_offset_3d(x, y, z, pitch, height_aligned, log2));
+            }
+        }
+    }
+    u32::try_from(end + u64::from(bytes_per_block))
+        .map_err(|_| Error::BadLayout("tiled surface larger than 4 GiB"))
+}
+
+/// Reads a tiled 3D surface (laid out as [`tiled_extent_3d`] says) into
+/// tightly packed rows of `width` blocks, depth slice after depth slice.
+/// `src` starts at the surface's base.
+pub fn detile_3d(
+    src: &[u8],
+    width: u32,
+    height: u32,
+    depth: u32,
+    pitch_blocks: u32,
+    height_aligned: u32,
+    bytes_per_block: u32,
+) -> Result<Vec<u8>, Error> {
+    let pitch = check_pitch(width, pitch_blocks)?;
+    let needed = tiled_extent_3d(
+        width,
+        height,
+        depth,
+        pitch_blocks,
+        height_aligned,
+        bytes_per_block,
+    )? as usize;
+    if src.len() < needed {
+        return Err(Error::TooShort {
+            needed,
+            got: src.len(),
+        });
+    }
+    let log2 = bytes_per_block.trailing_zeros();
+    let bpb = bytes_per_block as usize;
+    let mut out = Vec::with_capacity(width as usize * height as usize * depth as usize * bpb);
+    for z in 0..depth {
+        for y in 0..height {
+            for x in 0..width {
+                let at = tiled_offset_3d(x, y, z, pitch, height_aligned, log2) as usize;
+                out.extend_from_slice(&src[at..at + bpb]);
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn aligned_pitch(pitch_blocks: u32) -> Result<u32, Error> {

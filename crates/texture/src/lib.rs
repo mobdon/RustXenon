@@ -13,7 +13,9 @@
 //! 4. [`convert::to_rgba8`] per [`TextureFormat`],
 //! 5. [`convert::apply_swizzle`] with the fetch constant's swizzle.
 //!
-//! [`decode_base_level`] does all five. [`tile::tile_2d`] is the inverse
+//! [`decode_base_level`] does all five; [`decode_layers`] also for the other
+//! slices of a stacked, cube or 3D texture ([`tile::detile_3d`] for tiled
+//! 3D). [`tile::tile_2d`] is the inverse
 //! layout step, for writing resolved render targets back to guest memory.
 
 pub mod convert;
@@ -36,7 +38,7 @@ pub use format::{FormatInfo, TextureFormat};
 pub enum Error {
     /// No decoder for this format (see [`TextureFormat::can_convert`]).
     UnsupportedFormat(TextureFormat),
-    /// Only 1D and 2D (including slice 0 of stacked and cube) are decoded.
+    /// Mip levels are laid out only for 2D textures that are not stacked.
     UnsupportedDimension(Dimension),
     /// The input slice is shorter than the layout requires.
     TooShort { needed: usize, got: usize },
@@ -85,8 +87,16 @@ struct BaseLayout {
     height_blocks: u32,
     pitch_blocks: u32,
     bytes_per_block: u32,
-    /// Bytes of array slice 0 that the level touches.
+    /// Rows of blocks a 2D slice or 3D depth slice spans (its height in
+    /// whole tiles).
+    slice_rows: u32,
+    /// Depth slices: a 3D texture's depth, else 1.
+    depth: u32,
+    /// Bytes of array slice 0 that the level touches (all depth slices of a
+    /// 3D texture).
     slice_extent: usize,
+    /// Bytes from one array slice (stacked slice or cube face) to the next.
+    slice_stride: usize,
     /// Bytes of all array slices (stacked / cube faces) that the level touches.
     total_extent: usize,
 }
@@ -94,10 +104,14 @@ struct BaseLayout {
 // Extent math ported from Xenia src/xenia/gpu/texture_util.cc
 // GetGuestTextureLayout (BSD 3-Clause, see CREDITS.md), base level only.
 fn base_layout(fetch: &TextureFetch) -> Result<BaseLayout, Error> {
-    let (width, height, array_size) = match fetch.dimension {
-        Dimension::D1 => (fetch.width(), 1, 1),
-        Dimension::D2OrStacked | Dimension::Cube => (fetch.width(), fetch.height(), fetch.depth()),
-        Dimension::D3 => return Err(Error::UnsupportedDimension(Dimension::D3)),
+    let (width, height) = match fetch.dimension {
+        Dimension::D1 => (fetch.width(), 1),
+        _ => (fetch.width(), fetch.height()),
+    };
+    // A 3D texture is one array slice of `depth` depth slices.
+    let (array_size, depth) = match fetch.dimension {
+        Dimension::D3 => (1, fetch.depth()),
+        _ => (fetch.depth(), 1),
     };
     let info = fetch.format.info();
     let bytes_per_block = info.bytes_per_block();
@@ -110,26 +124,46 @@ fn base_layout(fetch: &TextureFetch) -> Result<BaseLayout, Error> {
         return Err(Error::BadLayout("pitch smaller than width"));
     }
     let row_pitch_bytes = pitch_blocks as usize * bytes_per_block as usize;
-    let slice_extent = if fetch.tiled {
-        tile::tiled_extent_2d(width_blocks, height_blocks, pitch_blocks, bytes_per_block)? as usize
-    } else {
-        row_pitch_bytes * (height_blocks as usize - 1)
-            + bytes_per_block as usize * width_blocks as usize
-    };
     let slice_rows = match fetch.dimension {
         Dimension::D1 => 1,
-        _ => tile::align_to_tile(height_blocks) as usize,
+        _ => tile::align_to_tile(height_blocks),
     };
-    let slice_stride = (row_pitch_bytes * slice_rows).next_multiple_of(4096);
+    let depth_stride = row_pitch_bytes * slice_rows as usize;
+    let slice_extent = match (fetch.tiled, fetch.dimension) {
+        (true, Dimension::D3) => tile::tiled_extent_3d(
+            width_blocks,
+            height_blocks,
+            depth,
+            pitch_blocks,
+            slice_rows,
+            bytes_per_block,
+        )? as usize,
+        (true, _) => {
+            tile::tiled_extent_2d(width_blocks, height_blocks, pitch_blocks, bytes_per_block)?
+                as usize
+        }
+        (false, _) => {
+            depth_stride * (depth as usize - 1)
+                + row_pitch_bytes * (height_blocks as usize - 1)
+                + bytes_per_block as usize * width_blocks as usize
+        }
+    };
+    let slice_stride = (depth_stride * depth as usize).next_multiple_of(SLICE_ALIGNMENT);
     Ok(BaseLayout {
         width_blocks,
         height_blocks,
         pitch_blocks,
         bytes_per_block,
+        slice_rows,
+        depth,
         slice_extent,
+        slice_stride,
         total_extent: slice_stride * (array_size as usize - 1) + slice_extent,
     })
 }
+
+/// Array slices start on this many bytes (a 4 KB page).
+const SLICE_ALIGNMENT: usize = 4096;
 
 /// Guest bytes of the base level, starting at [`TextureFetch::base_address`],
 /// covering every array slice / cube face. Not including mips.
@@ -146,9 +180,23 @@ pub fn bytes_needed(fetch: &TextureFetch) -> Result<usize, Error> {
 /// [`decode_base_level_f32`]; the translated shader applies the biased sign,
 /// gamma and `exp_adjust` to the sampled value (see `xenon-shader`).
 pub fn decode_base_level(fetch: &TextureFetch, guest_bytes: &[u8]) -> Result<Image, Error> {
-    let linear = linear_base_level(fetch, guest_bytes)?;
+    decode_layers(fetch, guest_bytes, 1)
+}
+
+/// [`decode_base_level`] of the base level's first `layers` layers, one
+/// after another in `rgba8` (`width * height * 4` bytes each): the slices of
+/// a stacked texture, the faces of a cube or the depth slices of a 3D
+/// texture, [`TextureFetch::depth`] in all. `guest_bytes` must hold those
+/// layers (every depth slice of a 3D texture).
+pub fn decode_layers(
+    fetch: &TextureFetch,
+    guest_bytes: &[u8],
+    layers: u32,
+) -> Result<Image, Error> {
     let (width, height) = (fetch.width(), fetch.height());
-    let mut rgba8 = to_rgba8(fetch.format, &linear, width, height)?;
+    let mut rgba8 = convert_layers(fetch, guest_bytes, layers, |l| {
+        to_rgba8(fetch.format, l, width, height)
+    })?;
     apply_swizzle(&mut rgba8, fetch.swizzle);
     Ok(Image {
         width,
@@ -165,10 +213,21 @@ pub fn decode_base_level(fetch: &TextureFetch, guest_bytes: &[u8]) -> Result<Ima
 /// selects stay unsigned. Decoding before sampling lets the host filter the
 /// signed values.
 pub fn decode_base_level_f32(fetch: &TextureFetch, guest_bytes: &[u8]) -> Result<ImageF32, Error> {
-    let linear = linear_base_level(fetch, guest_bytes)?;
+    decode_layers_f32(fetch, guest_bytes, 1)
+}
+
+/// [`decode_base_level_f32`] of the first `layers` layers, as
+/// [`decode_layers`] lays them out.
+pub fn decode_layers_f32(
+    fetch: &TextureFetch,
+    guest_bytes: &[u8],
+    layers: u32,
+) -> Result<ImageF32, Error> {
     let (width, height) = (fetch.width(), fetch.height());
     let signed = fetch.sign.map(|s| s == 1);
-    let mut rgba = to_rgba_f32_signed(fetch.format, &linear, width, height, signed)?;
+    let mut rgba = convert_layers(fetch, guest_bytes, layers, |l| {
+        to_rgba_f32_signed(fetch.format, l, width, height, signed)
+    })?;
     apply_swizzle_f32(&mut rgba, fetch.swizzle);
     Ok(ImageF32 {
         width,
@@ -180,10 +239,41 @@ pub fn decode_base_level_f32(fetch: &TextureFetch, guest_bytes: &[u8]) -> Result
 /// [`decode_base_level_f32`] of a 16-bit float format as halves
 /// ([`to_rgba_f16`]), `width * height * 4` of them.
 pub fn decode_base_level_f16(fetch: &TextureFetch, guest_bytes: &[u8]) -> Result<Vec<u16>, Error> {
-    let linear = linear_base_level(fetch, guest_bytes)?;
-    let mut rgba = to_rgba_f16(fetch.format, &linear, fetch.width(), fetch.height())?;
+    decode_layers_f16(fetch, guest_bytes, 1)
+}
+
+/// [`decode_base_level_f16`] of the first `layers` layers, as
+/// [`decode_layers`] lays them out.
+pub fn decode_layers_f16(
+    fetch: &TextureFetch,
+    guest_bytes: &[u8],
+    layers: u32,
+) -> Result<Vec<u16>, Error> {
+    let (width, height) = (fetch.width(), fetch.height());
+    let mut rgba = convert_layers(fetch, guest_bytes, layers, |l| {
+        to_rgba_f16(fetch.format, l, width, height)
+    })?;
     apply_swizzle_f16(&mut rgba, fetch.swizzle);
     Ok(rgba)
+}
+
+/// `convert` (one layer's tightly packed blocks to its texels) of each of
+/// the base level's first `layers` layers, one after another.
+fn convert_layers<T>(
+    fetch: &TextureFetch,
+    guest_bytes: &[u8],
+    layers: u32,
+    convert: impl Fn(&[u8]) -> Result<Vec<T>, Error>,
+) -> Result<Vec<T>, Error> {
+    let linear = linear_layers(fetch, guest_bytes, layers)?;
+    let mut each = linear
+        .chunks_exact(linear.len() / layers as usize)
+        .map(convert);
+    let mut texels = each.next().expect("at least one layer")?;
+    for layer in each {
+        texels.extend(layer?);
+    }
+    Ok(texels)
 }
 
 /// Mip level `level` (1 and up) of a 2D mip chain, below its packed tail.
@@ -293,35 +383,59 @@ fn packed_mip_level(width: u32, height: u32) -> u32 {
         .saturating_sub(4)
 }
 
-/// Endian swap and detile (or pitch-linear copy) of slice 0's base level to
-/// tightly packed rows of blocks.
-fn linear_base_level(fetch: &TextureFetch, guest_bytes: &[u8]) -> Result<Vec<u8>, Error> {
+/// Endian swap and detile (or pitch-linear copy) of the base level's first
+/// `layers` layers (see [`decode_layers`]) to tightly packed rows of
+/// blocks, layer after layer.
+fn linear_layers(fetch: &TextureFetch, guest_bytes: &[u8], layers: u32) -> Result<Vec<u8>, Error> {
     let layout = base_layout(fetch)?;
     if !fetch.format.can_convert() {
         return Err(Error::UnsupportedFormat(fetch.format));
     }
-    if guest_bytes.len() < layout.slice_extent {
+    if layers == 0 || layers > fetch.depth() {
+        return Err(Error::BadLayout("layer count outside the texture's"));
+    }
+    // A 3D texture's depth slices are one array slice, read whole.
+    let solid = fetch.dimension == Dimension::D3;
+    let needed = match solid {
+        true => layout.slice_extent,
+        false => layout.slice_stride * (layers as usize - 1) + layout.slice_extent,
+    };
+    if guest_bytes.len() < needed {
         return Err(Error::TooShort {
-            needed: layout.slice_extent,
+            needed,
             got: guest_bytes.len(),
         });
     }
-    let mut raw = guest_bytes[..layout.slice_extent].to_vec();
+    let mut raw = guest_bytes[..needed].to_vec();
     endian::swap_in_place(&mut raw, fetch.endian);
-    let row_bytes = (layout.width_blocks * layout.bytes_per_block) as usize;
-    if fetch.tiled {
-        return tile::detile_2d(
-            &raw,
-            layout.width_blocks,
-            layout.height_blocks,
-            layout.pitch_blocks,
-            layout.bytes_per_block,
-        );
+    let (wb, hb) = (layout.width_blocks, layout.height_blocks);
+    let (pitch, bpb) = (layout.pitch_blocks, layout.bytes_per_block);
+    if solid && fetch.tiled {
+        let mut out = tile::detile_3d(&raw, wb, hb, layout.depth, pitch, layout.slice_rows, bpb)?;
+        out.truncate((wb * hb * bpb) as usize * layers as usize);
+        return Ok(out);
     }
-    let pitch_bytes = (layout.pitch_blocks * layout.bytes_per_block) as usize;
-    let mut out = Vec::with_capacity(row_bytes * layout.height_blocks as usize);
-    for row in 0..layout.height_blocks as usize {
-        out.extend_from_slice(&raw[row * pitch_bytes..][..row_bytes]);
+    // Every other layer is a 2D surface: a linear 3D texture's depth slices
+    // `slice_rows` rows apart, array slices `slice_stride` bytes apart.
+    let (row_bytes, pitch_bytes) = ((wb * bpb) as usize, (pitch * bpb) as usize);
+    let stride = match solid {
+        true => pitch_bytes * layout.slice_rows as usize,
+        false => layout.slice_stride,
+    };
+    let layer = |i: usize| -> Result<Vec<u8>, Error> {
+        let src = &raw[i * stride..];
+        if fetch.tiled {
+            return tile::detile_2d(src, wb, hb, pitch, bpb);
+        }
+        let mut out = Vec::with_capacity(row_bytes * hb as usize);
+        for row in 0..hb as usize {
+            out.extend_from_slice(&src[row * pitch_bytes..][..row_bytes]);
+        }
+        Ok(out)
+    };
+    let mut out = layer(0)?;
+    for i in 1..layers as usize {
+        out.extend(layer(i)?);
     }
     Ok(out)
 }
@@ -585,7 +699,28 @@ mod tests {
     }
 
     #[test]
-    fn short_input_and_3d_are_errors() {
+    fn ctx1_guest_block_decodes_with_8in16_and_8in32() {
+        // One 4x4 block: endpoint 0 X 0x90 Y 0x30, endpoint 1 X 0x00 Y 0xF0,
+        // codes 1 in row 0 and 2 in row 1. Big-endian guest memory holds
+        // each 16-bit endpoint as X:Y for k8in16, and the endpoint word as
+        // X1:Y1:X0:Y0 for k8in32.
+        let codes: u32 = 0x0000_AA55;
+        let in16 = [0x9030u16, 0x00F0, codes as u16, (codes >> 16) as u16];
+        let in32 = [0x00F0_9030u32, codes];
+        let guest16: Vec<u8> = in16.iter().flat_map(|w| w.to_be_bytes()).collect();
+        let guest32: Vec<u8> = in32.iter().flat_map(|w| w.to_be_bytes()).collect();
+        for (endian, guest) in [(Endian::K8in16, guest16), (Endian::K8in32, guest32)] {
+            let words = fetch_words(TextureFormat::Ctx1, endian, false, 4, 4, 32, RGBA);
+            let img = decode_base_level(&TextureFetch::decode(words), &guest).unwrap();
+            assert_eq!(&img.rgba8[0..4], &[0x00, 0xF0, 0xF0, 0xF0], "{endian:?}");
+            // (2 * 0x90 + 0x00) / 3 = 0x60, (2 * 0x30 + 0xF0) / 3 = 0x70.
+            assert_eq!(&img.rgba8[16..20], &[0x60, 0x70, 0x70, 0x70], "{endian:?}");
+            assert_eq!(&img.rgba8[60..64], &[0x90, 0x30, 0x30, 0x30], "{endian:?}");
+        }
+    }
+
+    #[test]
+    fn short_input_is_an_error() {
         let fetch = TextureFetch::decode(fetch_words(
             TextureFormat::K8,
             Endian::None,
@@ -602,13 +737,102 @@ mod tests {
                 got: 10
             })
         );
-        let mut words = fetch_words(TextureFormat::K8, Endian::None, false, 4, 4, 32, RGBA);
+    }
+
+    /// Fetch words of a `w` x `h` x `d` 3D texture.
+    fn fetch_words_3d(format: TextureFormat, tiled: bool, w: u32, h: u32, d: u32) -> [u32; 6] {
+        let mut words = fetch_words(format, Endian::None, tiled, w, h, 32, RGBA);
+        words[2] = (w - 1) | ((h - 1) << 11) | ((d - 1) << 22);
         words[5] = 2 << 9;
-        let fetch3d = TextureFetch::decode(words);
+        words
+    }
+
+    #[test]
+    fn linear_3d_decodes_every_depth_slice() {
+        // 4x4x3 k_8, pitch 32: depth slices 32 rows of 32 bytes apart.
+        let fetch = TextureFetch::decode(fetch_words_3d(TextureFormat::K8, false, 4, 4, 3));
+        assert_eq!((fetch.width(), fetch.height(), fetch.depth()), (4, 4, 3));
+        let needed = bytes_needed(&fetch).unwrap();
+        assert_eq!(needed, 2 * 1024 + 3 * 32 + 4);
+        let texel = |x: usize, y: usize, z: usize| (z * 16 + y * 4 + x) as u8;
+        let mut guest = vec![0; needed];
+        for (z, y, x) in
+            (0..3).flat_map(|z| (0..4).flat_map(move |y| (0..4).map(move |x| (z, y, x))))
+        {
+            guest[z * 1024 + y * 32 + x] = texel(x, y, z);
+        }
+        let img = decode_layers(&fetch, &guest, 3).unwrap();
+        let red: Vec<u8> = img.rgba8.iter().step_by(4).copied().collect();
+        assert_eq!(red, (0..48).collect::<Vec<u8>>());
+        // Slice 0 alone, and no more layers than the depth.
+        let base = decode_base_level(&fetch, &guest).unwrap();
+        assert_eq!(base.rgba8, img.rgba8[..64]);
+        assert!(matches!(
+            decode_layers(&fetch, &guest, 4),
+            Err(Error::BadLayout(_))
+        ));
+    }
+
+    #[test]
+    fn tiled_3d_decodes_every_depth_slice() {
+        // 32x32x5 k_8_8_8_8: two 4-deep tiles, the second partly used.
+        let (w, h, d) = (32, 32, 5);
+        let fetch = TextureFetch::decode(fetch_words_3d(TextureFormat::K8_8_8_8, true, w, h, d));
+        let needed = bytes_needed(&fetch).unwrap();
         assert_eq!(
-            bytes_needed(&fetch3d),
-            Err(Error::UnsupportedDimension(Dimension::D3))
+            needed,
+            tile::tiled_extent_3d(w, h, d, 32, 32, 4).unwrap() as usize
         );
+        let mut guest = vec![0; needed];
+        let mut expect = Vec::new();
+        for z in 0..d {
+            for y in 0..h {
+                for x in 0..w {
+                    let texel = [x as u8, y as u8, z as u8, 255];
+                    let at = tile::tiled_offset_3d(x, y, z, 32, 32, 2) as usize;
+                    guest[at..at + 4].copy_from_slice(&texel);
+                    expect.extend_from_slice(&texel);
+                }
+            }
+        }
+        assert_eq!(decode_layers(&fetch, &guest, d).unwrap().rgba8, expect);
+        assert!(matches!(
+            decode_layers(&fetch, &guest[..needed - 1], d),
+            Err(Error::TooShort { .. })
+        ));
+    }
+
+    #[test]
+    fn stacked_slices_decode_in_order() {
+        // 16x16 k_8_8_8_8 linear, 3 slices 4096 bytes apart.
+        let mut words = fetch_words(
+            TextureFormat::K8_8_8_8,
+            Endian::None,
+            false,
+            16,
+            16,
+            32,
+            RGBA,
+        );
+        words[1] |= 1 << 10;
+        words[2] |= 2 << 26;
+        let fetch = TextureFetch::decode(words);
+        let mut guest = vec![0; bytes_needed(&fetch).unwrap()];
+        let mut expect = Vec::new();
+        for s in 0..3 {
+            for y in 0..16 {
+                for x in 0..16 {
+                    let texel = [s as u8, x as u8, y as u8, 255];
+                    let at = s * 4096 + y * 128 + x * 4;
+                    guest[at..at + 4].copy_from_slice(&texel);
+                    expect.extend_from_slice(&texel);
+                }
+            }
+        }
+        assert_eq!(decode_layers(&fetch, &guest, 3).unwrap().rgba8, expect);
+        let f32s = decode_layers_f32(&fetch, &guest, 3).unwrap();
+        assert_eq!(f32s.rgba.len(), expect.len());
+        assert!((f32s.rgba[16 * 16 * 4 * 2] - 2.0 / 255.0).abs() < 1e-6);
     }
 
     #[test]

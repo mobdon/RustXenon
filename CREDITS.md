@@ -145,7 +145,8 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   - `shaders/endian.xesli`: endian swap rules.
   - `shaders/pixel_formats.xesli` and `shaders/texture_load_*.xesl`: channel
     layouts of packed formats, DXT endpoint expansion and interpolation, DXT1
-    punch-through, DXT3, DXT5, DXN, DXT3A and DXT5A decoding.
+    punch-through, DXT3, DXT5, DXN, DXT3A, DXT5A and CTX1 decoding (CTX1
+    endpoint byte order from `texture_load_ctx1.cs.xesl`).
   - `d3d12/d3d12_texture_cache.cc` (host format table): which formats share
     a data layout, component replication, `16_EXPAND` as half float.
 

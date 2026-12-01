@@ -190,17 +190,67 @@ pub fn clear_color(format: TargetFormat, value: u64) -> [f32; 4] {
 /// does not clamp), or None. Xenia's EDRAM emulation clamps 7e3 outputs to
 /// [0, 31.875] / [0, 1] when blending is off; with blending only the alpha
 /// (fixed point in this format) is clamped, the colour is blended as float.
-/// k_16_16 outputs are divided by 32 into their snorm16 host target, whose
-/// conversion clamps them to [-32, 32] (and blends them / 32, which Xenia
-/// accepts too).
-pub fn output_clamp(format: TargetFormat, blending: bool) -> Option<(f32, f32, f32)> {
-    match (format, blending) {
-        (TargetFormat::Float7e3, false) => Some((FLOAT7E3_MAX, 1.0, 1.0)),
-        (TargetFormat::Float7e3, true) => Some((f32::INFINITY, 1.0, 1.0)),
-        (TargetFormat::Rg16Fixed | TargetFormat::Rgba16Fixed, _) => {
-            Some((f32::INFINITY, f32::INFINITY, FIXED16_SCALE))
+/// k_16_16 outputs are scaled by [`fixed16_output_scale`] into their
+/// snorm16 host target, whose conversion clamps them to [-32, 32]; a blend
+/// no scale makes exact gets the value / 32, as Xenia's host render
+/// targets do.
+pub fn output_clamp(
+    format: TargetFormat,
+    blend: Option<wgpu::BlendState>,
+) -> Option<(f32, f32, f32)> {
+    match format {
+        TargetFormat::Float7e3 if blend.is_none() => Some((FLOAT7E3_MAX, 1.0, 1.0)),
+        TargetFormat::Float7e3 => Some((f32::INFINITY, 1.0, 1.0)),
+        TargetFormat::Rg16Fixed | TargetFormat::Rgba16Fixed => {
+            let scale = fixed16_output_scale(blend).unwrap_or(FIXED16_SCALE);
+            (scale != UNSCALED).then_some((f32::INFINITY, f32::INFINITY, scale))
         }
         _ => None,
+    }
+}
+
+/// An output written as the shader computed it.
+const UNSCALED: f32 = 1.0;
+
+/// The scale of a pixel shader output into a k_16_16 or k_16_16_16_16
+/// target with host blend `blend`, or None when no scale blends exactly.
+/// The snorm16 host target holds the value / 32 ([`FIXED16_SCALE`]), so
+/// host blending sums terms right but takes a factor read from a texel
+/// (`Src*`, `Dst*`) 32 times too small. A source multiplied by the
+/// destination (`src * DstColor`: a light buffer darkened by a shadow
+/// mask) or a destination multiplied by the source is exact with the
+/// source unscaled: `s * (d / 32)` is the product / 32. Min and max
+/// compare the value / 32 exactly.
+pub fn fixed16_output_scale(blend: Option<wgpu::BlendState>) -> Option<f32> {
+    use wgpu::BlendFactor as B;
+    use wgpu::BlendOperation as O;
+    let constant = |f: B| matches!(f, B::Zero | B::One | B::Constant | B::OneMinusConstant);
+    let from_source = |f: B| {
+        matches!(
+            f,
+            B::Src | B::OneMinusSrc | B::SrcAlpha | B::OneMinusSrcAlpha
+        )
+    };
+    let scaled_exact = |c: wgpu::BlendComponent| {
+        matches!(c.operation, O::Min | O::Max) || (constant(c.src_factor) && constant(c.dst_factor))
+    };
+    let unscaled_exact = |c: wgpu::BlendComponent| {
+        !matches!(c.operation, O::Min | O::Max)
+            && matches!(c.src_factor, B::Zero | B::Dst | B::DstAlpha)
+            && (constant(c.dst_factor) || from_source(c.dst_factor))
+    };
+    let Some(b) = blend else {
+        return Some(FIXED16_SCALE);
+    };
+    if scaled_exact(b.color) && scaled_exact(b.alpha) {
+        Some(FIXED16_SCALE)
+    } else if unscaled_exact(b.color) && unscaled_exact(b.alpha) {
+        // shortcut: an unscaled source outside [-1, 1] clamps where the
+        // console's [-32, 32] range would not; emulate the blend in the
+        // shader if a game multiplies by more than 1.
+        Some(UNSCALED)
+    } else {
+        None
     }
 }
 
@@ -600,7 +650,56 @@ mod tests {
             &mut out,
         );
         assert_eq!(out[3], 170);
-        assert_eq!(output_clamp(TargetFormat::Rgba8, false), None);
+        assert_eq!(output_clamp(TargetFormat::Rgba8, None), None);
+    }
+
+    #[test]
+    fn fixed16_output_scale_keeps_blends_exact() {
+        use wgpu::{BlendComponent as C, BlendFactor as F, BlendOperation as O};
+        let both = |src, dst, operation| {
+            let c = C {
+                src_factor: src,
+                dst_factor: dst,
+                operation,
+            };
+            Some(wgpu::BlendState { color: c, alpha: c })
+        };
+        // Replace, add and min / max work on the value / 32.
+        assert_eq!(fixed16_output_scale(None), Some(FIXED16_SCALE));
+        let add = both(F::One, F::One, O::Add);
+        assert_eq!(fixed16_output_scale(add), Some(FIXED16_SCALE));
+        let max = both(F::One, F::One, O::Max);
+        assert_eq!(fixed16_output_scale(max), Some(FIXED16_SCALE));
+        // src * dst (and dst * src, 2 * src * dst): the source unscaled.
+        for (src, dst) in [(F::Dst, F::Zero), (F::Zero, F::Src), (F::Dst, F::Src)] {
+            assert_eq!(fixed16_output_scale(both(src, dst, O::Add)), Some(UNSCALED));
+        }
+        assert_eq!(
+            output_clamp(TargetFormat::Rgba16Fixed, both(F::Dst, F::Zero, O::Add)),
+            None
+        );
+        // Alpha blending and dst * dst: neither scale is exact.
+        let alpha = both(F::SrcAlpha, F::OneMinusSrcAlpha, O::Add);
+        assert_eq!(fixed16_output_scale(alpha), None);
+        assert_eq!(fixed16_output_scale(both(F::Zero, F::Dst, O::Add)), None);
+        // Colour multiplied, alpha added: one scale cannot serve both.
+        let mixed = Some(wgpu::BlendState {
+            color: C {
+                src_factor: F::Dst,
+                dst_factor: F::Zero,
+                operation: O::Add,
+            },
+            alpha: C {
+                src_factor: F::SrcAlpha,
+                dst_factor: F::One,
+                operation: O::Add,
+            },
+        });
+        assert_eq!(fixed16_output_scale(mixed), None);
+        assert_eq!(
+            output_clamp(TargetFormat::Rgba16Fixed, alpha),
+            Some((f32::INFINITY, f32::INFINITY, FIXED16_SCALE))
+        );
     }
 
     #[test]

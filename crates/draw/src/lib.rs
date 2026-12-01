@@ -366,6 +366,10 @@ struct Scaled {
     pitch: u32,
     /// Bytes per destination texel.
     bytes: u32,
+    /// A colour resolve's destination format: only a fetch of that format
+    /// reads the copy's texels as the resolve wrote them. `None` for a
+    /// depth resolve, whose words only depth fetches read.
+    format: Option<u32>,
     buf: wgpu::Buffer,
     /// When it was made ([`Drawer::scaled_clock`]): past
     /// [`SCALED_LIMIT`] the oldest go first.
@@ -1529,7 +1533,8 @@ struct PipelineKey {
         Option<wgpu::StencilState>,
     )>,
     cull: (wgpu::FrontFace, Option<wgpu::Face>),
-    textures: u32,
+    /// The texture slots, as [`key_bits`] gives them.
+    textures: u64,
 }
 
 /// The [`Drawer::pipelines`] entry the last draw found, so the next draw
@@ -1631,11 +1636,12 @@ fn edram_range(k: RenderTargetKey, rows: u32, msaa: u32) -> (u32, u32) {
 }
 
 /// Whether the EDRAM word of a target of format `a` can be transferred to
-/// one of format `b`: between k_8_8_8_8 colour, kD24S8 and kD24FS8, and
-/// between k_2_10_10_10 and k_2_10_10_10_FLOAT.
-// shortcut: other colour formats (k_32_FLOAT, 16_16, ...) are not
-// transferred, only reported; add their word conversions to transfer.wgsl
-// when a capture aliases them.
+/// one of format `b`: between k_8_8_8_8 colour, kD24S8 and kD24FS8,
+/// between k_2_10_10_10 and k_2_10_10_10_FLOAT, and from a k_16_16 or
+/// k_16_16_16_16 target to its own format at another pitch or sample count.
+// shortcut: other colour formats (k_32_FLOAT, 16_16 to 16_16_16_16, ...)
+// are not transferred, only reported; add their word conversions to
+// transfer.wgsl when a capture aliases them.
 fn transferable(a: TargetFormat, b: TargetFormat) -> bool {
     let word = |f: TargetFormat| f == TargetFormat::Rgba8 || f.is_depth();
     // 2_10_10_10 and its 7e3 float form: one 10:10:10:2 word, which games
@@ -1643,7 +1649,11 @@ fn transferable(a: TargetFormat, b: TargetFormat) -> bool {
     // shortcut: only between the two formats, not 7e3 to 7e3 at another
     // pitch or sample count; widen when a capture needs that resample.
     let ten = |f: TargetFormat| matches!(f, TargetFormat::Rgb10a2 | TargetFormat::Float7e3);
-    (word(a) && word(b)) || (ten(a) && ten(b) && a != b)
+    // A fixed-point target cleared through a 4x MSAA view at half its
+    // pitch (one clear rectangle for most of a light buffer) must see the
+    // clear: the texel copies as it is.
+    let fixed16_resample = a == b && a.is_snorm16();
+    (word(a) && word(b)) || (ten(a) && ten(b) && a != b) || fixed16_resample
 }
 
 /// Whether colour targets `a` and `b`, each with its msaa_samples, are one
@@ -1754,11 +1764,11 @@ struct Manifest {
 
 /// A draw's texture slot mask and its slots' views and samplers, in slot
 /// order.
-type TextureGroupKey = (u32, Vec<(wgpu::TextureView, wgpu::Sampler)>);
+type TextureGroupKey = (u64, Vec<(wgpu::TextureView, wgpu::Sampler)>);
 
 /// A draw's texture slot mask, and the fetch constants of those slots with
 /// each slot's packed fetch filter overrides ([`pack_filters`]).
-type TextureSetKey = (u32, Vec<([u32; 6], u32)>);
+type TextureSetKey = (u64, Vec<([u32; 6], u32)>);
 
 /// The [`Drawer::texture_sets`] entry the last draw bound: the next draw
 /// with the same key binds it without a lookup while the entry is valid
@@ -1791,6 +1801,42 @@ type TextureSet = (
     Vec<([u32; 6], u64)>,
     u64,
 );
+
+/// The views group 1 binds for texture `view` in a slot whose fetches are
+/// 3D or stacked (`volume`) or 2D, as the shaders declare them (see
+/// [`ShaderInfo::textures_3d_or_stacked`]): a `texture_2d` (slice 0 of a
+/// stacked texture; zeros for a 3D one), else a `texture_2d_array` of every
+/// slice and a `texture_3d`, with `zeros` (a 1x1 2D and a 1x1x1 3D view)
+/// as the one the texture is not.
+fn slot_views(
+    view: &wgpu::TextureView,
+    volume: bool,
+    (zero, zero_volume): (&wgpu::TextureView, &wgpu::TextureView),
+) -> (wgpu::TextureView, Option<wgpu::TextureView>) {
+    use wgpu::TextureViewDimension as V;
+    let texture = view.texture();
+    let as_view = |t: &wgpu::Texture, dimension, array_layer_count| {
+        t.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(dimension),
+            array_layer_count,
+            ..Default::default()
+        })
+    };
+    let solid = texture.dimension() == wgpu::TextureDimension::D3;
+    match (volume, solid) {
+        (false, true) => (zero.clone(), None),
+        (false, false) if texture.depth_or_array_layers() == 1 => (view.clone(), None),
+        (false, false) => (as_view(texture, V::D2, Some(1)), None),
+        (true, false) => (
+            as_view(texture, V::D2Array, None),
+            Some(zero_volume.clone()),
+        ),
+        (true, true) => (
+            as_view(zero.texture(), V::D2Array, None),
+            Some(view.clone()),
+        ),
+    }
+}
 
 /// A fetch instruction's filter overrides as one word: 0 for none, else
 /// bit 31 with mag, min, mip and aniso in bytes 0 to 3.
@@ -1844,14 +1890,27 @@ fn translate_words(
         .map_err(|e| e.to_string())
 }
 
+/// Bit `VOLUME_SLOTS_SHIFT + n` of a draw's texture mask: slot n is fetched
+/// as 3D or stacked ([`ShaderInfo::textures_3d_or_stacked`]), so its group 1
+/// bindings are a 2D array and a 3D texture. Bits 0..32 are the slots used.
+const VOLUME_SLOTS_SHIFT: u32 = 32;
+
 /// The pipeline key's fields that come from the two stages' translations:
 /// the interpolators the pixel stage reads and the vertex stage does not
-/// write, and the texture slots either fetches.
-fn key_bits(vs: &ShaderInfo, ps: &ShaderInfo) -> (u16, u32) {
+/// write, and the texture slots either fetches (with
+/// [`VOLUME_SLOTS_SHIFT`]'s bits).
+fn key_bits(vs: &ShaderInfo, ps: &ShaderInfo) -> (u16, u64) {
+    let volume = vs.textures_3d_or_stacked | ps.textures_3d_or_stacked;
     (
         ps.interpolators_read & !vs.interpolators_written,
-        vs.textures_used | ps.textures_used,
+        u64::from(vs.textures_used | ps.textures_used) | u64::from(volume) << VOLUME_SLOTS_SHIFT,
     )
+}
+
+/// Whether texture mask `mask` ([`key_bits`]) has slot `n` fetched as 3D
+/// or stacked.
+fn volume_slot(mask: u64, n: u32) -> bool {
+    mask >> (VOLUME_SLOTS_SHIFT + n) & 1 != 0
 }
 
 /// Whether a draw with these translations could ask for `key`: the key's
@@ -2276,7 +2335,7 @@ pub struct Drawer {
     pipeline_uses: u64,
     pipeline_cap: usize,
     pipeline_drops: u64,
-    texture_layouts: HashMap<u32, (wgpu::BindGroupLayout, wgpu::PipelineLayout)>,
+    texture_layouts: HashMap<u64, (wgpu::BindGroupLayout, wgpu::PipelineLayout)>,
     group0: wgpu::BindGroupLayout,
     clear_layout: wgpu::BindGroupLayout,
     clear_module: wgpu::ShaderModule,
@@ -2463,6 +2522,9 @@ pub struct Drawer {
     max_buffer: u64,
     /// 1x1 texture of zeros bound for a slot without a usable texture.
     zero_texture: wgpu::TextureView,
+    /// 1x1x1 3D texture of zeros, the 3D binding of a 3D-or-stacked slot
+    /// whose texture is not 3D.
+    zero_volume: wgpu::TextureView,
     zero_sampler: wgpu::Sampler,
     /// Whether `Rgba32Float` textures can be sampled with filtering; without
     /// it wide formats are uploaded as `Rgba16Float`.
@@ -4020,22 +4082,26 @@ impl Drawer {
         });
         let zero_sampler = device.create_sampler(&Default::default());
         // wgpu zero-initialises new textures, so nothing is written.
-        let zero_texture = device
-            .create_texture(&wgpu::TextureDescriptor {
-                label: Some("zero texture"),
-                size: wgpu::Extent3d {
-                    width: 1,
-                    height: 1,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            })
-            .create_view(&Default::default());
+        let zero = |dimension| {
+            device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some("zero texture"),
+                    size: wgpu::Extent3d {
+                        width: 1,
+                        height: 1,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                })
+                .create_view(&Default::default())
+        };
+        let zero_texture = zero(wgpu::TextureDimension::D2);
+        let zero_volume = zero(wgpu::TextureDimension::D3);
         let submitter = Submitter::new(device.clone(), queue.clone());
         let mut d = Drawer {
             gpu_adapter: adapter.clone(),
@@ -4139,6 +4205,7 @@ impl Drawer {
             arena_align: arena_align(&limits),
             max_buffer: limits.max_buffer_size,
             zero_texture,
+            zero_volume,
             zero_sampler,
             float32_filterable: required_features.contains(wgpu::Features::FLOAT32_FILTERABLE),
             clamp_to_border: required_features
@@ -4874,7 +4941,8 @@ impl Drawer {
     /// The host format and texels of each level (none for levels left as
     /// zeros) that the guest path uploads for fetch constant `constant`
     /// from its guest bytes `bytes` (the base's when it reads the base,
-    /// then each mip level's), read back from the GPU, with 32-bit float
+    /// then each mip level's), read back from the GPU (layer 0 of a stacked
+    /// or 3D texture), with 32-bit float
     /// textures filterable or not (`float32`); and whether the GPU decoded
     /// them ([`Drawer::gpu_texture_decode`]). For tests.
     #[doc(hidden)]
@@ -4907,7 +4975,8 @@ impl Drawer {
         let decoded = self.decode_levels(&fetch, bytes, base, base_len, &mips);
         self.float32_filterable = keep;
         let (host, levels, gpu) = decoded?;
-        let tex = self.upload_levels(host, bytes, &levels, wgpu::TextureUsages::COPY_SRC)?;
+        let shape = host_shape(&fetch);
+        let tex = self.upload_levels(host, shape, bytes, &levels, wgpu::TextureUsages::COPY_SRC)?;
         let mut enc = (self.pre.take())
             .unwrap_or_else(|| self.device.create_command_encoder(&Default::default()));
         let (bw, bh) = host.block_dimensions();
@@ -6966,11 +7035,12 @@ impl Drawer {
             ("transfer_20e4", if float20e4 { 1.0 } else { 0.0 }),
             ("transfer_bit", f64::from(bit)),
         ];
-        // transfer.wgsl's word layouts; Rgba16Float only hosts 7e3 here
-        // (`transferable`).
+        // transfer.wgsl's word layouts; Rgba16Float only hosts 7e3 here,
+        // and snorm16 only goes to its own format (`transferable`).
         let word = |f: wgpu::TextureFormat| match f {
             wgpu::TextureFormat::Rgb10a2Unorm => 1.0,
             wgpu::TextureFormat::Rgba16Float => 2.0,
+            wgpu::TextureFormat::Rg16Snorm | wgpu::TextureFormat::Rgba16Snorm => 3.0,
             _ => 0.0,
         };
         let color_constants = [("src_word", word(src)), ("dst_word", word(dst))];
@@ -7412,24 +7482,33 @@ impl Drawer {
         Ok(m)
     }
 
-    fn texture_layout(&mut self, mask: u32) -> (wgpu::BindGroupLayout, wgpu::PipelineLayout) {
+    /// The texture bind group layout of draws with texture mask `mask`
+    /// ([`key_bits`]), and their pipeline layout.
+    fn texture_layout(&mut self, mask: u64) -> (wgpu::BindGroupLayout, wgpu::PipelineLayout) {
         let (device, group0) = (&self.device, &self.group0);
         self.texture_layouts
             .entry(mask)
             .or_insert_with(|| {
+                use wgpu::TextureViewDimension as V;
+                let vis = wgpu::ShaderStages::VERTEX_FRAGMENT;
+                let texture = |binding, view_dimension| wgpu::BindGroupLayoutEntry {
+                    binding,
+                    visibility: vis,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension,
+                        multisampled: false,
+                    },
+                    count: None,
+                };
                 let mut entries = Vec::new();
                 for n in (0..32).filter(|n| mask & (1 << n) != 0) {
-                    let vis = wgpu::ShaderStages::VERTEX_FRAGMENT;
-                    entries.push(wgpu::BindGroupLayoutEntry {
-                        binding: 2 * n,
-                        visibility: vis,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                            multisampled: false,
-                        },
-                        count: None,
-                    });
+                    if volume_slot(mask, n) {
+                        entries.push(texture(2 * n, V::D2Array));
+                        entries.push(texture(xenon_shader::TEXTURE_3D_BINDING + n, V::D3));
+                    } else {
+                        entries.push(texture(2 * n, V::D2));
+                    }
                     entries.push(wgpu::BindGroupLayoutEntry {
                         binding: 2 * n + 1,
                         visibility: vis,
@@ -7655,7 +7734,7 @@ impl Drawer {
     /// [`Drawer::texture_groups`] or made and kept there.
     fn texture_group(
         &mut self,
-        tex_mask: u32,
+        tex_mask: u64,
         textures: Vec<(wgpu::TextureView, wgpu::Sampler)>,
         g1_layout: &wgpu::BindGroupLayout,
     ) -> wgpu::BindGroup {
@@ -7666,9 +7745,15 @@ impl Drawer {
                 g.get().0.clone()
             }
             Entry::Vacant(v) => {
-                let slots = (0..32).filter(|n| tex_mask & (1 << n) != 0);
+                let slots: Vec<u32> = (0..32).filter(|n| tex_mask & (1 << n) != 0).collect();
+                let zeros = (&self.zero_texture, &self.zero_volume);
+                let views: Vec<_> = (slots.iter().zip(&v.key().1))
+                    .map(|(&n, (view, _))| slot_views(view, volume_slot(tex_mask, n), zeros))
+                    .collect();
                 let mut entries = Vec::new();
-                for (n, (view, sampler)) in slots.zip(&v.key().1) {
+                for ((&n, (_, sampler)), (view, view_3d)) in
+                    slots.iter().zip(&v.key().1).zip(&views)
+                {
                     entries.push(wgpu::BindGroupEntry {
                         binding: 2 * n,
                         resource: wgpu::BindingResource::TextureView(view),
@@ -7677,6 +7762,12 @@ impl Drawer {
                         binding: 2 * n + 1,
                         resource: wgpu::BindingResource::Sampler(sampler),
                     });
+                    if let Some(view_3d) = view_3d {
+                        entries.push(wgpu::BindGroupEntry {
+                            binding: xenon_shader::TEXTURE_3D_BINDING + n,
+                            resource: wgpu::BindingResource::TextureView(view_3d),
+                        });
+                    }
                 }
                 let g = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("draw group 1"),
@@ -7896,11 +7987,10 @@ impl Drawer {
 
     /// The texture of `fetch` decoded on the GPU from a kept resolve holding
     /// all of its guest bytes `[addr, end)`, as [`Self::guest_texture`]
-    /// would decode them; `None` for the guest path. Only tiled 2D
-    /// k_8_8_8_8 layouts that host as `Rgba8Unorm`, k_32_FLOAT, k_32_32_FLOAT,
-    /// k_16_16_FLOAT, k_16_16_16_16_FLOAT and the depth formats k_24_8 and k_24_8_FLOAT
-    /// (any endian, swizzle and resolve format, as the bytes are the
-    /// guest's) are decoded here. Mip levels before the packed tail, up to
+    /// would decode them; `None` for the guest path. Only tiled 2D layouts
+    /// of the formats [`texel_decode`] takes (any endian, swizzle and
+    /// resolve format, as the bytes are the guest's) are decoded here. Mip
+    /// levels before the packed tail, up to
     /// the fetch's last one, that the same kept resolve holds are decoded
     /// too, so explicit and computed LODs reach them. Returns the view and
     /// the guest range it was decoded from.
@@ -7912,30 +8002,17 @@ impl Drawer {
         end: u64,
         mem: &mut Tracked,
     ) -> Result<Option<(wgpu::TextureView, u64, u64)>, Skip> {
-        use xenon_texture::{Dimension, TextureFormat as F};
+        use xenon_texture::Dimension;
         if !self.mirrors.iter().any(|m| m.lo < end && addr < m.hi) {
             return Ok(None);
         }
-        use wgpu::TextureFormat as H;
         let (w, h) = (fetch.width(), fetch.height());
         let pitch = xenon_texture::tile::align_to_tile(fetch.pitch_texels());
         let host = host_texture_format(fetch.format, fetch.sign, self.float32_filterable);
-        // (decode_float mode or None for decode_8888, guest bytes and host
-        // bytes per texel)
-        let (mode, guest_bytes, host_bytes) = match (fetch.format.data_format(), host) {
-            (F::K8_8_8_8, H::Rgba8Unorm) => (None, 4, 4),
-            (F::K32Float, H::Rgba32Float) => (Some(0), 4, 16),
-            (F::K32Float, H::Rgba16Float) => (Some(1), 4, 8),
-            (F::K16_16_16_16Float, H::Rgba16Float) => (Some(2), 8, 8),
-            (F::K16_16Float, H::Rgba16Float) => (Some(7), 4, 8),
-            (F::K32_32Float, H::Rgba32Float) => (Some(8), 8, 16),
-            (F::K32_32Float, H::Rgba16Float) => (Some(9), 8, 8),
-            (F::K24_8, H::Rgba32Float) => (Some(3), 4, 16),
-            (F::K24_8, H::Rgba16Float) => (Some(4), 4, 8),
-            (F::K24_8Float, H::Rgba32Float) => (Some(5), 4, 16),
-            (F::K24_8Float, H::Rgba16Float) => (Some(6), 4, 8),
-            _ => return Ok(None),
+        let Some((mode, guest_bytes, host_bytes)) = texel_decode(fetch, host) else {
+            return Ok(None);
         };
+        let guest_bytes = u64::from(guest_bytes);
         if !fetch.tiled
             || fetch.dimension != Dimension::D2OrStacked
             || fetch.stacked
@@ -8012,10 +8089,15 @@ impl Drawer {
         let fits = w * self.scale <= self.max_dim && h * self.scale <= self.max_dim;
         // Two-float surfaces hold data (a frame's particle states, also read
         // as vertices), not colours: decoded at the guest's size, as the
-        // guest path did.
-        let data = matches!(mode, Some(8 | 9));
+        // guest path did. Mode numbers are per entry (`kept_entry`: 4
+        // host bytes is kept_8888, else a kept_float one), so 8 and 9 mean
+        // k_32_32_FLOAT only off kept_8888.
+        let data = host_bytes != 4 && matches!(mode, 8 | 9);
         let bands = match levels.len() {
-            1 if fits && !data => self.scaled_bands(i, (addr, pitch, guest_bytes), w, h),
+            1 if fits && !data => {
+                let format = fetch.format.data_format() as u32;
+                self.scaled_bands(i, (addr, pitch, guest_bytes, format), w, h)
+            }
             _ => Vec::new(),
         };
         let scale = if bands.is_empty() { 1 } else { self.scale };
@@ -8087,7 +8169,7 @@ impl Drawer {
                 // row_words: the kept_* entries store to the texture, not rows.
                 0,
                 ly0,
-                mode.unwrap_or(0),
+                mode,
                 up,
                 to_y,
                 level as u32,
@@ -8294,12 +8376,24 @@ impl Drawer {
         }
         let (host, levels, on_gpu) = self.decode_levels(fetch, bytes, base, base_len, &mips)?;
         let (width, height) = (levels[0].0, levels[0].1);
-        if width > self.max_dim || height > self.max_dim {
-            return Err(format!("texture {width}x{height}"));
+        let shape = host_shape(fetch);
+        // 3D textures and array layers have their own, often lower, limits.
+        let limits = self.device.limits();
+        let (max_dim, max_depth) = match shape.0 {
+            wgpu::TextureDimension::D3 => (
+                limits.max_texture_dimension_3d,
+                limits.max_texture_dimension_3d,
+            ),
+            _ => (self.max_dim, limits.max_texture_array_layers),
+        };
+        if width > max_dim || height > max_dim || shape.1 > max_depth {
+            return Err(format!("texture {width}x{height}x{}", shape.1));
         }
-        // GPU bytes, the levels left as zeros included.
+        // GPU bytes, the levels left as zeros included (a layered texture
+        // has its base alone: mip_fetches lays out only single-slice 2D
+        // chains).
         let (bw, bh) = host.block_dimensions();
-        let block = u64::from(host.block_copy_size(None).unwrap_or(4));
+        let block = u64::from(host.block_copy_size(None).unwrap_or(4)) * u64::from(shape.1);
         let blocks = |w: u32, h: u32| u64::from(w.div_ceil(bw)) * u64::from(h.div_ceil(bh));
         let len: u64 = levels.iter().map(|&(w, h, _)| blocks(w, h) * block).sum();
         // Host texel bytes of the levels with texels, decoded here or there.
@@ -8324,7 +8418,7 @@ impl Drawer {
         let by = &mut report.timings.uploads_by_format[bucket];
         by.0 += 1;
         by.1 += uploaded;
-        let tex = self.upload_levels(host, bytes, &levels, wgpu::TextureUsages::empty())?;
+        let tex = self.upload_levels(host, shape, bytes, &levels, wgpu::TextureUsages::empty())?;
         let view = tex.create_view(&Default::default());
         let key_hash = hash_bytes(&to_bytes(&key.0)) ^ key.1;
         if self.texture_evicted.remove(&key_hash) {
@@ -8431,24 +8525,30 @@ impl Drawer {
     /// decoded from `bytes` (the guest bytes [`Drawer::texture_from`]
     /// takes) by compute passes recorded in `pre`, which runs before the
     /// open batch: the texture is new, so no draw recorded yet samples it.
-    /// `usage` adds to the texture's usages.
+    /// `shape`: the dimension and depth or array layers ([`host_shape`]),
+    /// which each level's CPU texels hold one after another. `usage` adds
+    /// to the texture's usages.
     fn upload_levels(
         &mut self,
         host: wgpu::TextureFormat,
+        (dimension, layers): (wgpu::TextureDimension, u32),
         bytes: &[u8],
         levels: &[(u32, u32, Option<Texels>)],
         usage: wgpu::TextureUsages,
     ) -> Result<wgpu::Texture, String> {
+        if layers > 1 && levels.len() > 1 {
+            return Err(format!("{layers}-layer texture with mip levels"));
+        }
         let tex = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("guest texture"),
             size: wgpu::Extent3d {
                 width: levels[0].0,
                 height: levels[0].1,
-                depth_or_array_layers: 1,
+                depth_or_array_layers: layers,
             },
             mip_level_count: levels.len() as u32,
             sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
+            dimension,
             format: host,
             usage: usage | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
@@ -8459,7 +8559,7 @@ impl Drawer {
             let size = wgpu::Extent3d {
                 width: *w,
                 height: *h,
-                depth_or_array_layers: 1,
+                depth_or_array_layers: layers,
             };
             let at = wgpu::TexelCopyTextureInfo {
                 texture: &tex,
@@ -8474,7 +8574,7 @@ impl Drawer {
                     let rows = h / host.block_dimensions().1;
                     let layout = wgpu::TexelCopyBufferLayout {
                         offset: 0,
-                        bytes_per_row: Some(data.len() as u32 / rows),
+                        bytes_per_row: Some(data.len() as u32 / (rows * layers)),
                         rows_per_image: Some(rows),
                     };
                     self.queue.write_texture(at, data, layout, size);
@@ -8809,12 +8909,17 @@ impl Drawer {
                 report.warn("blending into a 16-bit snorm render target drawn without blending");
                 blends[rt] = None;
             }
+            if color[rt].is_some_and(|k| k.format.is_snorm16())
+                && formats::fixed16_output_scale(blends[rt]).is_none()
+            {
+                report.warn("16-bit fixed-point blend of texel factors drawn on values / 32");
+            }
         }
         let outputs: [Option<(u32, u32, i8, u32)>; 4] = std::array::from_fn(|rt| {
             let k = color[rt]?;
             // RB_COLOR_INFO bits 20..25: signed colour exponent bias.
             let bias = ((self.regs.get(regs::RB_COLOR_INFO_RT[rt]) << 6) as i32 >> 26) as i8;
-            let clamp = formats::output_clamp(k.format, blends[rt].is_some());
+            let clamp = formats::output_clamp(k.format, blends[rt]);
             if bias == 0 && clamp.is_none() {
                 return None;
             }
@@ -8971,6 +9076,11 @@ impl Drawer {
         let filters =
             |n: u32| vs_i.texture_filters[n as usize].or(ps_i.texture_filters[n as usize]);
         let both = vs_i.textures_used & ps_i.textures_used;
+        if both & (vs_i.textures_3d_or_stacked ^ ps_i.textures_3d_or_stacked) != 0 {
+            return unsupported(
+                "texture slot fetched as 2D by one stage, 3D or stacked by the other",
+            );
+        }
         let differ = (0..32)
             .any(|n| both & (1 << n) != 0 && vs_i.texture_filters[n] != ps_i.texture_filters[n]);
         if differ || (vs_i.texture_filter_conflicts | ps_i.texture_filter_conflicts) != 0 {
@@ -9320,7 +9430,12 @@ impl Drawer {
         let mut textures = Vec::new();
         if set.is_none() {
             for n in (0..32).filter(|n| tex_mask & (1 << n) != 0) {
-                textures.push(self.texture(n, filters(n), mem, report)?);
+                let (view, sampler) = self.texture(n, filters(n), mem, report)?;
+                let solid = view.texture().dimension() == wgpu::TextureDimension::D3;
+                if solid && !volume_slot(tex_mask, n) {
+                    report.warn("3D texture fetched as 2D drawn with zeros");
+                }
+                textures.push((view, sampler));
             }
         }
         self.timings.textures += lap(&mut t);
@@ -10153,7 +10268,8 @@ impl Drawer {
         // the drawn pixels instead of their mean (see kept_texture), and a
         // swap may show them (sharp_front).
         if s > 1 {
-            let at = (rect, pitch, dest_bytes);
+            let format = (entry == 0).then_some(r.dest_format);
+            let at = (rect, pitch, dest_bytes, format);
             self.resolve_scaled(params, at, (tex, entry), pipeline, i, (lo, hi))?;
         }
         self.forget_guest(lo, hi);
@@ -10226,14 +10342,16 @@ impl Drawer {
 
     /// The [`Scaled`] copies of mirror `i` that together hold a `w` x `h`
     /// texture at guest address `addr` of `pitch` texels and `bytes` per
-    /// texel: resolves of whole rows to that address or to a later 32-row
-    /// block of it (a band of a tiled frame), at the same pitch. As
+    /// texel, fetched as `format`: resolves to that format (another reads
+    /// the bits otherwise, so the drawn pixels are not its texels) of whole
+    /// rows to that address or to a later 32-row block of it (a band of a
+    /// tiled frame), at the same pitch. As
     /// (buffer, texture row of the copy's row 0, first row, end row) in
     /// guest rows, apart and by first row; empty at scale 1.
     fn scaled_bands(
         &self,
         i: usize,
-        (addr, pitch, bytes): (u64, u32, u64),
+        (addr, pitch, bytes, format): (u64, u32, u64, u32),
         w: u32,
         h: u32,
     ) -> Vec<(wgpu::Buffer, u32, u32, u32)> {
@@ -10245,6 +10363,7 @@ impl Drawer {
         let mut bands: Vec<_> = (self.mirrors[i].scaled.iter())
             .filter(|c| {
                 (c.pitch, u64::from(c.bytes)) == (pitch, bytes)
+                    && c.format.is_none_or(|f| f == format)
                     && c.lo >= addr
                     && (c.lo - addr).is_multiple_of(block)
                     && c.rect.x0 == 0
@@ -10291,7 +10410,7 @@ impl Drawer {
     fn resolve_scaled(
         &mut self,
         mut params: [u32; RESOLVE_PARAMS],
-        (rect, pitch, dest_bytes): (resolve::Rect, u32, u32),
+        (rect, pitch, dest_bytes, format): (resolve::Rect, u32, u32, Option<u32>),
         (tex, entry): (&wgpu::Texture, usize),
         pipeline: &wgpu::ComputePipeline,
         i: usize,
@@ -10325,7 +10444,7 @@ impl Drawer {
         // next frame's bands rewrite it in place.
         let joined = (self.mirrors[i].scaled.iter())
             .position(|c| {
-                (c.lo, c.pitch, c.bytes) == (lo, pitch, dest_bytes)
+                (c.lo, c.pitch, c.bytes, c.format) == (lo, pitch, dest_bytes, format)
                     && rect_union(c.rect, rect).is_some()
             })
             .and_then(|j| {
@@ -10376,6 +10495,7 @@ impl Drawer {
                 rect,
                 pitch,
                 bytes: dest_bytes,
+                format,
                 buf,
                 stamp,
             }),
@@ -10887,23 +11007,26 @@ fn drop_stale<V>(
 }
 
 /// The base level of `fetch` from its guest bytes as host texels: host
-/// format, width, height and texel bytes. BC blocks when `bc` and
-/// [`bc_blocks`] takes them; Rgba8Unorm, or floats where
-/// [`host_texture_format`] picks them (32-bit ones with `float32`).
+/// format, width, height and texel bytes (every layer of
+/// [`host_shape`], one after another). BC blocks when `bc` and
+/// [`bc_blocks`] takes them (a 2D texture of one layer); Rgba8Unorm, or
+/// floats where [`host_texture_format`] picks them (32-bit ones with
+/// `float32`).
 fn decode_level(
     fetch: &xenon_texture::TextureFetch,
     bytes: &[u8],
     bc: bool,
     float32: bool,
 ) -> Result<(wgpu::TextureFormat, u32, u32, Vec<u8>), xenon_texture::Error> {
-    if bc {
+    let (dimension, layers) = host_shape(fetch);
+    if bc && dimension == wgpu::TextureDimension::D2 && layers == 1 {
         if let Some((format, blocks)) = bc_blocks(fetch, bytes)? {
             return Ok((format, fetch.width(), fetch.height(), blocks));
         }
     }
     let host = host_texture_format(fetch.format, fetch.sign, float32);
     if host == wgpu::TextureFormat::Rgba8Unorm {
-        let img = xenon_texture::decode_base_level(fetch, bytes)?;
+        let img = xenon_texture::decode_layers(fetch, bytes, layers)?;
         return Ok((host, img.width, img.height, img.rgba8));
     }
     use xenon_texture::TextureFormat as F;
@@ -10913,11 +11036,11 @@ fn decode_level(
     );
     if half && host == wgpu::TextureFormat::Rgba16Float {
         // Halves straight through: the f32 round trip is the identity for them.
-        let rgba = xenon_texture::decode_base_level_f16(fetch, bytes)?;
+        let rgba = xenon_texture::decode_layers_f16(fetch, bytes, layers)?;
         let data = rgba.iter().flat_map(|h| h.to_le_bytes()).collect();
         return Ok((host, fetch.width(), fetch.height(), data));
     }
-    let img = xenon_texture::decode_base_level_f32(fetch, bytes)?;
+    let img = xenon_texture::decode_layers_f32(fetch, bytes, layers)?;
     let data = if host == wgpu::TextureFormat::Rgba32Float {
         img.rgba.iter().flat_map(|v| v.to_le_bytes()).collect()
     } else {
@@ -10927,6 +11050,20 @@ fn decode_level(
             .collect()
     };
     Ok((host, img.width, img.height, data))
+}
+
+/// The host texture `fetch` decodes to: 3D for a 3D texture, else 2D; and
+/// its depth or array layers, the slices of a stacked texture. Guest sizes
+/// (at most 2048 x 2048 x 1024, 64 slices) fit any WebGPU adapter's limits.
+// shortcut: a cube texture is face 0 alone, a 2D texture, as cube fetches
+// are not translated; upload all six faces as a cube once they are.
+fn host_shape(fetch: &xenon_texture::TextureFetch) -> (wgpu::TextureDimension, u32) {
+    use xenon_texture::Dimension;
+    match fetch.dimension {
+        Dimension::D3 => (wgpu::TextureDimension::D3, fetch.depth()),
+        Dimension::Cube => (wgpu::TextureDimension::D2, 1),
+        _ => (wgpu::TextureDimension::D2, fetch.depth()),
+    }
 }
 
 /// Whether the guest path reads the base level of `fetch`: not when its
@@ -11058,7 +11195,7 @@ enum Texels {
 /// high, pitch in blocks, endian, swizzle, word offset, words per output
 /// row padded to `COPY_BYTES_PER_ROW_ALIGNMENT`, first row 0, decode_float
 /// mode or for detile_bc the log2 of the block bytes). `None` where the
-/// CPU decodes it: linear, 3D, stacked or signed fetches, formats the
+/// CPU decodes it: linear, 3D or stacked fetches, formats (and signs) the
 /// kernels lack, a DXT level `bc_blocks` refuses, bytes short of the level
 /// or unaligned, or an output buffer over `limit` bytes.
 fn gpu_level(
@@ -11071,32 +11208,21 @@ fn gpu_level(
 ) -> Option<(wgpu::TextureFormat, usize, [u32; 12])> {
     use wgpu::TextureFormat as H;
     use xenon_texture::{tile, Dimension, TextureFormat as F};
-    if !f.tiled
-        || f.dimension != Dimension::D2OrStacked
-        || f.stacked
-        || f.sign.contains(&1)
-        || !at.is_multiple_of(4)
-    {
+    if !f.tiled || f.dimension != Dimension::D2OrStacked || f.stacked || !at.is_multiple_of(4) {
         return None;
     }
     // (host format, entry, mode, guest and host bytes per block, block size)
-    let (host, entry, mode, bpb, host_bytes, block) = match (
-        f.format.data_format(),
-        host_texture_format(f.format, f.sign, float32),
-    ) {
-        (F::Dxt1, _) if bc => (H::Bc1RgbaUnorm, 2, 3, 8, 8, 4),
-        (F::Dxt2_3, _) if bc => (H::Bc2RgbaUnorm, 2, 4, 16, 16, 4),
-        (F::Dxt4_5, _) if bc => (H::Bc3RgbaUnorm, 2, 4, 16, 16, 4),
-        (F::K8_8_8_8, H::Rgba8Unorm) => (H::Rgba8Unorm, 0, 0, 4, 4, 1),
-        (F::K32Float, H::Rgba32Float) => (H::Rgba32Float, 1, 0, 4, 16, 1),
-        (F::K32Float, H::Rgba16Float) => (H::Rgba16Float, 1, 1, 4, 8, 1),
-        (F::K16_16_16_16Float, H::Rgba16Float) => (H::Rgba16Float, 1, 2, 8, 8, 1),
-        (F::K16_16Float, H::Rgba16Float) => (H::Rgba16Float, 1, 7, 4, 8, 1),
-        (F::K24_8, H::Rgba32Float) => (H::Rgba32Float, 1, 3, 4, 16, 1),
-        (F::K24_8, H::Rgba16Float) => (H::Rgba16Float, 1, 4, 4, 8, 1),
-        (F::K24_8Float, H::Rgba32Float) => (H::Rgba32Float, 1, 5, 4, 16, 1),
-        (F::K24_8Float, H::Rgba16Float) => (H::Rgba16Float, 1, 6, 4, 8, 1),
-        _ => return None,
+    let (host, entry, mode, bpb, host_bytes, block) = match (f.format.data_format(), bc) {
+        (F::Dxt1, true) => (H::Bc1RgbaUnorm, 2, 3, 8, 8, 4),
+        (F::Dxt2_3, true) => (H::Bc2RgbaUnorm, 2, 4, 16, 16, 4),
+        (F::Dxt4_5, true) => (H::Bc3RgbaUnorm, 2, 4, 16, 16, 4),
+        _ => {
+            let host = host_texture_format(f.format, f.sign, float32);
+            let (mode, bpb, host_bytes) = texel_decode(f, host)?;
+            // decode_8888 or decode_float.
+            let entry = usize::from(host != H::Rgba8Unorm);
+            (host, entry, mode, bpb, host_bytes, 1)
+        }
     };
     let (w, h) = (f.width(), f.height());
     if block == 4 && (f.swizzle & 0xFFF != IDENTITY_SWIZZLE || w % 4 != 0 || h % 4 != 0) {
@@ -11126,6 +11252,64 @@ fn gpu_level(
         0,
     ];
     Some((host, entry, params))
+}
+
+/// The first decode_float mode of the 16-bit fixed-point formats; the
+/// `FIXED16_*` bits added to it pick the variant. resolve.wgsl defines the
+/// same constants with the same values: change both together.
+const FIXED16_MODE: u32 = 10;
+/// Fixed-point mode bit: every field read as snorm, not unorm.
+const FIXED16_SNORM: u32 = 1;
+/// Fixed-point mode bit: k_16_16 (two fields, read as XYYY), not
+/// k_16_16_16_16.
+const FIXED16_TWO_FIELDS: u32 = 2;
+/// Fixed-point mode bit: to `Rgba16Float`, not `Rgba32Float`.
+const FIXED16_TO_HALF: u32 = 4;
+
+/// How resolve.wgsl decodes a texel of `fetch` to `host` (its
+/// [`host_texture_format`]) as the CPU path does: the mode of the entry
+/// `host` picks (decode_8888 or kept_8888 for `Rgba8Unorm`, else
+/// decode_float or a kept_float one), and the guest and host bytes per
+/// texel; `None` where only the CPU decodes it. Fetch signs matter only to
+/// the 16-bit fixed-point formats (the float and depth formats ignore
+/// them, and a signed k_8_8_8_8 or k_2_10_10_10 hosts as floats, which no
+/// entry here takes).
+fn texel_decode(
+    fetch: &xenon_texture::TextureFetch,
+    host: wgpu::TextureFormat,
+) -> Option<(u32, u32, u32)> {
+    use wgpu::TextureFormat as H;
+    use xenon_texture::TextureFormat as F;
+    // The CPU reads a 16-bit field signed where its sign is 1.
+    // shortcut: fetches with only some components signed decode on the
+    // CPU; give the snorm modes a sign mask if one shows up.
+    let snorm = fetch.sign == [1; 4];
+    let fixed = snorm || !fetch.sign.contains(&1);
+    let fixed16 = |variant: u32| FIXED16_MODE + variant + if snorm { FIXED16_SNORM } else { 0 };
+    Some(match (fetch.format.data_format(), host) {
+        (F::K8_8_8_8, H::Rgba8Unorm) => (0, 4, 4),
+        // shortcut: k_2_10_10_10 (scene copies too) hosts as Rgba8Unorm, so
+        // each 10-bit channel loses its 2 low bits here as on the CPU path;
+        // host it as Rgb10a2Unorm on both paths if banding shows in them.
+        (F::K2_10_10_10, H::Rgba8Unorm) => (1, 4, 4),
+        (F::K32Float, H::Rgba32Float) => (0, 4, 16),
+        (F::K32Float, H::Rgba16Float) => (1, 4, 8),
+        (F::K16_16_16_16Float, H::Rgba16Float) => (2, 8, 8),
+        (F::K16_16Float, H::Rgba16Float) => (7, 4, 8),
+        (F::K32_32Float, H::Rgba32Float) => (8, 8, 16),
+        (F::K32_32Float, H::Rgba16Float) => (9, 8, 8),
+        (F::K24_8, H::Rgba32Float) => (3, 4, 16),
+        (F::K24_8, H::Rgba16Float) => (4, 4, 8),
+        (F::K24_8Float, H::Rgba32Float) => (5, 4, 16),
+        (F::K24_8Float, H::Rgba16Float) => (6, 4, 8),
+        (F::K16_16_16_16, H::Rgba32Float) if fixed => (fixed16(0), 8, 16),
+        (F::K16_16, H::Rgba32Float) if fixed => (fixed16(FIXED16_TWO_FIELDS), 4, 16),
+        (F::K16_16_16_16, H::Rgba16Float) if fixed => (fixed16(FIXED16_TO_HALF), 8, 8),
+        (F::K16_16, H::Rgba16Float) if fixed => {
+            (fixed16(FIXED16_TWO_FIELDS | FIXED16_TO_HALF), 4, 8)
+        }
+        _ => return None,
+    })
 }
 
 /// [`gpu_level`] of the base of `fetch` (its first `base_len` bytes) and
@@ -12627,8 +12811,8 @@ mod tests {
                 [16, 16, 32, 2, swizzle, 0, 64, 0, 3, 0, 0, 0]
             )
         );
-        // DXT without BC textures, linear, unaligned, short, signed or over
-        // the limit: the CPU's.
+        // DXT without BC textures, linear, unaligned, short or over the
+        // limit: the CPU's.
         assert_eq!(
             gpu_level(&plan_fetch(18, true, 0), 0, 4096, false, true, u64::MAX),
             None
@@ -12640,11 +12824,19 @@ mod tests {
         assert_eq!(gpu_level(&rgba8, 2, 16384, false, true, u64::MAX), None);
         assert_eq!(gpu_level(&rgba8, 0, 16383, false, true, u64::MAX), None);
         assert_eq!(gpu_level(&rgba8, 0, 16384, false, true, 16383), None);
-        let signed = xenon_texture::TextureFetch {
-            sign: [0, 1, 0, 0],
-            ..plan_fetch(36, true, 0)
+        // Signs: float formats ignore them, 16-bit fixed point reads as
+        // snorm when every component is signed and on the CPU when only
+        // some are.
+        let mode = |format, sign| {
+            let f = xenon_texture::TextureFetch {
+                sign,
+                ..plan_fetch(format, true, 0)
+            };
+            gpu_level(&f, 0, 32768, false, true, u64::MAX).map(|p| p.2[8])
         };
-        assert_eq!(gpu_level(&signed, 0, 16384, false, true, u64::MAX), None);
+        assert_eq!(mode(36, [0, 1, 0, 0]), Some(0));
+        assert_eq!(mode(26, [1; 4]), Some(FIXED16_MODE + FIXED16_SNORM));
+        assert_eq!(mode(26, [0, 1, 0, 0]), None);
     }
 
     /// A plan covers the levels the CPU path uploads: a DXT chain stops

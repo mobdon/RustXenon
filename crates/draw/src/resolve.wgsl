@@ -419,7 +419,8 @@ struct DecodeParams {
     // Rgba16Float, 2 k_16_16_16_16_FLOAT to Rgba16Float, 3 k_24_8 and 5
     // k_24_8_FLOAT to Rgba32Float, 4 k_24_8 and 6 k_24_8_FLOAT to
     // Rgba16Float, 7 k_16_16_FLOAT to Rgba16Float, 8 k_32_32_FLOAT to
-    // Rgba32Float, 9 k_32_32_FLOAT to Rgba16Float.
+    // Rgba32Float, 9 k_32_32_FLOAT to Rgba16Float; from FIXED16_MODE the
+    // 16-bit fixed-point formats (is_fixed16_mode).
     mode: u32,
     // Texels out per texel read on each axis (0 as 1): a guest texture
     // drawn at a scale above 1 where no scaled copy holds its rows.
@@ -465,8 +466,8 @@ fn texel_8888(id: vec2<u32>) -> u32 {
     let y = (dp.y0 + id.y) / up;
     var w = swap_endian(guest[dp.offset + (tiled(x, y, dp.pitch) >> 2u)], dp.endian);
     if dp.mode == 1u {
-        // k_2_10_10_10 (a front buffer) to 8 bits a channel, rounded as
-        // xenon_texture::convert::to_rgba8.
+        // k_2_10_10_10 (a front buffer or a texture) to 8 bits a channel,
+        // rounded as xenon_texture::convert::to_rgba8.
         let c = vec4<u32>(w & 0x3FFu, (w >> 10u) & 0x3FFu, (w >> 20u) & 0x3FFu, w >> 30u);
         w = pack4x8unorm(vec4<f32>(c) / vec4<f32>(1023.0, 1023.0, 1023.0, 3.0));
     }
@@ -505,12 +506,13 @@ fn from_20e4(f24: u32) -> f32 {
     return bitcast<f32>(((e + 112u) << 23u) | (m << 3u));
 }
 
-// A tiled k_32_FLOAT, k_32_32_FLOAT, k_16_16_16_16_FLOAT, k_24_8 or
-// k_24_8_FLOAT texture decoded from guest bytes kept on the GPU, as
-// xenon_texture::decode_base_level_f32 and the host conversion in
-// Drawer::guest_texture do on the CPU: the fetch endian, the tiling, the
-// texel as RRRR (k_32_FLOAT; the depth of k_24_8 and k_24_8_FLOAT, bits
-// 8..31, as unorm24 or 20e4), XYYY (k_32_32_FLOAT) or four halves, the fetch swizzle, then f32
+// A tiled k_32_FLOAT, k_32_32_FLOAT, k_16_16_16_16_FLOAT, k_24_8,
+// k_24_8_FLOAT, k_16_16 or k_16_16_16_16 texture decoded from guest bytes
+// kept on the GPU, as xenon_texture::decode_base_level_f32 and the host
+// conversion in Drawer::guest_texture do on the CPU: the fetch endian, the
+// tiling, the texel as RRRR (k_32_FLOAT; the depth of k_24_8 and
+// k_24_8_FLOAT, bits 8..31, as unorm24 or 20e4), XYYY (k_32_32_FLOAT,
+// k_16_16) or four halves or 16-bit fields, the fetch swizzle, then f32
 // bits or halves (formats::f32_to_half) per host texel.
 @compute @workgroup_size(8, 8)
 fn decode_float(@builtin(global_invocation_id) id: vec3<u32>) {
@@ -530,7 +532,73 @@ fn decode_float(@builtin(global_invocation_id) id: vec3<u32>) {
 
 // The decode_float modes that make Rgba32Float texels.
 fn is_f32_mode() -> bool {
-    return dp.mode == 0u || dp.mode == 3u || dp.mode == 5u || dp.mode == 8u;
+    let fixed32 = is_fixed16_mode() && !fixed16_has(FIXED16_TO_HALF);
+    return dp.mode == 0u || dp.mode == 3u || dp.mode == 5u || dp.mode == 8u || fixed32;
+}
+
+// The first decode_float mode of the 16-bit fixed-point formats; the
+// FIXED16_* bits added to it pick the variant, FIXED16_MODES modes in all.
+// texel_decode in lib.rs builds the modes from Rust constants with the
+// same names and values: change both together.
+const FIXED16_MODE: u32 = 10u;
+// Every field read as snorm, not unorm.
+const FIXED16_SNORM: u32 = 1u;
+// k_16_16 (two fields, read as XYYY), not k_16_16_16_16.
+const FIXED16_TWO_FIELDS: u32 = 2u;
+// To Rgba16Float, not Rgba32Float.
+const FIXED16_TO_HALF: u32 = 4u;
+const FIXED16_MODES: u32 = 8u;
+
+fn is_fixed16_mode() -> bool {
+    return dp.mode >= FIXED16_MODE && dp.mode < FIXED16_MODE + FIXED16_MODES;
+}
+
+// Whether the fixed-point mode has variant `bit` (a FIXED16_* bit).
+fn fixed16_has(bit: u32) -> bool {
+    return ((dp.mode - FIXED16_MODE) & bit) != 0u;
+}
+
+// A 16-bit fixed-point field as xenon_texture convert::texel reads it:
+// unorm, or in the snorm modes two's complement over 32767 with the most
+// negative clamped to -1.
+fn fixed16(raw: u32) -> f32 {
+    if !fixed16_has(FIXED16_SNORM) {
+        return unorm_exact(raw, 16u);
+    }
+    if raw == 0x8000u {
+        return -1.0;
+    }
+    if raw > 0x8000u {
+        return -unorm_exact(0x10000u - raw, 15u);
+    }
+    return unorm_exact(raw, 15u);
+}
+
+// n / (2^bits - 1) rounded to f32 as the CPU's f32 division rounds it
+// (bits up to 16): WGSL's division may be ulps off. The quotient's binary
+// digits are n's `bits` digits repeated, so its f32 is the 24 of them from
+// the first 1, rounded up when the next one is 1 (the digits after it are
+// never exactly a half).
+fn unorm_exact(n: u32, bits: u32) -> f32 {
+    if n == 0u {
+        return 0.0;
+    }
+    // The quotient is in [2^-(lz + 1), 2^-lz).
+    let lz = countLeadingZeros(n) - (32u - bits);
+    // n's digits rotated to start at its first 1, repeated over a word.
+    let first = ((n << lz) | (n >> (bits - lz))) & ((1u << bits) - 1u);
+    var digits = 0u;
+    for (var at = i32(32u - bits); at > -i32(bits); at -= i32(bits)) {
+        if at >= 0 {
+            digits |= first << u32(at);
+        } else {
+            digits |= first >> u32(-at);
+        }
+    }
+    // A carry out of the 24 digits (all ones, the quotient 1) moves into
+    // the exponent, which is that value.
+    let mantissa = (digits >> 8u) + ((digits >> 7u) & 1u);
+    return bitcast<f32>(((126u - lz) << 23u) + mantissa - 0x800000u);
 }
 
 @compute @workgroup_size(8, 8)
@@ -560,27 +628,34 @@ fn texel_float(id: vec2<u32>) -> vec4<u32> {
     let y = (dp.y0 + id.y) / up;
     var v: array<u32, 4>;
     var one = 0x3F800000u;
-    if dp.mode == 2u || dp.mode == 7u {
-        if dp.mode == 2u {
+    let fixed = is_fixed16_mode();
+    if dp.mode == 2u || dp.mode == 7u || fixed {
+        if dp.mode == 2u || (fixed && !fixed16_has(FIXED16_TWO_FIELDS)) {
             let o = dp.offset + (tiled_b(x, y, dp.pitch, 3u) >> 2u);
             let lo = swap_endian(guest[o], dp.endian);
             let hi = swap_endian(guest[o + 1u], dp.endian);
             v = array<u32, 4>(lo & 0xFFFFu, lo >> 16u, hi & 0xFFFFu, hi >> 16u);
         } else {
-            // k_16_16_FLOAT reads as XYYY (xenon_texture convert::texel).
+            // k_16_16_FLOAT and k_16_16 read as XYYY (xenon_texture convert::texel).
             let w = swap_endian(guest[dp.offset + (tiled(x, y, dp.pitch) >> 2u)], dp.endian);
             v = array<u32, 4>(w & 0xFFFFu, w >> 16u, w >> 16u, w >> 16u);
         }
-        // f32_to_half(half_to_f32(h)) keeps every half but NaNs: the
-        // texture crate's half_to_f32 drops their sign, so all of them
-        // become the positive quiet NaN 0x7E00.
-        for (var i = 0u; i < 4u; i++) {
-            if (v[i] & 0x7C00u) == 0x7C00u && (v[i] & 0x3FFu) != 0u {
-                v[i] = 0x7E00u;
+        if fixed {
+            for (var i = 0u; i < 4u; i++) {
+                v[i] = bitcast<u32>(fixed16(v[i]));
             }
+        } else {
+            // f32_to_half(half_to_f32(h)) keeps every half but NaNs: the
+            // texture crate's half_to_f32 drops their sign, so all of them
+            // become the positive quiet NaN 0x7E00.
+            for (var i = 0u; i < 4u; i++) {
+                if (v[i] & 0x7C00u) == 0x7C00u && (v[i] & 0x3FFu) != 0u {
+                    v[i] = 0x7E00u;
+                }
+            }
+            one = 0x3C00u;
         }
-        one = 0x3C00u;
-    } else if dp.mode >= 8u {
+    } else if dp.mode == 8u || dp.mode == 9u {
         // k_32_32_FLOAT reads as XYYY (xenon_texture convert::texel).
         let o = dp.offset + (tiled_b(x, y, dp.pitch, 3u) >> 2u);
         let lo = swap_endian(guest[o], dp.endian);

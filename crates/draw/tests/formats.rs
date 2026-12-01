@@ -32,6 +32,12 @@ const CLEAR_7E3: u32 = 0x200 | (0x0C0 << 10) | (0x040 << 20) | (1 << 30);
 /// [`CLEAR_7E3`] as the halves a 7e3 target holds (1/3 is 0x3555).
 const CLEAR_7E3_HALVES: [u16; 4] = [0x4000, 0x3600, 0x3000, 0x3555];
 
+/// RB_BLENDCONTROL: ONE + ONE for colour and alpha.
+const BLEND_ADD: u32 = 0x0101_0101;
+
+/// RB_BLENDCONTROL: source * DST_COLOR + 0 for colour and alpha.
+const BLEND_MULTIPLY: u32 = 0x0008_0008;
+
 /// `xenos::ColorFormat` destination values.
 const DEST_8_8_8_8: u32 = 6;
 const DEST_2_10_10_10: u32 = 7;
@@ -1382,13 +1388,13 @@ fn shorts(t: &[u8]) -> Vec<u16> {
 
 /// A colour clear of the whole target, then `c0` drawn into the corner
 /// (0,0)-(16,16), then one Convert resolve per (dest address, format,
-/// exponent bias). `blend` turns additive blending on.
+/// exponent bias). `blend` is the draw's RB_BLENDCONTROL0, if it blends.
 fn clear_draw_resolve(
     d: &mut xenon_draw::Drawer,
     rt: u32,
     clear: (u32, u32),
     c: [f32; 4],
-    blend: bool,
+    blend: Option<u32>,
     resolves: &[(u32, u32, i32)],
 ) -> (xenon_gpu::SliceMemory, xenon_draw::Report) {
     let mut mem = memory();
@@ -1406,9 +1412,8 @@ fn clear_draw_resolve(
         .shader(false, &vs_color())
         .shader(true, &ps_const())
         .vertex_fetch(0, VERTS, 12);
-    if blend {
-        // ONE + ONE for colour and alpha.
-        s.regs(RB_BLENDCONTROL0, &[0x0101_0101]);
+    if let Some(b) = blend {
+        s.regs(RB_BLENDCONTROL0, &[b]);
     }
     c0(&mut s, c).draw_auto(PRIM_TRI_LIST, 3);
     for &(dest, format, bias) in resolves {
@@ -1444,7 +1449,7 @@ fn fixed16_target_clear_draw_and_resolve() {
         RT_16_16,
         (0xC000_7FFF, 0),
         [3.0, -0.5, 7.0, 8.0],
-        false,
+        None,
         &[
             (dest(0), DEST_8_8_8_8, -5),
             (dest(1), DEST_16_16, -5),
@@ -1495,7 +1500,7 @@ fn fixed16x4_target_clear_draw_and_resolve() {
         RT_16_16_16_16,
         (0x0000_7FFF, 0x7FFF_0400),
         [3.0, -0.5, 1.0, -40.0],
-        false,
+        None,
         &[(dest(0), DEST_16_16_16_16, -5), (dest(1), DEST_8_8_8_8, -5)],
     );
     assert_eq!((report.draws, report.resolves), (1, 3), "{report:?}");
@@ -1535,7 +1540,7 @@ fn fixed16_target_blends_or_draws_without_blending() {
         RT_16_16_16_16,
         (0x0400_0400, 0x0400_0400),
         [1.0, -1.0, 8.0, 0.5],
-        true,
+        Some(BLEND_ADD),
         &[],
     );
     assert_eq!(report.draws, 1, "{report:?}");
@@ -1552,6 +1557,94 @@ fn fixed16_target_blends_or_draws_without_blending() {
     assert_eq!(shorts(&texel(&raw, W, 8, 2, 2)), expected, "{report:?}");
 }
 
+/// A source multiplied into k_16_16_16_16 (`src * DstColor`, how a light
+/// buffer is darkened by a shadow mask) scales the value the target holds:
+/// 2.0 (0x0800) times 0.5, 0.25, 1 and 0.75. On the value / 32 both sides
+/// would make the product 32 times too small (0x0020 for 1.0).
+#[test]
+fn fixed16_target_multiply_blend_scales_the_value() {
+    let Some(mut d) = drawer() else { return };
+    if !d.snorm16() {
+        eprintln!("SKIP: the host cannot render into 16-bit snorm");
+        return;
+    }
+    let two = 0x0800_0800;
+    let (_, report) = clear_draw_resolve(
+        &mut d,
+        RT_16_16_16_16,
+        (two, two),
+        [0.5, 0.25, 1.0, 0.75],
+        Some(BLEND_MULTIPLY),
+        &[],
+    );
+    assert_eq!(report.draws, 1, "{report:?}");
+    assert!(report.unsupported.is_empty(), "{report:?}");
+    if report.warnings.iter().any(|w| w.contains("16-bit snorm")) {
+        eprintln!("SKIP: the host cannot blend 16-bit snorm");
+        return;
+    }
+    let raw = d
+        .read_render_target_raw(key(TargetFormat::Rgba16Fixed), 0, 0, W, H)
+        .unwrap();
+    assert_eq!(
+        shorts(&texel(&raw, W, 8, 2, 2)),
+        [0x0400, 0x0200, 0x0800, 0x0600],
+        "{report:?}"
+    );
+    assert_eq!(shorts(&texel(&raw, W, 8, 40, 40)), [0x0800; 4]);
+}
+
+/// A k_16_16_16_16 target cleared through a 4x MSAA view at half its
+/// pitch (the same EDRAM tiles; how a light buffer is cleared) takes the
+/// clear texel for texel, where it kept its older value (2.0, 0x0800)
+/// before: the view's 0.5, 0.25, 1 and 0.75.
+#[test]
+fn fixed16_target_takes_the_half_pitch_msaa_clear() {
+    use xenon_draw::formats::DEST_16_16_16_16;
+    let Some(mut d) = drawer() else { return };
+    if !d.snorm16() {
+        eprintln!("SKIP: the host cannot render into 16-bit snorm");
+        return;
+    }
+    const MSAA_4X: u32 = 2 << 16;
+    let mut mem = memory();
+    mem.write_words(VERTS, &corner_triangle(128.0));
+    let mut s = Stream::default();
+    s.setup()
+        .regs(RB_COLOR_INFO, &[RT_16_16_16_16 << 16])
+        .shader(false, &vs_color())
+        .shader(true, &ps_const())
+        .vertex_fetch(0, VERTS, 12);
+    c0(&mut s, [2.0; 4]).draw_auto(PRIM_TRI_LIST, 3);
+    s.regs(RB_SURFACE_INFO, &[(W / 2) | MSAA_4X]);
+    c0(&mut s, [0.5, 0.25, 1.0, 0.75]).draw_auto(PRIM_TRI_LIST, 3);
+    // Back at pitch W, a resolve reads the target.
+    s.regs(RB_SURFACE_INFO, &[W]).resolve_with(
+        &mut mem,
+        (W, H),
+        COPY_CONVERT,
+        (DEST, W | (H << 16), dest_info(DEST_16_16_16_16, 0, false)),
+        [0; 3],
+    );
+    let report = run(&mut d, &s, &mut mem);
+    assert_eq!((report.draws, report.resolves), (2, 1), "{report:?}");
+    assert!(report.unsupported.is_empty(), "{report:?}");
+    assert!(
+        !report.warnings.iter().any(|w| w.contains("aliases")),
+        "{report:?}"
+    );
+    let raw = d
+        .read_render_target_raw(key(TargetFormat::Rgba16Fixed), 0, 0, W, H)
+        .unwrap();
+    for (x, y) in [(2, 2), (W - 1, H - 1)] {
+        assert_eq!(
+            shorts(&texel(&raw, W, 8, x, y)),
+            [0x0200, 0x0100, 0x0400, 0x0300],
+            "({x}, {y}) {report:?}"
+        );
+    }
+}
+
 /// k_16_16_FLOAT as Rg16Float: a clear writes the two halves of
 /// RB_COLOR_CLEAR, a resolve to 16_16_FLOAT copies them, one to 8_8_8_8
 /// (GPU) gets blue and alpha 0 (Xenia unpacks only red and green).
@@ -1565,7 +1658,7 @@ fn rg16f_target_clear_draw_and_resolve() {
         RT_16_16_FLOAT,
         (0x3800_3C00, 0),
         [2.0, -1.5, 9.0, 9.0],
-        false,
+        None,
         &[(DEST, DEST_16_16_FLOAT, 0), (dest2, DEST_8_8_8_8, 0)],
     );
     assert_eq!((report.draws, report.resolves), (1, 3), "{report:?}");
@@ -1595,7 +1688,7 @@ fn rg32f_target_clear_draw_and_resolve() {
         RT_32_32_FLOAT,
         (0.25f32.to_bits(), (-3.0f32).to_bits()),
         [6.5, 1e10, 1.0, 1.0],
-        true,
+        Some(BLEND_ADD),
         &[(DEST, DEST_32_32_FLOAT, 0), (dest2, DEST_32_FLOAT, -1)],
     );
     assert_eq!((report.draws, report.resolves), (1, 3), "{report:?}");

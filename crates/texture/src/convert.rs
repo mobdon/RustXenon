@@ -150,23 +150,48 @@ fn expand_565(c: u16) -> [u32; 3] {
     ]
 }
 
+/// Endpoint `e0`, endpoint `e1`, then their 2:1 and 1:2 mixes rounded down,
+/// per component: the four-colour palette of DXT colour and CTX1 blocks.
+fn four_color_palette(e0: [u32; 4], e1: [u32; 4]) -> [[u8; 4]; 4] {
+    let mix = |w0: u32, w1: u32| std::array::from_fn(|c| ((e0[c] * w0 + e1[c] * w1) / 3) as u8);
+    [mix(3, 0), mix(0, 3), mix(2, 1), mix(1, 2)]
+}
+
+/// The 16 texels of a block whose 2-bit palette indices are packed in
+/// `codes`, row-major from the low bits (DXT colour and CTX1 blocks).
+fn indexed_texels(palette: [[u8; 4]; 4], codes: u32) -> [[u8; 4]; 16] {
+    std::array::from_fn(|i| palette[((codes >> (2 * i)) & 3) as usize])
+}
+
 /// The 8-byte DXT colour half-block. `four_color` forces the opaque
 /// four-colour mode, as DXT2/3 and DXT4/5 always use it.
 fn dxt_color(block: &[u8], four_color: bool) -> [[u8; 4]; 16] {
     let c0 = u16::from_le_bytes([block[0], block[1]]);
     let c1 = u16::from_le_bytes([block[2], block[3]]);
     let codes = u32::from_le_bytes([block[4], block[5], block[6], block[7]]);
-    let (e0, e1) = (expand_565(c0), expand_565(c1));
-    let mix = |w0: u32, w1: u32, div: u32| -> [u8; 4] {
-        let c = |i: usize| ((e0[i] * w0 + e1[i] * w1) / div) as u8;
-        [c(0), c(1), c(2), 255]
-    };
+    let ([r0, g0, b0], [r1, g1, b1]) = (expand_565(c0), expand_565(c1));
+    let (e0, e1) = ([r0, g0, b0, 255], [r1, g1, b1, 255]);
     let palette = if four_color || c0 > c1 {
-        [mix(1, 0, 1), mix(0, 1, 1), mix(2, 1, 3), mix(1, 2, 3)]
+        four_color_palette(e0, e1)
     } else {
-        [mix(1, 0, 1), mix(0, 1, 1), mix(1, 1, 2), [0, 0, 0, 0]]
+        let half = std::array::from_fn(|c| ((e0[c] + e1[c]) / 2) as u8);
+        let [p0, p1, ..] = four_color_palette(e0, e1);
+        [p0, p1, half, [0, 0, 0, 0]]
     };
-    std::array::from_fn(|i| palette[((codes >> (2 * i)) & 3) as usize])
+    indexed_texels(palette, codes)
+}
+
+/// The 8-byte CTX1 block: a 32-bit word of two 8:8 X/Y endpoints, then 32
+/// bits of 2-bit codes with the DXT four-colour weights (no punch-through
+/// mode). Endpoint 0 is the low half of the word with X in its high byte,
+/// as Xenia's texture_load_ctx1 reads it (the word is 0xXXYYxxyy for
+/// endpoints xy and XY). Z and W repeat Y, as for the other two-component
+/// formats (Xenia hosts it as R8G8 with an RGGG swizzle).
+fn ctx1(block: &[u8]) -> [[u8; 4]; 16] {
+    let endpoint = |x: u8, y: u8| [x, y, y, y].map(u32::from);
+    let (e0, e1) = (endpoint(block[1], block[0]), endpoint(block[3], block[2]));
+    let codes = u32::from_le_bytes([block[4], block[5], block[6], block[7]]);
+    indexed_texels(four_color_palette(e0, e1), codes)
 }
 
 /// The 8-byte DXT5 alpha half-block (also DXT5A and each DXN channel).
@@ -213,6 +238,7 @@ fn block4x4(format: TextureFormat, b: &[u8]) -> [[u8; 4]; 16] {
         }
         F::Dxt5A => dxt5_alpha(b).map(|a| [a; 4]),
         F::Dxt3A => dxt3_alpha(b).map(|a| [a; 4]),
+        F::Ctx1 => ctx1(b),
         _ => unreachable!("not a 4x4 block format"),
     }
 }
@@ -751,11 +777,66 @@ mod tests {
         assert_eq!(&v[8..12], &[0; 4]);
     }
 
+    /// Builds a CTX1 block as the decoder reads it (after the endian swap):
+    /// endpoints (X, Y), then 2-bit codes row-major.
+    fn ctx1_block(e0: (u8, u8), e1: (u8, u8), codes: [u32; 16]) -> Vec<u8> {
+        let mut b = vec![e0.1, e0.0, e1.1, e1.0];
+        b.extend(&dxt1_block(0, 0, codes)[4..]);
+        b
+    }
+
+    #[test]
+    fn ctx1_palette_codes_round_down() {
+        // Codes 0..3 across the first row. 2:1 and 1:2 mixes round down:
+        // X (2*100 + 0)/3 = 66, (100 + 0)/3 = 33; Y (2*10 + 255)/3 = 91,
+        // (10 + 2*255)/3 = 173.
+        let mut codes = [0; 16];
+        codes[..4].copy_from_slice(&[0, 1, 2, 3]);
+        let v = to_rgba8(F::Ctx1, &ctx1_block((100, 10), (0, 255), codes), 4, 4).unwrap();
+        let row: Vec<[u8; 4]> = v.chunks(4).take(4).map(|t| t.try_into().unwrap()).collect();
+        assert_eq!(
+            row,
+            [
+                [100, 10, 10, 10],
+                [0, 255, 255, 255],
+                [66, 91, 91, 91],
+                [33, 173, 173, 173]
+            ]
+        );
+        // Texels after the first row read their own codes (all 0 here).
+        assert_eq!(&v[60..64], &[100, 10, 10, 10]);
+    }
+
+    #[test]
+    fn ctx1_has_no_punch_through_mode() {
+        // Endpoint 0 below endpoint 1 (which puts DXT1 in its 3-colour and
+        // transparent mode) still gives the 1:2 mix for code 3.
+        let codes = [3; 16];
+        let v = to_rgba8(F::Ctx1, &ctx1_block((0, 255), (100, 10), codes), 4, 4).unwrap();
+        assert!(v.chunks(4).all(|t| t == [66, 91, 91, 91]), "{v:?}");
+    }
+
+    #[test]
+    fn ctx1_endpoint_x_is_the_high_byte() {
+        // Word 0x04030201 (little-endian after the swap): endpoint 0 is
+        // X 2, Y 1 and endpoint 1 is X 4, Y 3.
+        let mut b = 0x0403_0201u32.to_le_bytes().to_vec();
+        // Codes 1 in row 0, 0 in the other rows.
+        b.extend_from_slice(&0x0000_0055u32.to_le_bytes());
+        let v = to_rgba8(F::Ctx1, &b, 4, 4).unwrap();
+        assert_eq!(&v[0..4], &[4, 3, 3, 3]);
+        assert_eq!(&v[16..20], &[2, 1, 1, 1]);
+    }
+
     #[test]
     fn errors() {
         assert_eq!(
-            to_rgba8(F::Ctx1, &[0; 8], 4, 4),
-            Err(Error::UnsupportedFormat(F::Ctx1))
+            to_rgba8(F::Dxt3AAs1_1_1_1, &[0; 8], 4, 4),
+            Err(Error::UnsupportedFormat(F::Dxt3AAs1_1_1_1))
+        );
+        assert_eq!(
+            to_rgba8(F::Ctx1, &[0; 7], 4, 4),
+            Err(Error::TooShort { needed: 8, got: 7 })
         );
         assert_eq!(
             to_rgba8(F::K8_8_8_8, &[0; 7], 2, 1),
@@ -791,8 +872,8 @@ mod tests {
         assert!(to_rgba_f32(F::Dxt1, &[0; 8], u32::MAX, u32::MAX).is_err());
         // Unsupported format wins over a short buffer.
         assert_eq!(
-            to_rgba8(F::Ctx1, &[], 4, 4),
-            Err(Error::UnsupportedFormat(F::Ctx1))
+            to_rgba8(F::Dxt3AAs1_1_1_1, &[], 4, 4),
+            Err(Error::UnsupportedFormat(F::Dxt3AAs1_1_1_1))
         );
     }
 

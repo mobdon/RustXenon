@@ -9,7 +9,7 @@ use super::video::GPU_REGS;
 use super::*;
 use std::sync::mpsc::{Receiver, SyncSender};
 use std::sync::Arc;
-use xenon_gpu::pm4::{Opcode, PM4_EVENT_WRITE_ZPD};
+use xenon_gpu::pm4::Opcode;
 use xenon_gpu::{Command, Endian, EventKind, GuestRead, Recorder, WaitRegMem};
 
 pub const CP_RB_RPTR: u32 = 0x01C4;
@@ -744,14 +744,12 @@ impl Gpu {
                         rt.mem.write_u16(gpu_to_cpu(a) + 2 * k as u32, v);
                     }
                 }
-                // shortcut: occlusion queries are only noted; if a title
-                // waits on one or culls by it, answer as Xenia's
-                // EVENT_WRITE_ZPD does, with RB_SAMPLE_COUNT_ADDR taken when
-                // the packet is recorded (`rec.regs` here is the span's end).
-                (EventKind::ZPassDone, _) => self.note_opcode(PM4_EVENT_WRITE_ZPD, || {
-                    "occlusion query (EVENT_WRITE_ZPD) not answered: no sample count is written"
-                        .into()
-                }),
+                (EventKind::ZPassDone, Some(a)) => {
+                    let mut counts = [0; xenon_gpu::SAMPLE_COUNTS_BYTES];
+                    rt.mem.read_bytes(gpu_to_cpu(a), &mut counts);
+                    rt.mem
+                        .write_bytes(gpu_to_cpu(a), &xenon_gpu::zpass_sample_counts(&counts));
+                }
                 _ => {}
             },
             Command::CondWrite {
@@ -1521,7 +1519,6 @@ mod tests {
         use xenon_gpu::pm4::{build::type3, PM4_SET_CONSTANT, PM4_SET_STATE};
         let words = [
             type3(PM4_SET_STATE, &[0]),
-            type3(PM4_EVENT_WRITE_ZPD, &[0x15]),
             type3(PM4_SET_STATE, &[1]),
             // Constant type 9 is none of 0..=4.
             type3(PM4_SET_CONSTANT, &[0x0009_0000, 1]),
@@ -1533,12 +1530,7 @@ mod tests {
         let r = g.run_ring(&rt, TEST_RING, TEST_RING_WORDS, 0, end, &mut |_| {});
         assert_eq!(r, end);
         assert!(g.rec.warnings.is_empty());
-        assert_eq!(
-            g.noted,
-            1 << PM4_SET_STATE | 1 << PM4_EVENT_WRITE_ZPD,
-            "{:#x}",
-            g.noted
-        );
+        assert_eq!(g.noted, 1 << PM4_SET_STATE, "{:#x}", g.noted);
         // Noted once: the text is not even made again.
         let mut asked = 0;
         g.note_opcode(PM4_SET_STATE, || {
@@ -1548,7 +1540,6 @@ mod tests {
         assert_eq!(asked, 0);
         for line in [
             "[gpu] PM4 SET_STATE packet not handled; skipped",
-            "[gpu] occlusion query (EVENT_WRITE_ZPD) not answered",
             "[gpu] PM4 stream: constant load of unknown constant type 9; skipped",
         ] {
             assert!(logged(line), "{line}: {:?}", crate::tail());
@@ -1564,6 +1555,54 @@ mod tests {
             "{:?}",
             crate::tail()
         );
+    }
+
+    /// An occlusion query as D3D issues it: EVENT_WRITE_ZPD at its begin,
+    /// the end's ZPass words marked pending (MEM_WRITE, 8in32), then
+    /// EVENT_WRITE_ZPD at the end. Both sample count structs are answered
+    /// where RB_SAMPLE_COUNT_ADDR pointed at their packet, though the
+    /// register points elsewhere when the span is applied.
+    #[test]
+    fn occlusion_queries_are_answered() {
+        use xenon_gpu::pm4::build::{type0, type3};
+        use xenon_gpu::pm4::{PM4_EVENT_WRITE_ZPD, PM4_MEM_WRITE};
+        const BEGIN: u32 = 0x3020;
+        const END: u32 = 0x3000;
+        const ELSEWHERE: u32 = 0x3100;
+        const ZPASS_A: u32 = 16;
+        const ENDIAN_8IN32: u32 = 2;
+        const PENDING: u32 = 0xFFFF_FEED;
+        const ZPD_INITIATOR: u32 = 0x15;
+        let sample_count_addr = |a: u32| type0(xenon_gpu::regs::RB_SAMPLE_COUNT_ADDR, &[a]);
+        let words = [
+            sample_count_addr(BEGIN),
+            type3(PM4_EVENT_WRITE_ZPD, &[ZPD_INITIATOR]),
+            type3(
+                PM4_MEM_WRITE,
+                &[(END + ZPASS_A) | ENDIAN_8IN32, PENDING, PENDING],
+            ),
+            sample_count_addr(END),
+            type3(PM4_EVENT_WRITE_ZPD, &[ZPD_INITIATOR]),
+            sample_count_addr(ELSEWHERE),
+        ]
+        .concat();
+        let rt = runtime_with_ring(&words);
+        // Left over from an earlier query: the begin is zeroed.
+        rt.mem.write_u32(gpu_to_cpu(BEGIN), 7);
+        let mut g = Gpu::default();
+        let end = words.len() as u32;
+        g.run_ring(&rt, TEST_RING, TEST_RING_WORDS, 0, end, &mut |_| {});
+        let counts = |a: u32| {
+            let mut b = [0; xenon_gpu::SAMPLE_COUNTS_BYTES];
+            rt.mem.read_bytes(gpu_to_cpu(a), &mut b);
+            b
+        };
+        assert_eq!(counts(BEGIN), [0; xenon_gpu::SAMPLE_COUNTS_BYTES]);
+        let fake = xenon_gpu::command::FAKE_SAMPLE_COUNT.to_le_bytes();
+        let mut answered = [0; xenon_gpu::SAMPLE_COUNTS_BYTES];
+        answered[..4].copy_from_slice(&fake);
+        answered[ZPASS_A as usize..ZPASS_A as usize + 4].copy_from_slice(&fake);
+        assert_eq!(counts(END), answered);
     }
 
     /// A ring wait still blocked after [`WAIT_REPORT_AFTER`] logs its
@@ -1604,14 +1643,14 @@ mod tests {
     fn capture_names_textures_it_cannot_write() {
         use xenon_gpu::regs::SHADER_CONSTANT_FETCH;
         use xenon_gpu::{Draw, IndexSource, PrimitiveType};
-        // Format numbers (xenon_texture::TextureFormat): Ctx1 does not
-        // convert; k_8_8_8_8 does.
-        const CTX1: u32 = 60;
+        // Format numbers (xenon_texture::TextureFormat): DXT3A_AS_1_1_1_1
+        // does not convert; k_8_8_8_8 does.
+        const DXT3A_AS_1_1_1_1: u32 = 61;
         const K8_8_8_8: u32 = 6;
         // 64x64 2D, pitch 64, linear.
         let fetch =
             |format: u32, base: u32| [2 | (2 << 22), format | base, 63 | (63 << 13), 0, 0, 1 << 9];
-        let mut values = fetch(CTX1, 0x2_0000).to_vec();
+        let mut values = fetch(DXT3A_AS_1_1_1_1, 0x2_0000).to_vec();
         // The last physical page: its 16 KB run past guest memory.
         values.extend(fetch(K8_8_8_8, 0x1FFF_F000));
         let cmds = [
@@ -1633,7 +1672,7 @@ mod tests {
         let list = std::fs::read_to_string(dir.join("draws.txt")).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         for want in [
-            "t0=00020000 (not written: unsupported texture format Ctx1)",
+            "t0=00020000 (not written: unsupported texture format Dxt3AAs1_1_1_1)",
             "t1=1ffff000 (not written: its 16384 bytes are past guest memory)",
         ] {
             assert!(list.contains(want), "{want}: {list}");
