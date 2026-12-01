@@ -28,6 +28,10 @@ const SCHEME_HTTPS: u32 = 2;
 const HTTP_PORT: u16 = 80;
 const HTTPS_PORT: u16 = 443;
 
+/// `URL_COMPONENTS.dwStructSize` must hold the struct's size, as in
+/// WinHTTP. Checking it before writing also keeps a wrong argument from
+/// sending the writes below into unrelated guest memory.
+const URL_COMPONENTS_BYTES: u32 = 0x3C;
 /// `URL_COMPONENTS` fields: (pointer, length) pairs for the parts, then the
 /// scheme number and the 16-bit port.
 const URL_SCHEME: u32 = 0x04;
@@ -212,7 +216,7 @@ pub fn crack_url(url: &str) -> Result<UrlParts, u32> {
 /// but a nonzero length, pointed at inside the URL, as WinHTTP does.
 pub fn net_x_http_crack_url(rt: &Runtime, c: &mut Context) {
     let (url, len, comps) = (arg(rt, c, 1), arg(rt, c, 2), arg(rt, c, 4));
-    if url == 0 || comps == 0 {
+    if url == 0 || comps == 0 || rt.mem.read_u32(comps) != URL_COMPONENTS_BYTES {
         return fail(rt, c, ERROR_INVALID_PARAMETER);
     }
     let bytes = match len {

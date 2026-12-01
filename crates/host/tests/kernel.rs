@@ -1830,6 +1830,12 @@ fn crack_url_copies_or_points_at_each_part() {
     assert_eq!(last_error(rt, &mut c), 12006, "unknown scheme");
     assert_eq!(crack(&mut c, 0, 0), 0);
     assert_eq!(last_error(rt, &mut c), kernel::ERROR_INVALID_PARAMETER);
+    // A struct of the wrong size is refused before anything is written.
+    ask(5);
+    rt.mem.write_u32(comps, 0x3C - 4);
+    assert_eq!(crack(&mut c, url, 0), 0);
+    assert_eq!(last_error(rt, &mut c), kernel::ERROR_INVALID_PARAMETER);
+    assert_eq!(rt.mem.read_u32(comps + 0x0C), 0, "no scheme written");
 }
 
 #[test]
