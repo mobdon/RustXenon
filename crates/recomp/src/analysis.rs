@@ -132,12 +132,6 @@ fn bc_target(w: u32, pc: u32) -> Option<u32> {
 fn always(w: u32) -> bool {
     rt(w) & 0x14 == 0x14
 }
-fn is_lis(w: u32) -> bool {
-    op(w) == 15 && ra(w) == 0
-}
-fn is_x(w: u32, x: u32) -> bool {
-    op(w) == 31 && xo(w) == x
-}
 fn is_mtctr(w: u32) -> bool {
     w & 0xFC1F_FFFF == 0x7C09_03A6
 }
@@ -273,30 +267,175 @@ fn words(b: &[u8]) -> Vec<u32> {
 
 // ---- phase 2: jump tables ---------------------------------------------------
 
-/// `lis rX, hi` then `addi rX, rX, lo` at `a`: the 32-bit value.
-fn lis_addi(img: &Image, a: u32) -> Option<u32> {
-    let (hi, lo) = (img.u32(a)?, img.u32(a + 4)?);
-    (is_lis(hi) && op(lo) == 14).then(|| (simm(hi) << 16).wrapping_add(simm(lo)))
+/// What a `mtctr` dispatches through.
+struct Dispatch {
+    kind: TableKind,
+    /// First instruction that builds the dispatch; the bounds check is before it.
+    start: u32,
+    table: u32,
+    /// Added to each entry (offset kinds).
+    base: u32,
+    /// Entry shift (`Computed`).
+    shift: u32,
 }
 
-fn match_table(img: &Image, mtctr: u32) -> Option<(TableKind, u32)> {
-    let at = |k: u32| img.u32(mtctr.wrapping_sub(4 * k)).unwrap_or(0);
-    if is_x(at(1), 23) && op(at(2)) == 21 && is_lis(at(4)) {
-        return Some((TableKind::Absolute, mtctr - 16));
-    }
-    if !is_x(at(1), 266) || op(at(2)) != 14 || !is_lis(at(3)) {
+/// A register's value as far as [`match_table`] follows it.
+#[derive(Clone, Copy)]
+enum Val {
+    /// Not written since the last branch, or that plus a constant: the
+    /// switch index.
+    Index,
+    /// From `lis`/`addi`/`li`. A small one may also be the index, set on one
+    /// path into the dispatch.
+    Const(u32),
+    /// `index << n`
+    Scaled(u32),
+    /// A table entry of `size` bytes, read with the index scaled to its size.
+    Entry {
+        size: u32,
+        table: u32,
+    },
+    /// A byte entry shifted left.
+    Shifted {
+        table: u32,
+        shift: u32,
+    },
+    /// An entry added to a code base: a complete offset dispatch.
+    Offset {
+        kind: TableKind,
+        table: u32,
+        base: u32,
+        shift: u32,
+    },
+    Unknown,
+}
+
+/// Most instructions before `mtctr` that may build a dispatch.
+const DISPATCH_WINDOW: u32 = 16;
+
+/// A register's value and the first instruction that built its address part
+/// (`u32::MAX` for the index, which the bounds check is about).
+type Tracked = (Val, u32);
+const INDEX: Tracked = (Val::Index, u32::MAX);
+
+/// `lwzx`/`lhzx`/`lbzx` at `a` from a constant table with the index scaled
+/// to the entry size.
+fn table_entry(table: Tracked, index: Tracked, size: u32, a: u32) -> Option<Tracked> {
+    let entry = match (table.0, index.0, size) {
+        (Val::Const(table), Val::Scaled(2), 4)
+        | (Val::Const(table), Val::Scaled(1), 2)
+        | (Val::Const(table), Val::Index | Val::Const(_), 1) => Val::Entry { size, table },
+        _ => return None,
+    };
+    Some((entry, table.1.min(a)))
+}
+
+/// `add` at `a` of a constant code base and a table entry.
+fn offset_target(base: Tracked, entry: Tracked, a: u32) -> Option<Tracked> {
+    let Val::Const(code) = base.0 else {
         return None;
+    };
+    let (kind, table, shift) = match entry.0 {
+        Val::Entry { size: 1, table } => (TableKind::ByteOffset, table, 0),
+        Val::Entry { size: 2, table } => (TableKind::ShortOffset, table, 0),
+        Val::Shifted { table, shift } => (TableKind::Computed, table, shift),
+        _ => return None,
+    };
+    let val = Val::Offset {
+        kind,
+        table,
+        base: code,
+        shift,
+    };
+    Some((val, base.1.min(entry.1).min(a)))
+}
+
+/// Follows the straight-line code before `mtctr` (back to the last branch,
+/// at most [`DISPATCH_WINDOW`] words) to see whether the target comes from a
+/// table. Compilers order the `lis`/`addi`/shift/load steps differently and
+/// put `nop`s between them, so values are tracked, not word positions.
+fn match_table(img: &Image, mtctr: u32) -> Option<Dispatch> {
+    let mut from = mtctr;
+    while mtctr - from < 4 * DISPATCH_WINDOW {
+        match img.u32(from - 4) {
+            Some(w) if !matches!(op(w), 16 | 18 | 19) => from -= 4,
+            _ => break,
+        }
     }
-    if is_x(at(4), 87) && is_lis(at(6)) {
-        return Some((TableKind::ByteOffset, mtctr - 24));
+    let unknown = |a: u32| (Val::Unknown, a);
+    let mut regs = [INDEX; 32];
+    for a in (from..mtctr).step_by(4) {
+        let w = img.u32(a)?;
+        let (d, s, b) = (rt(w) as usize, ra(w) as usize, ((w >> 11) & 31) as usize);
+        let (dst, val) = match op(w) {
+            _ if w == NOP => continue,
+            15 if s == 0 => (d, (Val::Const(simm(w) << 16), a)),
+            // lwz/lbz/lhz: unoptimized code reloads the index after its bounds check.
+            32 | 34 | 40 => (d, INDEX),
+            14 => match regs[s] {
+                _ if s == 0 => (d, (Val::Const(simm(w)), a)),
+                (Val::Const(c), first) => (d, (Val::Const(c.wrapping_add(simm(w))), first)),
+                (Val::Index, _) => (d, INDEX),
+                _ => (d, unknown(a)),
+            },
+            // rlwinm: the source is the rt field, the destination the ra field.
+            21 => {
+                let (sh, mb, me) = (b as u32, (w >> 6) & 31, (w >> 1) & 31);
+                let val = match regs[d] {
+                    _ if mb != 0 || me != 31 - sh => unknown(a),
+                    (Val::Index, _) if sh == 0 => INDEX,
+                    (Val::Index | Val::Const(_), _) => (Val::Scaled(sh), u32::MAX),
+                    (Val::Entry { size: 1, table }, first) => {
+                        (Val::Shifted { table, shift: sh }, first)
+                    }
+                    _ => unknown(a),
+                };
+                (s, val)
+            }
+            31 if s != 0 && matches!(xo(w), 23 | 279 | 87) => {
+                let size = match xo(w) {
+                    23 => 4,
+                    279 => 2,
+                    _ => 1,
+                };
+                let val = table_entry(regs[s], regs[b], size, a)
+                    .or_else(|| table_entry(regs[b], regs[s], size, a));
+                (d, val.unwrap_or(unknown(a)))
+            }
+            31 if xo(w) == 266 => {
+                let val = offset_target(regs[s], regs[b], a)
+                    .or_else(|| offset_target(regs[b], regs[s], a));
+                (d, val.unwrap_or(unknown(a)))
+            }
+            // Compares and stores without update write no register.
+            10 | 11 | 36 | 38 | 44 | 52 | 54 => continue,
+            31 if matches!(xo(w), 0 | 32) => continue,
+            _ => {
+                regs[d] = unknown(a);
+                regs[s] = unknown(a);
+                continue;
+            }
+        };
+        regs[dst] = val;
     }
-    if op(at(4)) == 21 && is_x(at(5), 87) && is_lis(at(7)) {
-        return Some((TableKind::Computed, mtctr - 28));
-    }
-    if is_x(at(4), 279) && op(at(5)) == 21 && is_lis(at(7)) {
-        return Some((TableKind::ShortOffset, mtctr - 28));
-    }
-    None
+    let (val, start) = regs[rt(img.u32(mtctr)?) as usize];
+    let (kind, table, base, shift) = match val {
+        Val::Entry { size: 4, table } => (TableKind::Absolute, table, 0, 0),
+        Val::Offset {
+            kind,
+            table,
+            base,
+            shift,
+        } => (kind, table, base, shift),
+        _ => return None,
+    };
+    Some(Dispatch {
+        kind,
+        start,
+        table,
+        base,
+        shift,
+    })
 }
 
 /// Case count, index register and default from the bounds check before
@@ -326,14 +465,13 @@ fn bounds(img: &Image, pattern: u32) -> Option<(usize, u8, Option<u32>)> {
     None
 }
 
-/// Address of the table bytes and the size of one entry.
-fn table_data(img: &Image, kind: TableKind, start: u32) -> Option<(u32, u32)> {
-    let entry = match kind {
+/// Size of one table entry.
+fn entry_size(kind: TableKind) -> u32 {
+    match kind {
         TableKind::Absolute => 4,
         TableKind::ShortOffset => 2,
         _ => 1,
-    };
-    Some((lis_addi(img, start)?, entry))
+    }
 }
 
 /// Case count of an absolute table stored right after its `bctr` with no
@@ -356,23 +494,17 @@ fn inline_count(img: &Image, bctr: u32) -> Option<usize> {
     (n > 0).then_some(n)
 }
 
-fn read_table(img: &Image, kind: TableKind, start: u32, count: usize) -> Option<Vec<u32>> {
-    let table = lis_addi(img, start)?;
-    let (rest, base) = match kind {
-        TableKind::Absolute => return (0..count as u32).map(|i| img.u32(table + 4 * i)).collect(),
-        TableKind::ByteOffset => (0, lis_addi(img, start + 12)?),
-        TableKind::Computed => (img.u32(start + 12)? >> 11 & 31, lis_addi(img, start + 16)?),
-        TableKind::ShortOffset => (0, lis_addi(img, start + 16)?),
-        TableKind::Override => return None,
-    };
+fn read_table(img: &Image, d: &Dispatch, count: usize) -> Option<Vec<u32>> {
     (0..count as u32)
-        .map(|i| match kind {
-            TableKind::ShortOffset => img
-                .bytes(table + 2 * i, 2)
-                .map(|b| base.wrapping_add(u32::from(u16::from_be_bytes([b[0], b[1]])))),
+        .map(|i| match d.kind {
+            TableKind::Absolute => img.u32(d.table + 4 * i),
+            TableKind::ShortOffset => img.bytes(d.table + 2 * i, 2).map(|b| {
+                d.base
+                    .wrapping_add(u32::from(u16::from_be_bytes([b[0], b[1]])))
+            }),
             _ => img
-                .bytes(table + i, 1)
-                .map(|b| base.wrapping_add(u32::from(b[0]) << rest)),
+                .bytes(d.table + i, 1)
+                .map(|b| d.base.wrapping_add(u32::from(b[0]) << d.shift)),
         })
         .collect()
 }
@@ -391,15 +523,14 @@ fn find_tables(img: &Image, hooks: &Hooks, a: &mut Analysis) {
         if !img.u32(mtctr).is_some_and(is_mtctr) {
             continue;
         }
-        let Some((kind, start)) = match_table(img, mtctr) else {
+        let Some(d) = match_table(img, mtctr) else {
             continue;
         };
-        let data = table_data(img, kind, start);
-        let (count, index_reg, default) = match bounds(img, start) {
-            Some((c, r, d)) => (c, Some(r), d),
-            None => match data
-                .filter(|&(t, _)| kind == TableKind::Absolute && t == pc + 4)
-                .and_then(|_| inline_count(img, pc))
+        let (count, index_reg, default) = match bounds(img, d.start) {
+            Some((c, r, default)) => (c, Some(r), default),
+            None => match (d.kind == TableKind::Absolute && d.table == pc + 4)
+                .then(|| inline_count(img, pc))
+                .flatten()
             {
                 Some(c) => (c, None, None),
                 None => {
@@ -409,17 +540,17 @@ fn find_tables(img: &Image, hooks: &Hooks, a: &mut Analysis) {
                 }
             },
         };
-        match read_table(img, kind, start, count) {
+        match read_table(img, &d, count) {
             Some(targets) => {
                 a.jump_tables.insert(
                     pc,
                     JumpTable {
                         bctr: pc,
-                        kind,
+                        kind: d.kind,
                         index_reg,
                         default,
                         targets,
-                        data: data.map(|(t, e)| t..t + e * count as u32),
+                        data: Some(d.table..d.table + entry_size(d.kind) * count as u32),
                     },
                 );
             }
@@ -719,8 +850,9 @@ mod tests {
     fn x(xo: u32, d: u32, a: u32, b: u32) -> u32 {
         0x7C00_0000 | d << 21 | a << 16 | b << 11 | xo << 1
     }
+    /// `slwi a, s, sh` (rlwinm a, s, sh, 0, 31 - sh).
     fn rlwinm(a: u32, s: u32, sh: u32) -> u32 {
-        0x5400_0000 | s << 21 | a << 16 | sh << 11
+        0x5400_0000 | s << 21 | a << 16 | sh << 11 | (31 - sh) << 1
     }
     fn cmplwi(cr: u32, r: u32, v: u32) -> u32 {
         0x2800_0000 | cr << 23 | r << 16 | v
@@ -806,14 +938,57 @@ mod tests {
 
     /// A switch on r11 with 3 cases; returns (code, rdata, bctr index).
     fn switch(kind: TableKind) -> (Vec<u32>, Vec<u8>, usize) {
-        switch_with(kind, false)
+        switch_with(kind, false, false)
     }
 
-    /// `nop_before_bctr` puts a nop between mtctr and bctr.
-    fn switch_with(kind: TableKind, nop_before_bctr: bool) -> (Vec<u32>, Vec<u8>, usize) {
+    /// `nop_before_bctr` puts a nop between mtctr and bctr. `newer` uses the
+    /// orders a later compiler emits: the shift between `lis` and `addi`, and
+    /// `nop`s inside the sequence.
+    fn switch_with(
+        kind: TableKind,
+        nop_before_bctr: bool,
+        newer: bool,
+    ) -> (Vec<u32>, Vec<u8>, usize) {
         let table = RDATA;
         let mut code = vec![cmplwi(6, 11, 2), bc(12, 25, 1, 0)]; // bgt cr6, default (patched)
         let tbl = match kind {
+            TableKind::Absolute if newer => vec![
+                0x8161_00A4, // lwz r11, 0xa4(r1): the index reloaded
+                lis(12, table),
+                rlwinm(0, 11, 2),
+                addi(12, table),
+                x(23, 0, 12, 0),
+            ],
+            TableKind::Computed if newer => vec![
+                lis(12, table),
+                addi(12, table),
+                x(87, 0, 12, 11),
+                rlwinm(0, 0, 2),
+                lis(12, TEXT),
+                NOP,
+                addi(12, TEXT),
+                x(266, 0, 12, 0),
+            ],
+            TableKind::ByteOffset if newer => vec![
+                lis(12, table),
+                addi(12, table),
+                x(87, 0, 12, 11),
+                lis(12, TEXT),
+                NOP,
+                addi(12, TEXT),
+                NOP,
+                x(266, 0, 12, 0),
+            ],
+            TableKind::ShortOffset if newer => vec![
+                lis(12, table),
+                rlwinm(0, 11, 1),
+                addi(12, table),
+                x(279, 0, 12, 0),
+                lis(12, TEXT),
+                addi(12, TEXT),
+                NOP,
+                x(266, 0, 12, 0),
+            ],
             TableKind::Absolute => vec![
                 lis(12, table),
                 addi(12, table),
@@ -876,15 +1051,19 @@ mod tests {
 
     #[test]
     fn four_jump_table_shapes() {
-        for (kind, nop) in [
-            (TableKind::Absolute, false),
-            (TableKind::Computed, false),
-            (TableKind::ByteOffset, false),
-            (TableKind::ShortOffset, false),
-            (TableKind::ShortOffset, true),
-            (TableKind::ByteOffset, true),
+        for (kind, nop, newer) in [
+            (TableKind::Absolute, false, false),
+            (TableKind::Computed, false, false),
+            (TableKind::ByteOffset, false, false),
+            (TableKind::ShortOffset, false, false),
+            (TableKind::ShortOffset, true, false),
+            (TableKind::ByteOffset, true, false),
+            (TableKind::Absolute, false, true),
+            (TableKind::Computed, false, true),
+            (TableKind::ByteOffset, false, true),
+            (TableKind::ShortOffset, false, true),
         ] {
-            let (code, rdata, bctr) = switch_with(kind, nop);
+            let (code, rdata, bctr) = switch_with(kind, nop, newer);
             let img = image(&code, &rdata);
             let a = analyze(&img, &Hooks::default());
             let t = &a.jump_tables[&at(bctr)];
@@ -903,6 +1082,37 @@ mod tests {
                 "{kind:?}"
             );
             assert!(a.problems.is_empty(), "{kind:?}: {:?}", a.problems);
+        }
+    }
+
+    /// Calls through function-pointer tables are not switches: the pointer
+    /// comes from a non-constant base, or the index is loaded, not an input.
+    #[test]
+    fn pointer_tables_are_not_switches() {
+        let d = |op: u32, rt: u32, ra: u32, v: u32| op << 26 | rt << 21 | ra << 16 | (v & 0xFFFF);
+        let mtctr = |r: u32| MTCTR_R0 | r << 21;
+        let sequences = [
+            // slwi r10,r3,2; addi r9,r11,lo; lwzx r11,r10,r9: base r11 unknown.
+            vec![rlwinm(10, 3, 2), d(14, 9, 11, 0x510C), x(23, 11, 10, 9)],
+            // lbz r11,0x3c8(r3); lis r9; rotlwi r10,r11,2; addi r8,r9;
+            // add r7,r11,r10; slwi r6,r7,2; lwzx r5,r6,r8: 12-byte records.
+            vec![
+                d(34, 11, 3, 0x3C8),
+                lis(9, RDATA),
+                0x5400_0000 | 11 << 21 | 10 << 16 | 2 << 11 | 31 << 1,
+                d(14, 8, 9, RDATA),
+                x(266, 7, 11, 10),
+                rlwinm(6, 7, 2),
+                x(23, 5, 6, 8),
+            ],
+        ];
+        for seq in sequences {
+            let reg = rt(*seq.last().unwrap());
+            let mut code = seq.clone();
+            code.extend([mtctr(reg), BCTR, BLR]);
+            let a = analyze(&image(&code, &[0; 16]), &Hooks::default());
+            assert!(a.jump_tables.is_empty(), "{seq:x?}");
+            assert!(a.problems.is_empty(), "{:?}", a.problems);
         }
     }
 
