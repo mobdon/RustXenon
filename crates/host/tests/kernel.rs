@@ -1567,3 +1567,25 @@ fn io_space_is_the_physical_view_and_protection_stays_read_write() {
     assert_eq!(call(rt, &mut c, memory::mm_query_address_protect, &[a]), 4);
     call(rt, &mut c, memory::ex_free_pool, &[a]);
 }
+
+#[test]
+fn ducker_settings_are_zero() {
+    use kernel::audio;
+    let e = env();
+    let rt = &e.rt;
+    let mut c = ctx(0x4_F000);
+    assert_eq!(call(rt, &mut c, audio::x_audio_enable_ducker, &[1]), 0);
+    let getters: [fn(&Runtime, &mut Context); 5] = [
+        audio::x_audio_get_ducker_level,
+        audio::x_audio_get_ducker_threshold,
+        audio::x_audio_get_ducker_attack_time,
+        audio::x_audio_get_ducker_release_time,
+        audio::x_audio_get_ducker_hold_time,
+    ];
+    for get in getters {
+        rt.mem.write_u32(0x4_0000, 0xCCCC_CCCC);
+        assert_eq!(call(rt, &mut c, get, &[0x4_0000]), 0);
+        assert_eq!(rt.mem.read_u32(0x4_0000), 0);
+        assert_eq!(call(rt, &mut c, get, &[0]) as u32, 0x8007_0057);
+    }
+}

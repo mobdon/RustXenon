@@ -351,6 +351,11 @@ pub const XBOXKRNL: &[(u16, &str, GuestFn)] = &[
     (458, "VdQueryVideoMode", video::vd_query_video_mode),
     (467, "VdSetDisplayMode", video::vd_set_display_mode),
     (
+        468,
+        "VdSetDisplayModeOverride",
+        video::vd_set_display_mode_override,
+    ),
+    (
         469,
         "VdSetGraphicsInterruptCallback",
         video::vd_set_graphics_interrupt_callback,
@@ -409,6 +414,28 @@ pub const XBOXKRNL: &[(u16, &str, GuestFn)] = &[
     (603, "VdSwap", video::vd_swap),
     (617, "VdRetrainEDRAM", video::vd_retrain_edram),
     (618, "VdRetrainEDRAMWorker", video::vd_retrain_edram_worker),
+    (845, "XAudioEnableDucker", audio::x_audio_enable_ducker),
+    (848, "XAudioGetDuckerLevel", audio::x_audio_get_ducker_level),
+    (
+        849,
+        "XAudioGetDuckerThreshold",
+        audio::x_audio_get_ducker_threshold,
+    ),
+    (
+        851,
+        "XAudioGetDuckerAttackTime",
+        audio::x_audio_get_ducker_attack_time,
+    ),
+    (
+        853,
+        "XAudioGetDuckerReleaseTime",
+        audio::x_audio_get_ducker_release_time,
+    ),
+    (
+        855,
+        "XAudioGetDuckerHoldTime",
+        audio::x_audio_get_ducker_hold_time,
+    ),
 ];
 
 pub const XAM: &[(u16, &str, GuestFn)] = &[
