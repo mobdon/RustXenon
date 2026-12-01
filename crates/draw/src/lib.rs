@@ -57,7 +57,10 @@
 //! the depth clear and the depth resolve) by the fullscreen passes of
 //! `transfer.wgsl`, each destination pixel reading the source pixel of its
 //! first sample, in the other 40-sample half of its tile between colour and
-//! depth (Xenos stores depth tiles with their halves swapped). Depth
+//! depth (Xenos stores depth tiles with their halves swapped). Between
+//! `k_2_10_10_10` and its 7e3 form the word is `r | g << 10 | b << 20 |
+//! a << 30`, 10-bit unorm or 7e3 per channel, so 7e3 colour resolved as
+//! raw 2_10_10_10 keeps its bits. Depth
 //! destinations take `frag_depth`, then, without
 //! shader stencil export, the stencil one bit per pass as Xenia does.
 //! A resolve's colour clear also clears the colour targets of other
@@ -1628,13 +1631,19 @@ fn edram_range(k: RenderTargetKey, rows: u32, msaa: u32) -> (u32, u32) {
 }
 
 /// Whether the EDRAM word of a target of format `a` can be transferred to
-/// one of format `b`: between k_8_8_8_8 colour, kD24S8 and kD24FS8.
-// shortcut: colour formats other than k_8_8_8_8 (k_32_FLOAT, 2_10_10_10,
-// ...) are not transferred, only reported; add their word conversions to
-// transfer.wgsl when a capture aliases them.
+/// one of format `b`: between k_8_8_8_8 colour, kD24S8 and kD24FS8, and
+/// between k_2_10_10_10 and k_2_10_10_10_FLOAT.
+// shortcut: other colour formats (k_32_FLOAT, 16_16, ...) are not
+// transferred, only reported; add their word conversions to transfer.wgsl
+// when a capture aliases them.
 fn transferable(a: TargetFormat, b: TargetFormat) -> bool {
     let word = |f: TargetFormat| f == TargetFormat::Rgba8 || f.is_depth();
-    word(a) && word(b)
+    // 2_10_10_10 and its 7e3 float form: one 10:10:10:2 word, which games
+    // reinterpret in place (draw 7e3, resolve the raw bits as 2_10_10_10).
+    // shortcut: only between the two formats, not 7e3 to 7e3 at another
+    // pitch or sample count; widen when a capture needs that resample.
+    let ten = |f: TargetFormat| matches!(f, TargetFormat::Rgb10a2 | TargetFormat::Float7e3);
+    (word(a) && word(b)) || (ten(a) && ten(b) && a != b)
 }
 
 /// Whether colour targets `a` and `b`, each with its msaa_samples, are one
@@ -6738,10 +6747,10 @@ impl Drawer {
             if k.base_tiles == key.base_tiles && (k.pitch == key.pitch || same_tiles) {
                 // shortcut: colour targets of different formats at one base
                 // and pitch keep their own pixels, silently, but for resolve
-                // clears (`shares_words`); transfer them too if a capture
-                // reinterprets drawn colour in place.
+                // clears (`shares_words`) and `transferable` pairs; transfer
+                // others too if a capture reinterprets drawn colour in place.
                 let with_depth = k.format.is_depth() || key.format.is_depth();
-                if k.pitch == key.pitch && !with_depth {
+                if k.pitch == key.pitch && !with_depth && !transferable(k.format, key.format) {
                     continue;
                 }
                 // A transfer leaves both with one stamp: the one at the
@@ -6957,6 +6966,14 @@ impl Drawer {
             ("transfer_20e4", if float20e4 { 1.0 } else { 0.0 }),
             ("transfer_bit", f64::from(bit)),
         ];
+        // transfer.wgsl's word layouts; Rgba16Float only hosts 7e3 here
+        // (`transferable`).
+        let word = |f: wgpu::TextureFormat| match f {
+            wgpu::TextureFormat::Rgb10a2Unorm => 1.0,
+            wgpu::TextureFormat::Rgba16Float => 2.0,
+            _ => 0.0,
+        };
+        let color_constants = [("src_word", word(src)), ("dst_word", word(dst))];
         // The depth pass replaces the whole stencil with the reference 0;
         // bit pass i replaces only bit i, with the reference 0xFF.
         let face = wgpu::StencilFaceState {
@@ -7005,7 +7022,11 @@ impl Drawer {
                     module,
                     entry_point: Some(&entry),
                     compilation_options: wgpu::PipelineCompilationOptions {
-                        constants: if to_depth { &constants } else { &[] },
+                        constants: if to_depth {
+                            &constants
+                        } else {
+                            &color_constants
+                        },
                         ..Default::default()
                     },
                     targets: if to_depth { &[] } else { &color_target },
@@ -10379,7 +10400,8 @@ impl Drawer {
         }
     }
 
-    /// Reads the front buffer: a 32x32-tiled 8_8_8_8 surface, pitch = width
+    /// Reads the front buffer: a 32x32-tiled 8_8_8_8 surface (2_10_10_10
+    /// when fetch constant 0 says so, see `front_buffer_read`), pitch = width
     /// rounded up to 32, R in the low byte. Its byte order is the destination
     /// endian of the last resolve to that address (a game may resolve with
     /// any of them), else k8in32.
@@ -10512,7 +10534,7 @@ impl Drawer {
                     wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
                 ))
             });
-            let (endian, swizzle) = self.front_buffer_read(addr);
+            let (endian, swizzle, ten) = self.front_buffer_read(addr);
             let pipeline = self.decode_pipeline(0);
             let params = [
                 width,
@@ -10524,7 +10546,8 @@ impl Drawer {
                 offset,
                 width,
                 0,
-                0,
+                // decode_8888 mode 1: k_2_10_10_10 texels.
+                u32::from(ten),
                 0,
                 0,
                 0,
@@ -10596,8 +10619,8 @@ impl Drawer {
         let raw = mem
             .read_bytes(addr, extent as usize)
             .ok_or_else(|| format!("front buffer at 0x{addr:08X} not readable"));
-        let (endian, swizzle) = self.front_buffer_read(addr);
-        Ok(raw.and_then(|raw| detile_front(raw, width, height, pitch, endian, swizzle)))
+        let (endian, swizzle, ten) = self.front_buffer_read(addr);
+        Ok(raw.and_then(|raw| detile_front(raw, width, height, pitch, endian, swizzle, ten)))
     }
 
     /// The device, its adapter and queue and the instance they came from,
@@ -10671,7 +10694,7 @@ impl Drawer {
             self.front_textures.rotate_left(1);
             self.front_textures[TEXTURES - 1].clone()
         };
-        let (endian, swizzle) = self.front_buffer_read(addr);
+        let (endian, swizzle, ten) = self.front_buffer_read(addr);
         let pipeline = self.decode_pipeline(0);
         let params = [
             width,
@@ -10683,7 +10706,8 @@ impl Drawer {
             offset,
             row_words,
             0,
-            0,
+            // decode_8888 mode 1: k_2_10_10_10 texels.
+            u32::from(ten),
             0,
             0,
             0,
@@ -10741,19 +10765,21 @@ impl Drawer {
         })
     }
 
-    /// The endian the front buffer at `addr` was resolved with, and the
-    /// swizzle scan-out reads it through: fetch constant 0's, as Xenia's
-    /// swap texture, when it is a texture fetch of this address (it undoes
-    /// a red/blue swap the final resolve put in with copy_dest_swap).
-    fn front_buffer_read(&self, addr: u32) -> (xenon_texture::Endian, Option<u16>) {
+    /// The endian the front buffer at `addr` was resolved with, the swizzle
+    /// scan-out reads it through, and whether its texels are k_2_10_10_10
+    /// rather than k_8_8_8_8: fetch constant 0's swizzle and format, as
+    /// Xenia's swap texture, when it is a texture fetch of this address (the
+    /// swizzle undoes a red/blue swap the final resolve put in with
+    /// copy_dest_swap).
+    fn front_buffer_read(&self, addr: u32) -> (xenon_texture::Endian, Option<u16>, bool) {
         let endian = match self.resolved_endian.get(&addr) {
             Some(&e) if e <= 3 => xenon_texture::Endian::from_bits(e),
             _ => xenon_texture::Endian::K8in32,
         };
         let f = xenon_texture::TextureFetch::decode(self.regs.fetch_constant(0));
-        let swizzle =
-            (f.fetch_type == 2 && f.base_address & PHYSICAL_MASK == addr).then_some(f.swizzle);
-        (endian, swizzle)
+        let own = f.fetch_type == 2 && f.base_address & PHYSICAL_MASK == addr;
+        let ten = own && f.format.data_format() == xenon_texture::TextureFormat::K2_10_10_10;
+        (endian, own.then_some(f.swizzle), ten)
     }
 }
 
@@ -10814,7 +10840,8 @@ fn windows_met<V>(memo: &BTreeMap<u64, (u64, V)>, ranges: &[(u64, u64)]) -> Vec<
     met
 }
 
-/// A tiled front buffer's bytes as a frame.
+/// A tiled front buffer's bytes as a frame: k_8_8_8_8 texels, or
+/// k_2_10_10_10 ones with `ten`.
 fn detile_front(
     mut raw: Vec<u8>,
     width: u32,
@@ -10822,10 +10849,16 @@ fn detile_front(
     pitch: u32,
     endian: xenon_texture::Endian,
     swizzle: Option<u16>,
+    ten: bool,
 ) -> Result<Frame, String> {
     xenon_texture::endian::swap_in_place(&mut raw, endian);
     let mut rgba8 =
         xenon_texture::tile::detile_2d(&raw, width, height, pitch, 4).map_err(|e| e.to_string())?;
+    if ten {
+        let f = xenon_texture::TextureFormat::K2_10_10_10;
+        rgba8 = xenon_texture::convert::to_rgba8(f, &rgba8, width, height)
+            .map_err(|e| e.to_string())?;
+    }
     if let Some(s) = swizzle {
         xenon_texture::apply_swizzle(&mut rgba8, s);
     }

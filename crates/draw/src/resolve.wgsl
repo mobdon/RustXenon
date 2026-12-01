@@ -414,7 +414,8 @@ struct DecodeParams {
     row_words: u32,
     // First row decoded; `h` rows from it.
     y0: u32,
-    // decode_float only: 0 k_32_FLOAT to Rgba32Float, 1 k_32_FLOAT to
+    // decode_8888 and kept_8888: 0 k_8_8_8_8, 1 k_2_10_10_10.
+    // decode_float: 0 k_32_FLOAT to Rgba32Float, 1 k_32_FLOAT to
     // Rgba16Float, 2 k_16_16_16_16_FLOAT to Rgba16Float, 3 k_24_8 and 5
     // k_24_8_FLOAT to Rgba32Float, 4 k_24_8 and 6 k_24_8_FLOAT to
     // Rgba16Float, 7 k_16_16_FLOAT to Rgba16Float, 8 k_32_32_FLOAT to
@@ -462,7 +463,13 @@ fn texel_8888(id: vec2<u32>) -> u32 {
     let up = max(dp.up, 1u);
     let x = id.x / up;
     let y = (dp.y0 + id.y) / up;
-    let w = swap_endian(guest[dp.offset + (tiled(x, y, dp.pitch) >> 2u)], dp.endian);
+    var w = swap_endian(guest[dp.offset + (tiled(x, y, dp.pitch) >> 2u)], dp.endian);
+    if dp.mode == 1u {
+        // k_2_10_10_10 (a front buffer) to 8 bits a channel, rounded as
+        // xenon_texture::convert::to_rgba8.
+        let c = vec4<u32>(w & 0x3FFu, (w >> 10u) & 0x3FFu, (w >> 20u) & 0x3FFu, w >> 30u);
+        w = pack4x8unorm(vec4<f32>(c) / vec4<f32>(1023.0, 1023.0, 1023.0, 3.0));
+    }
     var out = 0u;
     for (var i = 0u; i < 4u; i++) {
         let s = (dp.swizzle >> (3u * i)) & 7u;

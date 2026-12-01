@@ -1,6 +1,7 @@
 
 // EDRAM ownership transfers between k_8_8_8_8 colour, kD24S8 and kD24FS8
-// targets on the same EDRAM tiles (Xenia render_target_cache.cc, transfer
+// targets, and between k_2_10_10_10 and its 7e3 form, on the same EDRAM
+// tiles (Xenia render_target_cache.cc, transfer
 // shaders of d3d12/vulkan_render_target_cache.cc): the other target's
 // pixels are drawn as the 32-bit EDRAM word with a fullscreen triangle.
 // Appended to resolve.wgsl, whose `src`, `depth_src`, `stencil_src`, `p`
@@ -50,9 +51,46 @@ fn src_at(pos: vec4<f32>, swap: bool) -> vec2<u32> {
     return at * k + host % k;
 }
 
-// The colour texel as its EDRAM word: red in the low byte.
+// Colour word layout of the source and the destination: 0 k_8_8_8_8,
+// 1 k_2_10_10_10 (Rgb10a2Unorm), 2 k_2_10_10_10_FLOAT (7e3, hosted as half).
+override src_word: u32 = 0u;
+override dst_word: u32 = 0u;
+
+// The colour texel as its EDRAM word: red in the low bits.
 fn color_word(pos: vec4<f32>, swap: bool) -> u32 {
-    return pack4x8unorm(textureLoad(src, src_at(pos, swap), 0));
+    let c = textureLoad(src, src_at(pos, swap), 0);
+    let a2 = to_unorm(c.a, 3.0) << 30u;
+    switch src_word {
+        case 1u: {
+            return to_unorm(c.r, 1023.0) | (to_unorm(c.g, 1023.0) << 10u)
+                | (to_unorm(c.b, 1023.0) << 20u) | a2;
+        }
+        case 2u: {
+            return to_7e3(c.r) | (to_7e3(c.g) << 10u) | (to_7e3(c.b) << 20u) | a2;
+        }
+        default: {
+            return pack4x8unorm(c);
+        }
+    }
+}
+
+// EDRAM word `w` as a texel of the destination.
+fn word_color(w: u32) -> vec4<f32> {
+    let a = f32(w >> 30u) * (1.0 / 3.0);
+    switch dst_word {
+        case 1u: {
+            return vec4<f32>(
+                vec3<f32>(vec3<u32>(w, w >> 10u, w >> 20u) & vec3<u32>(0x3FFu)) * (1.0 / 1023.0),
+                a,
+            );
+        }
+        case 2u: {
+            return vec4<f32>(from_7e3(w & 0x3FFu), from_7e3((w >> 10u) & 0x3FFu), from_7e3((w >> 20u) & 0x3FFu), a);
+        }
+        default: {
+            return unpack4x8unorm(w);
+        }
+    }
 }
 
 // The depth texel as its EDRAM word, stencil 0 (no host stencil).
@@ -122,7 +160,7 @@ fn depth_stencil_to_stencil(@builtin(position) pos: vec4<f32>) {
 
 @fragment
 fn color_to_color(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
-    return unpack4x8unorm(color_word(pos, false));
+    return word_color(color_word(pos, false));
 }
 
 @fragment
