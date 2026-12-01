@@ -70,6 +70,12 @@ pub fn name_thread(rt: &Runtime, c: &Context, id: u32, name: String) {
     } else {
         id
     };
+    // Id 0 is no guest thread: a callback context's thread object has it
+    // (see new_context), and so does a thread create() is still setting
+    // up, which would take the callback's name.
+    if id == 0 {
+        return;
+    }
     let mut threads = k().threads.lock().unwrap();
     if let Some(t) = threads.values_mut().find(|t| t.id == id) {
         t.name = Some(name);

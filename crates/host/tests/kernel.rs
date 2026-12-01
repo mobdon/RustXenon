@@ -2617,6 +2617,30 @@ fn naming_record(rt: &Runtime, rec: u32, id: u32, name: &str) {
     rt.mem.write_u8(rec + 0x40 + name.len() as u32, 0);
 }
 
+/// A callback context's thread object has id 0, as has a thread object
+/// that create() is still setting up: a callback that names itself names
+/// neither.
+#[test]
+fn a_callback_naming_itself_names_no_thread() {
+    let e = env();
+    let rt = &e.rt;
+    // The table entry of a thread still being set up (its object is never
+    // read here).
+    let setting_up = 0x7700;
+    let info = threads::ThreadInfo {
+        id: 0,
+        tls_dynamic: 0,
+        pcr: 0,
+        name: None,
+    };
+    kernel::k().threads.lock().unwrap().insert(setting_up, info);
+    let mut callback = thread_ctx(rt);
+    naming_record(rt, 0x7800, u32::MAX, "Callback");
+    call(rt, &mut callback, rtl::rtl_raise_exception, &[0x7800]);
+    let info = kernel::k().threads.lock().unwrap().remove(&setting_up);
+    assert_eq!(info.unwrap().name, None);
+}
+
 /// The thread report's summary of each guest thread: its entry, the name
 /// the title gave it (by id, or by -1 for the calling thread) and whether
 /// it ended.
