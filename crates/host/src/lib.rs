@@ -27,6 +27,7 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+use xenon_rt::runtime::GUEST_THREAD_PREFIX;
 use xenon_rt::{Context, GuestMemory, Runtime};
 
 /// Guest address space: the whole 32-bit range (pages are only touched
@@ -131,17 +132,20 @@ pub fn ms() -> u32 {
     START.get_or_init(Instant::now).elapsed().as_millis() as u32
 }
 
-/// One line per guest thread: its last import and how long ago, and its
-/// last call target.
+/// One line per guest thread: which one it is, its last import and how long
+/// ago, and its last call target. Then the guest threads that never called
+/// the kernel, which have no activity to show.
 fn activity_report() {
     let now = ms();
     // Copied out: describing a lock owner looks the list up again.
     let all: Vec<_> = ACTIVITY.lock().unwrap().clone();
+    let guests = guest_summaries();
     for (name, _, a) in all.iter() {
         let imp = a.import.load(Ordering::Relaxed);
         let what = kernel::import_name(imp).unwrap_or_else(|| "-".into());
         log(&format!(
-            "  {name:<10} last import {what}({:#x}) {} ms ago, last call {:#010x}",
+            "  {name:<10}{} last import {what}({:#x}) {} ms ago, last call {:#010x}",
+            in_brackets(&thread_label(name, &guests)),
             a.arg0.load(Ordering::Relaxed),
             now.saturating_sub(a.at_ms.load(Ordering::Relaxed)),
             a.call.load(Ordering::Relaxed)
@@ -172,6 +176,83 @@ fn activity_report() {
             log(&format!("             returns to {}", bt.join(" ")));
         }
     }
+    let hosts: Vec<&str> = all.iter().map(|e| e.0.as_str()).collect();
+    for g in silent_guests(&guests, &hosts) {
+        log(&format!(
+            "  {GUEST_THREAD_PREFIX}{:<4} ({}) no kernel call yet: suspended since it was \
+             created, or running without one",
+            g.id,
+            guest_label(g)
+        ));
+    }
+}
+
+/// The guest threads as [`thread_label`] reads them; none while the kernel
+/// is not installed or its thread table stays locked.
+fn guest_summaries() -> Vec<kernel::threads::Summary> {
+    // The kernel is installed before RT is set.
+    RT.get()
+        .and_then(|rt| kernel::threads::summaries(rt))
+        .unwrap_or_default()
+}
+
+/// The runtime id of a guest thread's host thread `host`.
+fn guest_id(host: &str) -> Option<u32> {
+    host.strip_prefix(GUEST_THREAD_PREFIX)?.parse().ok()
+}
+
+/// Who host thread `host` is, for the thread report and the stop line: a
+/// guest thread (see [`guest_label`]), or what a host thread that runs
+/// guest callbacks runs. Empty for other host threads.
+fn thread_label(host: &str, guests: &[kernel::threads::Summary]) -> String {
+    if let Some(id) = guest_id(host) {
+        return guests
+            .iter()
+            .find(|g| g.id == id)
+            .map_or_else(|| format!("guest thread {id}"), guest_label);
+    }
+    // The names these threads are started with in kernel::audio and video.
+    let role = match host {
+        "gpu" => "runs the graphics interrupt callback for the command processor",
+        "vblank" => "runs the graphics interrupt callback for the vertical blank",
+        h if h.starts_with("audio-") => "runs the audio render callback",
+        _ => "",
+    };
+    role.into()
+}
+
+/// A guest thread's id, entry, the name the title gave it and whether it
+/// ended.
+fn guest_label(g: &kernel::threads::Summary) -> String {
+    let name = g.name.as_ref().map_or(String::new(), |n| format!(" {n:?}"));
+    let ended = if g.ended { ", ended" } else { "" };
+    format!(
+        "guest thread {}{name}, entry {:#010x}{ended}",
+        g.id, g.entry
+    )
+}
+
+/// ` (label)`, or nothing for an empty label.
+fn in_brackets(label: &str) -> String {
+    if label.is_empty() {
+        String::new()
+    } else {
+        format!(" ({label})")
+    }
+}
+
+/// The running guest threads with no host thread among `hosts` (the
+/// threads with activity): those that never called the kernel. Id 0 is a
+/// thread still being created.
+fn silent_guests<'a>(
+    guests: &'a [kernel::threads::Summary],
+    hosts: &[&str],
+) -> Vec<&'a kernel::threads::Summary> {
+    guests
+        .iter()
+        .filter(|g| g.id != 0 && !g.ended)
+        .filter(|g| !hosts.iter().any(|&h| guest_id(h) == Some(g.id)))
+        .collect()
 }
 
 /// Return addresses found by walking the guest stack's back chain from the
@@ -990,7 +1071,8 @@ fn host_rss() -> Option<u64> {
 fn stop(why: &str) -> ! {
     claim_stop(101);
     let name = std::thread::current().name().unwrap_or("?").to_string();
-    log(&format!("STOP in {name}: {why}"));
+    let label = in_brackets(&thread_label(&name, &guest_summaries()));
+    log(&format!("STOP in {name}{label}: {why}"));
     log(&format!(
         "recent calls: {}",
         hex_list(&MINE.with(|m| m.recent()))
@@ -1367,6 +1449,56 @@ mod tests {
             .map(|i| format!("{i}: g::f_{:08x}\n", 0x8200_0000 + 4 * i))
             .collect();
         assert_eq!(super::guest_frames(&deep).len(), super::GUEST_FRAMES_SHOWN);
+    }
+
+    fn summary(id: u32, name: Option<&str>, ended: bool) -> super::kernel::threads::Summary {
+        super::kernel::threads::Summary {
+            id,
+            entry: 0x8200_0000 + id,
+            name: name.map(Into::into),
+            ended,
+        }
+    }
+
+    /// Guest threads are named by id, entry, the title's name and whether
+    /// they ended; the callback threads by what they run; others not at all.
+    #[test]
+    fn thread_labels_say_which_thread_is_which() {
+        use super::thread_label;
+        let guests = [summary(3, Some("Loader"), false), summary(4, None, true)];
+        assert_eq!(
+            thread_label("guest-3", &guests),
+            "guest thread 3 \"Loader\", entry 0x82000003"
+        );
+        assert_eq!(
+            thread_label("guest-4", &guests),
+            "guest thread 4, entry 0x82000004, ended"
+        );
+        // Not in the table (yet, or the table was busy).
+        assert_eq!(thread_label("guest-9", &guests), "guest thread 9");
+        assert!(thread_label("audio-0", &guests).contains("audio render callback"));
+        assert!(thread_label("gpu", &guests).contains("command processor"));
+        assert!(thread_label("vblank", &guests).contains("vertical blank"));
+        assert_eq!(thread_label("window", &guests), "");
+        assert_eq!(thread_label("guest-x", &guests), "");
+        assert_eq!(super::in_brackets(""), "");
+        assert_eq!(super::in_brackets("gpu"), " (gpu)");
+    }
+
+    /// Threads that never called the kernel are those running with no
+    /// activity row; ended ones and one still being created are left out.
+    #[test]
+    fn silent_guests_are_the_running_ones_without_activity() {
+        let guests = [
+            summary(0, None, false),
+            summary(1, None, false),
+            summary(2, None, false),
+            summary(3, None, true),
+            summary(12, None, false),
+        ];
+        let silent = super::silent_guests(&guests, &["main", "guest-1", "guest-12x", "audio-2"]);
+        let ids: Vec<u32> = silent.iter().map(|g| g.id).collect();
+        assert_eq!(ids, [2, 12]);
     }
 
     #[test]

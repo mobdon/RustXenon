@@ -817,10 +817,10 @@ pub fn rtl_raise_exception(rt: &Runtime, c: &mut Context) {
     if code == 0x406D_1388 {
         // Parameters: type (0x1000), name, thread id, flags.
         let name = cstr(rt, rt.mem.read_u32(r + 0x18));
-        crate::log(&format!(
-            "[kernel] thread {:#x} named {name:?}",
-            rt.mem.read_u32(r + 0x1C)
-        ));
+        let id = rt.mem.read_u32(r + 0x1C);
+        crate::log(&format!("[kernel] thread {id:#x} named {name:?}"));
+        // Kept for the thread report, which then says which thread is which.
+        super::threads::name_thread(rt, c, id, name);
         return;
     }
     panic!(

@@ -25,6 +25,10 @@ pub type GuestFn = fn(&Runtime, &mut Context);
 /// does, with larger frames; the guest's own stack lives in guest memory.
 pub const THREAD_STACK: usize = 16 << 20;
 
+/// Name of a guest thread's host thread, before its thread id: what a
+/// report reads to tell guest threads from the host's own.
+pub const GUEST_THREAD_PREFIX: &str = "guest-";
+
 /// Largest flat call table, in slots (8 bytes each): 128 MB of host memory,
 /// 64 MB of guest code. A larger span keeps the hash maps only.
 const MAX_SLOTS: usize = 16 << 20;
@@ -259,7 +263,7 @@ impl Runtime {
         let t = Arc::new(GuestThread::new(id, suspended as u32));
         let t2 = t.clone();
         let handle = std::thread::Builder::new()
-            .name(format!("guest-{id}"))
+            .name(format!("{GUEST_THREAD_PREFIX}{id}"))
             .stack_size(THREAD_STACK)
             .spawn(move || {
                 let _exit = thread::enter(t2.clone());

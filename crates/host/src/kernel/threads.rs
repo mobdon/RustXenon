@@ -21,6 +21,59 @@ pub struct ThreadInfo {
     pub tls_dynamic: u32,
     /// Processor control region (r13).
     pub pcr: u32,
+    /// The name the title gave the thread, if it named it (see
+    /// [`name_thread`]).
+    pub name: Option<String>,
+}
+
+/// Thread object fields: the dispatcher header's signal state (1 once the
+/// thread ended), the thread id (the runtime's) and the start address.
+const SIGNAL_STATE: u32 = 4;
+const THREAD_ID: u32 = 0x14C;
+const START_ADDRESS: u32 = 0x150;
+
+/// A guest thread as the host's thread report names it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Summary {
+    /// Runtime thread id.
+    pub id: u32,
+    /// Where it started.
+    pub entry: u32,
+    /// The name the title gave it.
+    pub name: Option<String>,
+    /// Whether it has ended.
+    pub ended: bool,
+}
+
+/// Every guest thread started so far, or `None` while the thread table
+/// stays locked (see [`lock_briefly`]).
+pub fn summaries(rt: &Runtime) -> Option<Vec<Summary>> {
+    let threads = lock_briefly(&k().threads)?;
+    let mut v: Vec<Summary> = threads
+        .iter()
+        .map(|(&kthread, t)| Summary {
+            id: t.id,
+            entry: rt.mem.read_u32(kthread + START_ADDRESS),
+            name: t.name.clone(),
+            ended: rt.mem.read_u32(kthread + SIGNAL_STATE) == 1,
+        })
+        .collect();
+    v.sort_by_key(|s| s.id);
+    Some(v)
+}
+
+/// Records the name a title gives guest thread `id` (`u32::MAX`: the
+/// calling thread, as the debugger convention has it).
+pub fn name_thread(rt: &Runtime, c: &Context, id: u32, name: String) {
+    let id = if id == u32::MAX {
+        rt.mem.read_u32(current(rt, c) + THREAD_ID)
+    } else {
+        id
+    };
+    let mut threads = k().threads.lock().unwrap();
+    if let Some(t) = threads.values_mut().find(|t| t.id == id) {
+        t.name = Some(name);
+    }
 }
 
 /// Hardware thread (0..5) for a processor mask: its highest bit, as the
@@ -123,7 +176,7 @@ pub fn create(
     set_cpu(rt, kthread, c.r[13] as u32, cpu);
     c.r[3] = r3 as u64;
     c.r[4] = r4 as u64;
-    rt.mem.write_u32(kthread + 0x150, entry);
+    rt.mem.write_u32(kthread + START_ADDRESS, entry);
     let tls = rt.mem.read_u32(kthread + 0x68);
     kx.threads.lock().unwrap().insert(
         kthread,
@@ -131,11 +184,12 @@ pub fn create(
             id: 0,
             tls_dynamic: tls + kx.tls_data.1,
             pcr: c.r[13] as u32,
+            name: None,
         },
     );
     // Started suspended so the id is recorded before the first instruction.
     let id = rt.spawn(entry, c, true);
-    rt.mem.write_u32(kthread + 0x14C, id);
+    rt.mem.write_u32(kthread + THREAD_ID, id);
     kx.threads.lock().unwrap().get_mut(&kthread).unwrap().id = id;
     if !suspended {
         rt.resume(id);
@@ -158,7 +212,7 @@ pub static ENDED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::n
 
 fn finished(rt: &Runtime, kthread: u32, code: u32) {
     rt.mem.write_u32(kthread + 0x140, code);
-    rt.mem.write_u32(kthread + 4, 1);
+    rt.mem.write_u32(kthread + SIGNAL_STATE, 1);
     // The stack and TLS block go back to their heaps: no guest code runs on
     // them again. The thread object and control region stay, since handles
     // and affinity calls can still reach them.
@@ -217,7 +271,8 @@ pub fn ex_create_thread(rt: &Runtime, c: &mut Context) {
         rt.mem.write_u32(handle_out, h);
     }
     if id_out != 0 {
-        rt.mem.write_u32(id_out, rt.mem.read_u32(kthread + 0x14C));
+        rt.mem
+            .write_u32(id_out, rt.mem.read_u32(kthread + THREAD_ID));
     }
     ret(c, STATUS_SUCCESS);
 }

@@ -127,6 +127,7 @@ fn shared_env() -> &'static Env {
         rt.set_override(THREAD_ENTRY, thread_entry);
         rt.set_override(QUICK_ENTRY, quick_entry);
         rt.set_override(DPC_ENTRY, dpc_entry);
+        rt.set_override(NAMING_ENTRY, naming_entry);
         kernel::install(
             &mut rt,
             &Setup {
@@ -2594,4 +2595,93 @@ fn f_8200abcd() -> String {
 fn guest_frames_are_found_in_a_real_backtrace() {
     let text = f_8200abcd();
     assert_eq!(xenon_host::guest_frames(&text), ["f_8200abcd"], "{text}");
+}
+
+/// Guest entry for the naming test: names its own thread (thread id -1)
+/// with the exception record at r3, then returns.
+const NAMING_ENTRY: u32 = 0x8200_0300;
+fn naming_entry(rt: &Runtime, c: &mut Context) {
+    rtl::rtl_raise_exception(rt, c);
+    c.r[3] = 0;
+}
+
+/// Writes the debugger's "name this thread" exception record at `rec`
+/// (parameters: type 0x1000, name, thread id, flags), the name at `rec + 0x40`.
+fn naming_record(rt: &Runtime, rec: u32, id: u32, name: &str) {
+    rt.mem.write_u32(rec, 0x406D_1388);
+    rt.mem.write_u32(rec + 0x14, 0x1000);
+    rt.mem.write_u32(rec + 0x18, rec + 0x40);
+    rt.mem.write_u32(rec + 0x1C, id);
+    rt.mem.write_u32(rec + 0x20, 0);
+    rt.mem.write_bytes(rec + 0x40, name.as_bytes());
+    rt.mem.write_u8(rec + 0x40 + name.len() as u32, 0);
+}
+
+/// The thread report's summary of each guest thread: its entry, the name
+/// the title gave it (by id, or by -1 for the calling thread) and whether
+/// it ended.
+#[test]
+fn named_threads_are_summarised_with_their_entry() {
+    let e = env();
+    let rt = &e.rt;
+    let mut c = ctx(0x1_D000);
+    let summary = |id: u32| {
+        threads::summaries(rt)
+            .expect("thread table free")
+            .into_iter()
+            .find(|s| s.id == id)
+            .unwrap()
+    };
+    // Suspended (flags bit 0), named by another thread through its id.
+    call(
+        rt,
+        &mut c,
+        threads::ex_create_thread,
+        &[0x7400, 0, 0x7404, 0, QUICK_ENTRY as u64, 0, 1],
+    );
+    let (waiting, id) = (rt.mem.read_u32(0x7400), rt.mem.read_u32(0x7404));
+    naming_record(rt, 0x7500, id, "Loader");
+    call(rt, &mut c, rtl::rtl_raise_exception, &[0x7500]);
+    let want = threads::Summary {
+        id,
+        entry: QUICK_ENTRY,
+        name: Some("Loader".into()),
+        ended: false,
+    };
+    assert_eq!(summary(id), want);
+    // A thread that names itself, then ends.
+    naming_record(rt, 0x7600, u32::MAX, "Self");
+    call(
+        rt,
+        &mut c,
+        threads::ex_create_thread,
+        &[0x7408, 0, 0x740C, 0, NAMING_ENTRY as u64, 0x7600, 0],
+    );
+    let (named_self, self_id) = (rt.mem.read_u32(0x7408), rt.mem.read_u32(0x740C));
+    rt.mem.write_u64(0x7410, (-50_000_000i64) as u64);
+    let waited = call(
+        rt,
+        &mut c,
+        objects::nt_wait_for_single_object_ex,
+        &[named_self as u64, 1, 0, 0x7410],
+    );
+    assert_eq!(waited, 0, "the naming thread ended");
+    let ended = summary(self_id);
+    assert_eq!(
+        (ended.entry, ended.name.as_deref(), ended.ended),
+        (NAMING_ENTRY, Some("Self"), true)
+    );
+    // Let the suspended one run to its end too, so no thread is left over.
+    call(rt, &mut c, threads::nt_resume_thread, &[waiting as u64, 0]);
+    let waited = call(
+        rt,
+        &mut c,
+        objects::nt_wait_for_single_object_ex,
+        &[waiting as u64, 1, 0, 0x7410],
+    );
+    assert_eq!(waited, 0, "the resumed thread ended");
+    // The watchers free the stacks just after signalling the objects.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    call(rt, &mut c, objects::nt_close, &[waiting as u64]);
+    call(rt, &mut c, objects::nt_close, &[named_self as u64]);
 }

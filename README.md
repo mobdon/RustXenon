@@ -311,7 +311,10 @@ so a lock the stopping thread holds cannot keep the stop from ending the
 run. When no frame arrives for
 three seconds it prints each thread's last import and return addresses, and
 again each time the stall doubles (6, 12, 24 s ...), so a wait shows up
-apart from running out of memory.
+apart from running out of memory. The thread lines say which thread is
+which (a guest thread's id, entry and the name the title gave it, or the
+callback a host thread runs) and list the guest threads that never called
+the kernel.
 
 Tests in `crates/host/tests/kernel.rs` drive the calls with synthetic guest
 state (no game bytes): memory headroom, thread start and exit with TLS,
