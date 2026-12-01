@@ -77,6 +77,54 @@ pub enum Warning {
     BadIndexSource { initiator: u32 },
 }
 
+/// One line per kind of problem. Addresses and buffer sizes are left out:
+/// they differ from packet to packet, and a log keyed on the text then
+/// shows each kind once rather than once per packet.
+impl fmt::Display for Warning {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Warning::Truncated { header, .. } => write!(
+                f,
+                "{} packet runs past the end of its buffer; the rest of the buffer is dropped",
+                Header::decode(header)
+            ),
+            Warning::PacketTooShort { opcode, count } => write!(
+                f,
+                "{} packet of {count} dwords is too short for its opcode; skipped",
+                pm4::Opcode(opcode)
+            ),
+            Warning::IndirectDepthExceeded { .. } => {
+                write!(
+                    f,
+                    "indirect buffer nested past the depth limit; not followed"
+                )
+            }
+            Warning::IndirectBudgetExceeded { .. } => write!(
+                f,
+                "indirect buffers past the dword budget of one record call; not followed"
+            ),
+            Warning::Unreadable { .. } => {
+                write!(f, "packet points at unreadable guest memory; skipped")
+            }
+            Warning::RegisterOutOfRange { .. } => {
+                write!(f, "register writes past the register file dropped")
+            }
+            Warning::BadConstantType { offset_type } => write!(
+                f,
+                "constant load of unknown constant type {}; skipped",
+                constant_type(offset_type)
+            ),
+            Warning::BadShaderType { value } => write!(
+                f,
+                "shader load of type {value}, neither vertex nor pixel; skipped"
+            ),
+            Warning::BadIndexSource { .. } => {
+                write!(f, "draw with the invalid index source select 3; skipped")
+            }
+        }
+    }
+}
+
 /// Parses PM4 streams into [`Command`]s and keeps the register state they
 /// produce.
 #[derive(Debug)]
@@ -564,9 +612,15 @@ impl Recorder {
     }
 }
 
+/// The constant type field of a SET_CONSTANT / LOAD_ALU_CONSTANT
+/// offset-and-type dword.
+fn constant_type(offset_type: u32) -> u32 {
+    (offset_type >> 16) & 0xFF
+}
+
 /// Register base for a SET_CONSTANT / LOAD_ALU_CONSTANT type field.
 fn constant_base(offset_type: u32) -> Option<u32> {
-    match (offset_type >> 16) & 0xFF {
+    match constant_type(offset_type) {
         0 => Some(regs::SHADER_CONSTANT_FLOAT),
         1 => Some(regs::SHADER_CONSTANT_FETCH),
         2 => Some(regs::SHADER_CONSTANT_BOOL),
