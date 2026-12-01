@@ -344,17 +344,17 @@ pub fn finish() {
 /// silence it played (underflow) and of sound it dropped (overflow); then
 /// the title's decoder kicks and locks, the times it moved a context's
 /// read position, and frames FFmpeg rejected, all since the start. A lock
-/// that stays taken makes it say which one is busy (see [`lock_briefly`]).
+/// that stays taken makes it say which one is busy (see [`lock_briefly`]):
+/// busy contexts (a decode round holds them) take the place of their own
+/// sizes only, and the drops count the mixer's alone.
 pub fn line() -> String {
-    let Some(ctxs) = lock_briefly(&CTXS) else {
-        return "audio decoder contexts busy".into();
-    };
-    let (n, q, d) = ctxs.as_ref().map_or((0, 0, 0), |m| {
-        m.values().fold((0, 0, 0), |(n, q, d), c| {
-            (n + 1, q + c.stream.queued(), d + c.stream.dropped)
+    let ctxs = lock_briefly(&CTXS).map(|ctxs| {
+        ctxs.as_ref().map_or((0, 0, 0), |m| {
+            m.values().fold((0, 0, 0), |(n, q, d), c| {
+                (n + 1, q + c.stream.queued(), d + c.stream.dropped)
+            })
         })
     });
-    drop(ctxs);
     let Some(out) = lock_briefly(&OUT) else {
         return "audio output busy".into();
     };
@@ -370,13 +370,16 @@ pub fn line() -> String {
     let sp = sp.map_or(String::new(), |(u, o)| {
         format!(", speaker underflow {u} ms overflow {o} ms")
     });
+    let (ctxs, dropped) = match ctxs {
+        Some((n, q, d)) => (format!("{n} ctx {} KB", q >> 10), (d + md).to_string()),
+        None => ("decoder contexts busy".into(), format!("{md} in the mixer")),
+    };
     let (kicks, locks) = super::audio::register_counts();
     format!(
-        "audio {n} ctx {} KB, decoded {}k samples, mix {} KB, wav {secs} s, dropped {}{sp},          kicks {kicks} locks {locks} restarts {} rejected {}",
-        q >> 10,
+        "audio {ctxs}, decoded {}k samples, mix {} KB, wav {secs} s, dropped {dropped}{sp}, \
+         kicks {kicks} locks {locks} restarts {} rejected {}",
         DECODED.load(Ordering::Relaxed) / 1000,
         mq >> 10,
-        d + md,
         RESTARTS.load(Ordering::Relaxed),
         ERRORS.load(Ordering::Relaxed),
     )
@@ -411,7 +414,22 @@ mod tests {
         drop(held);
         let line = super::line();
         assert!(
-            line.starts_with("audio ") && !line.contains("busy"),
+            line.starts_with("audio 0 ctx 0 KB, ") && !line.contains("busy"),
+            "{line}"
+        );
+    }
+
+    /// With the decoder contexts held (as through a decode round), the line
+    /// says so in their place and keeps the rest.
+    #[test]
+    fn line_keeps_the_rest_while_the_decoder_contexts_are_busy() {
+        let _turn = turn();
+        let held = super::CTXS.lock().unwrap();
+        let line = without_waiting(super::line);
+        drop(held);
+        assert!(
+            line.starts_with("audio decoder contexts busy, decoded ")
+                && line.contains(", dropped 0 in the mixer, kicks "),
             "{line}"
         );
     }

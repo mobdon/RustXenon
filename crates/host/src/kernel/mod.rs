@@ -232,8 +232,14 @@ impl Kernel {
 }
 
 /// How long a report line waits for a lock before it calls it busy. The
-/// kernel and the mixer hold these locks for well under a millisecond.
+/// kernel and the mixer hold their locks for well under a millisecond, but
+/// the audio decoder holds its contexts for a whole decode round, FFmpeg
+/// included, so those can read busy in a healthy run.
 const REPORT_LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// How often [`lock_briefly`] tries the lock again within
+/// [`REPORT_LOCK_WAIT`].
+const REPORT_LOCK_RETRY: std::time::Duration = std::time::Duration::from_millis(1);
 
 /// `m` locked, or `None` when it stays taken for [`REPORT_LOCK_WAIT`]. For
 /// report lines: a thread that stops runs the stop report from the panic
@@ -247,7 +253,7 @@ pub fn lock_briefly<T>(m: &Mutex<T>) -> Option<std::sync::MutexGuard<'_, T>> {
             Ok(g) => return Some(g),
             Err(TryLockError::Poisoned(e)) => return Some(e.into_inner()),
             Err(TryLockError::WouldBlock) if std::time::Instant::now() >= until => return None,
-            Err(TryLockError::WouldBlock) => std::thread::sleep(REPORT_LOCK_WAIT / 20),
+            Err(TryLockError::WouldBlock) => std::thread::sleep(REPORT_LOCK_RETRY),
         }
     }
 }
