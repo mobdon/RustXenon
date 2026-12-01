@@ -159,7 +159,8 @@ game itself (`game_cheats`), each a row on the Weapons tab, and models the
 player can take (`models`). The teleport row shows only when the file
 gives the sprite number of the map's waypoint marker (`waypoint_sprite`).
 Explosive bullets makes each shot of the player's guns explode where it
-stops, in the base game and every add-on pack. For a game with
+stops (not within 5 m of the player, which would knock them down), in the
+base game and every add-on pack. For a game with
 add-on packs, a file `cheats-pack<n>.toml` beside it adds its vehicles, models,
 weapon sets and game cheats while the game runs pack `n`, so each pack offers
 what only it has. The menu is off whenever the game is not offline.

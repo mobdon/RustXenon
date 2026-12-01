@@ -262,6 +262,10 @@ const IMPACT_SIZE: f32 = 1.0;
 const IMPACT_HEARD: u32 = 1;
 const IMPACT_HIDDEN: u32 = 0;
 const IMPACT_SHAKE: f32 = -1.0;
+/// No impact this close to the player explodes (the game's units, metres):
+/// in a run, a pistol shot into a door at arm's length knocked the player
+/// down and killed them.
+const SAFE_DISTANCE: f32 = 5.0;
 
 /// Text lines: the title, the largest tab's rows, the status line and the
 /// tab names, with room to spare.
@@ -498,6 +502,12 @@ fn impact(m: &xenon_rt::GuestMemory, list: u32, count: i32) -> Option<[f32; 3]> 
         .find(|&e| m.read_u32(e) != 0)?;
     let word = |k: u32| f32::from_bits(m.read_u32(hit + HIT_POINT + 4 * k));
     Some([word(0), word(1), word(2)])
+}
+
+/// Whether the points `a` and `b` are closer than [`SAFE_DISTANCE`].
+fn near(a: [f32; 3], b: [f32; 3]) -> bool {
+    let squared: f32 = (0..3).map(|i| (a[i] - b[i]).powi(2)).sum();
+    squared < SAFE_DISTANCE * SAFE_DISTANCE
 }
 
 /// [`IMPACTS`]; a panic while one is noted leaves it usable for the next.
@@ -940,12 +950,12 @@ impl Cheats {
         }
         let explosive = self.menu.is_on(Toggle::ExplosiveBullets);
         EXPLOSIVE.store(explosive, Ordering::Relaxed);
-        for at in impacts.into_iter().filter(|_| explosive) {
-            self.explode(rt, c, at);
-        }
         let Some(me) = self.fresh(rt, c, me) else {
             return;
         };
+        if explosive && !impacts.is_empty() {
+            self.explode(rt, c, me, &impacts);
+        }
         if self.menu.is_open() {
             self.draw(rt, c, me, now);
         }
@@ -955,13 +965,23 @@ impl Cheats {
         self.status = Some((text, now.wrapping_add(STATUS_MS)));
     }
 
-    /// An explosion at `at`, where a shot of the player's stopped.
-    fn explode(&self, rt: &Runtime, c: &mut Context, [x, y, z]: [f32; 3]) {
-        let (f, int) = (Arg::Float, Arg::Int);
+    /// An explosion at each of `impacts`, where shots of the player's
+    /// stopped, but none within [`SAFE_DISTANCE`] of the player `me`.
+    fn explode(&self, rt: &Runtime, c: &mut Context, me: Me, impacts: &[[f32; 3]]) {
+        let (f, int, slot) = (Arg::Float, Arg::Int, Arg::Slot);
+        let at = self.call(
+            rt,
+            c,
+            N::CharPosition,
+            [int(me.char), slot(0), slot(0), slot(0)],
+        );
+        let me_at = [0, 1, 2].map(|i| at.slot_f32(i));
         let (kind, size, heard) = (int(IMPACT_KIND), f(IMPACT_SIZE), int(IMPACT_HEARD));
         let (hidden, shake) = (int(IMPACT_HIDDEN), f(IMPACT_SHAKE));
-        let args = [f(x), f(y), f(z), kind, size, heard, hidden, shake];
-        self.call(rt, c, N::AddExplosion, args);
+        for &[x, y, z] in impacts.iter().filter(|&&p| !near(p, me_at)) {
+            let args = [f(x), f(y), f(z), kind, size, heard, hidden, shake];
+            self.call(rt, c, N::AddExplosion, args);
+        }
     }
 
     fn act(&mut self, rt: &Runtime, c: &mut Context, me: Me, a: Action, now: u32) {
@@ -2856,6 +2876,10 @@ mod tests {
     const SOMETHING: u32 = 0x4000_0100;
     const GLASS: [f32; 3] = [1.0, 2.0, 3.0];
     const WALL: [f32; 3] = [-4.5, 5.0, 60.25];
+    /// Points just within and just past [`SAFE_DISTANCE`] of the stand-in
+    /// game's player, who stands at 10, 20, 30.
+    const BESIDE: [f32; 3] = [10.0, 20.0 + SAFE_DISTANCE - 0.1, 30.0];
+    const JUST_PAST: [f32; 3] = [10.0, 20.0, 30.0 - SAFE_DISTANCE - 0.1];
     const NO_BLASTS: Vec<[f32; 3]> = Vec::new();
 
     fn game_player_character(rt: &Runtime, c: &mut Context) {
@@ -2944,6 +2968,10 @@ mod tests {
         // A sniper rifle's travelling bullet too.
         shoot(&rt, SNIPER_RETURN, PLAYER_CHARACTER, &[Some(GLASS)]);
         assert_eq!(blasts(&rt, &mut s), vec![GLASS]);
+        // None right beside the player, where it would knock them down.
+        shoot(&rt, SHOT_RETURN, PLAYER_CHARACTER, &[Some(BESIDE)]);
+        shoot(&rt, SHOT_RETURN, PLAYER_CHARACTER, &[Some(JUST_PAST)]);
+        assert_eq!(blasts(&rt, &mut s), vec![JUST_PAST]);
         // Not someone else's shot, a blow or a vehicle's gun, a miss, a
         // list that hit nothing, nor a shot while the game has no player.
         shoot(&rt, SHOT_RETURN, PLAYER_CHARACTER + 0x10, &[Some(WALL)]);
@@ -2953,7 +2981,7 @@ mod tests {
         rt.mem.write_u32(PLAYER_AT, 0);
         shoot(&rt, SHOT_RETURN, 0, &[Some(WALL)]);
         rt.mem.write_u32(PLAYER_AT, PLAYER_CHARACTER);
-        assert_eq!((blasts(&rt, &mut s), ran(&rt)), (NO_BLASTS, 8));
+        assert_eq!((blasts(&rt, &mut s), ran(&rt)), (NO_BLASTS, 10));
         // A save load sets the game's clock back: a shot from just before
         // it belongs to the game that was left.
         shoot(&rt, SHOT_RETURN, PLAYER_CHARACTER, &[Some(WALL)]);
