@@ -93,6 +93,12 @@ switch does nothing for that game (the log says so). To add one:
 4. Replay with `XENON_PS_CONSTANTS=<hash>:c<n>=<x>,<y>,<z>,<w>` (entries
    joined by `;`) until far scenery is sharp and nothing else changes, then
    write the entry here.
+5. Look for other versions of the same pass: a game can switch between
+   several composites by scene. In the pipeline manifest
+   (`<data>\pipeline-cache\manifest\*.jsonl`, after some play) find keys
+   with the same vertex shader, a `RectList` draw, the same output format
+   and no depth; check that each one's code reads the same constant the
+   same way, and give each its own entry.
 
 The hash is of the shader's code, so it holds for every run of the same
 executable.
