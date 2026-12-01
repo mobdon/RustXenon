@@ -328,10 +328,15 @@ impl Runtime {
     }
 
     /// A trap instruction (`tw`, `td`, `twi`, `tdi`) whose condition held.
-    /// Games use these for assertions, so stop with the address.
+    /// Games use these for assertions, so stop with the address and what
+    /// kind of trap it is.
     #[cold]
     pub fn trap(&self, _ctx: &mut Context, pc: u32) -> ! {
-        panic!("guest trap at {pc:#010x}");
+        let word = crate::guard::readable(pc, 4).then(|| self.mem.read_u32(pc));
+        panic!(
+            "guest trap at {pc:#010x} ({})",
+            word.map_or("trap", trap_kind)
+        );
     }
 
     /// `sc`. Titles reach the kernel through imports, not system calls.
@@ -384,9 +389,30 @@ pub fn wild_hint(addr: u32) -> String {
     )
 }
 
+/// What a trap instruction word is for. Compilers emit `twi 31` (trap
+/// always) as a debug break after a failed check, and `twllei rX, 0`
+/// (`twi 6, rX, 0`) before an integer divide.
+pub fn trap_kind(word: u32) -> &'static str {
+    const TWI: u32 = 3;
+    match (word >> 26, (word >> 21) & 31) {
+        (_, 31) => "debug break",
+        (TWI, 6) if word & 0xFFFF == 0 => "divide by zero",
+        _ => "condition trap",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trap_kinds() {
+        assert_eq!(trap_kind(0x0FE0_0016), "debug break"); // twi 31, r0, 0x16
+        assert_eq!(trap_kind(0x7FE0_0008), "debug break"); // tw 31, r0, r0
+        assert_eq!(trap_kind(0x0CCB_0000), "divide by zero"); // twllei r11, 0
+        assert_eq!(trap_kind(0x0CCB_0001), "condition trap");
+        assert_eq!(trap_kind(0x0D8B_0000), "condition trap"); // twi 12, r11, 0
+    }
 
     fn add_one(_: &Runtime, c: &mut Context) {
         c.r[3] += 1;
