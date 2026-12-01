@@ -292,6 +292,26 @@ fn threads_events_and_tls() {
     );
 }
 
+/// A context that runs a callback (audio, interrupts) is no thread of the
+/// thread table, yet its dynamic TLS slots keep what it stores.
+#[test]
+fn callback_contexts_keep_their_tls() {
+    let e = env();
+    let rt = &e.rt;
+    let mut c = thread_ctx(rt);
+    let slot = call(rt, &mut c, threads::ke_tls_alloc, &[]);
+    assert_ne!(slot, u64::from(u32::MAX), "a free slot");
+    assert_eq!(
+        call(rt, &mut c, threads::ke_tls_set_value, &[slot, 0x5678]),
+        1
+    );
+    assert_eq!(call(rt, &mut c, threads::ke_tls_get_value, &[slot]), 0x5678);
+    // Another context's slot is its own.
+    let mut other = thread_ctx(rt);
+    assert_eq!(call(rt, &mut other, threads::ke_tls_get_value, &[slot]), 0);
+    call(rt, &mut c, threads::ke_tls_free, &[slot]);
+}
+
 #[test]
 fn semaphores_respect_their_limit_and_wait_any() {
     let e = env();
@@ -2642,7 +2662,6 @@ fn a_callback_naming_itself_names_no_thread() {
     let setting_up = 0x7700;
     let info = threads::ThreadInfo {
         id: 0,
-        tls_dynamic: 0,
         pcr: 0,
         name: None,
     };

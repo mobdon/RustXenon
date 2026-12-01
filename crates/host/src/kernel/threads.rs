@@ -17,8 +17,6 @@ use xenon_rt::Event;
 pub struct ThreadInfo {
     /// Runtime thread id (for suspend and resume).
     pub id: u32,
-    /// Dynamic TLS slots: one word per slot.
-    pub tls_dynamic: u32,
     /// Processor control region (r13).
     pub pcr: u32,
     /// The name the title gave the thread, if it named it (see
@@ -31,6 +29,9 @@ pub struct ThreadInfo {
 const SIGNAL_STATE: u32 = 4;
 const THREAD_ID: u32 = 0x14C;
 const START_ADDRESS: u32 = 0x150;
+/// Thread object field: the thread's TLS block, the executable's TLS data
+/// followed by one word per dynamic slot.
+const TLS_BLOCK: u32 = 0x68;
 
 /// A guest thread as the host's thread report names it.
 #[derive(Clone, Debug, PartialEq)]
@@ -139,7 +140,7 @@ pub fn new_context(rt: &Runtime, stack_size: u32) -> (Context, u32) {
     rt.mem.write_u8(kthread, 6);
     rt.mem.write_u32(kthread + 0x5C, top);
     rt.mem.write_u32(kthread + 0x60, stack);
-    rt.mem.write_u32(kthread + 0x68, tls);
+    rt.mem.write_u32(kthread + TLS_BLOCK, tls);
     let mut c = Context::new();
     c.r[1] = (top - STACK_PAD) as u64;
     c.r[13] = pcr as u64;
@@ -183,12 +184,10 @@ pub fn create(
     c.r[3] = r3 as u64;
     c.r[4] = r4 as u64;
     rt.mem.write_u32(kthread + START_ADDRESS, entry);
-    let tls = rt.mem.read_u32(kthread + 0x68);
     kx.threads.lock().unwrap().insert(
         kthread,
         ThreadInfo {
             id: 0,
-            tls_dynamic: tls + kx.tls_data.1,
             pcr: c.r[13] as u32,
             name: None,
         },
@@ -230,7 +229,7 @@ fn finished(rt: &Runtime, kthread: u32, code: u32) {
     kx.pool
         .lock()
         .unwrap()
-        .free(rt.mem.read_u32(kthread + 0x68));
+        .free(rt.mem.read_u32(kthread + TLS_BLOCK));
     ENDED.fetch_add(1, Ordering::Relaxed);
     if let KObj::Thread(e) = &*objects::get(rt, kthread) {
         e.set();
@@ -501,9 +500,11 @@ pub fn ke_tls_free(rt: &Runtime, c: &mut Context) {
     ret(c, ok as u32);
 }
 
+/// The address of dynamic TLS slot `i` of the calling thread. Found from
+/// its thread object, not the thread table, so the contexts that run
+/// callbacks (see [`new_context`]), which are in no table, have slots too.
 fn slot(rt: &Runtime, c: &Context, i: u32) -> Option<u32> {
-    let t = current(rt, c);
-    let base = k().threads.lock().unwrap().get(&t).map(|t| t.tls_dynamic)?;
+    let base = rt.mem.read_u32(current(rt, c) + TLS_BLOCK) + k().tls_data.1;
     (i < k().tls_slots).then_some(base + 4 * i)
 }
 
