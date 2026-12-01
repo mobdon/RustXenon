@@ -1060,7 +1060,7 @@ fn report() {
     activity_report();
     let calls = kernel::call_report();
     log(&format!("imports called: {} distinct", calls.len()));
-    for (n, c) in calls.iter().take(40) {
+    for (n, c) in &calls {
         log(&format!("  {c:>10} {n}"));
     }
     // Last: it waits for the mixer's lock, which a stopped thread may hold,
