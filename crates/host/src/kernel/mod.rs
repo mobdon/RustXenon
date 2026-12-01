@@ -23,6 +23,7 @@
 pub mod audio;
 pub mod files;
 pub mod gpu;
+pub mod http;
 pub mod input;
 pub mod memory;
 pub mod net;

@@ -538,6 +538,63 @@ pub const XAM: &[(u16, &str, GuestFn)] = &[
         traced!(net::net_xnp_get_config_status),
     ),
     (
+        201,
+        "NetDll_XHttpStartup",
+        traced!(http::net_x_http_startup),
+    ),
+    (
+        202,
+        "NetDll_XHttpShutdown",
+        traced!(http::net_x_http_shutdown),
+    ),
+    (203, "NetDll_XHttpOpen", traced!(http::net_x_http_open)),
+    (
+        204,
+        "NetDll_XHttpCloseHandle",
+        traced!(http::net_x_http_close_handle),
+    ),
+    (
+        205,
+        "NetDll_XHttpConnect",
+        traced!(http::net_x_http_connect),
+    ),
+    (
+        206,
+        "NetDll_XHttpSetStatusCallback",
+        traced!(http::net_x_http_set_status_callback),
+    ),
+    (
+        207,
+        "NetDll_XHttpOpenRequest",
+        traced!(http::net_x_http_open_request),
+    ),
+    (
+        209,
+        "NetDll_XHttpSendRequest",
+        traced!(http::net_x_http_send_request, 4, 5),
+    ),
+    (
+        210,
+        "NetDll_XHttpReceiveResponse",
+        traced!(http::net_x_http_receive_response),
+    ),
+    (
+        211,
+        "NetDll_XHttpQueryHeaders",
+        traced!(http::net_x_http_query_headers),
+    ),
+    (
+        212,
+        "NetDll_XHttpReadData",
+        traced!(http::net_x_http_read_data),
+    ),
+    (216, "NetDll_XHttpDoWork", traced!(http::net_x_http_do_work)),
+    (
+        220,
+        "NetDll_XHttpCrackUrl",
+        traced!(http::net_x_http_crack_url),
+    ),
+    (
         309,
         "XNetLogonGetMachineID",
         traced!(net::x_net_logon_get_machine_id),
@@ -732,4 +789,22 @@ pub const XAM: &[(u16, &str, GuestFn)] = &[
     (972, "XGetGameRegion", xam::x_get_game_region),
     (973, "XGetLanguage", xam::x_get_language),
     (977, "XGetVideoMode", xam::x_get_video_mode),
+    (1212, "XampXAuthStartup", traced!(http::xamp_x_auth_startup)),
+    (
+        1213,
+        "XampXAuthShutdown",
+        traced!(http::xamp_x_auth_shutdown),
+    ),
+    (1214, "XamGetToken", traced!(http::xam_get_token)),
+    (1215, "XamFreeToken", traced!(http::xam_free_token)),
+    (
+        1262,
+        "XampXAuthGetTitleBuffer",
+        traced!(http::xamp_x_auth_get_title_buffer),
+    ),
+    (
+        1440,
+        "XampXAuthIsLocalSocketAllowed",
+        traced!(http::xamp_x_auth_is_local_socket_allowed),
+    ),
 ];
