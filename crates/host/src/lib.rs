@@ -578,8 +578,9 @@ above games\\<sha256>\\ when this program is game.exe there, else its own
 folder). Its settings.toml, then this game's run.toml (beside this program,
 else <home>\\games\\<sha256>\\run.toml), give [window] width, height,
 fullscreen (borderless) and refresh (frame rate, only 60 for now), and [draw] aniso, force_linear, scale
-and distance_blur (false turns off the game's distance blur where its hooks.toml names the shader;
-XENON_ANISO, XENON_FORCE_LINEAR, XENON_SCALE and XENON_PS_CONSTANTS when set win); run.toml
+and distance_blur (false turns off the game's distance blur where its hooks.toml names the shader),
+gpu_decode (false decodes textures on the CPU; XENON_ANISO, XENON_FORCE_LINEAR, XENON_SCALE,
+XENON_PS_CONSTANTS and XENON_GPU_TEXTURE_DECODE when set win); run.toml
 also gives exe, game, update and data when the options do not.";
 
 fn opt(args: &[String], name: &str) -> Option<String> {
@@ -642,9 +643,12 @@ pub fn run(sha256: &str, regs: &[fn(&mut Runtime)]) -> ExitCode {
         .parent()
         .unwrap_or(std::path::Path::new("."))
         .to_path_buf();
-    let opened = std::fs::File::create(me_dir.join("rustxenon-play.log"))
-        .map(|f| LOG_FILE.set(Mutex::new(f)));
-    log(&format!("build {BUILD}"));
+    // The last run's log is kept: a run that crashed was overwritten by the
+    // next start before anyone read it.
+    let path = me_dir.join("rustxenon-play.log");
+    let _ = std::fs::rename(&path, me_dir.join("rustxenon-play.prev.log"));
+    let opened = std::fs::File::create(&path).map(|f| LOG_FILE.set(Mutex::new(f)));
+    log(&format!("build {BUILD}, started {}", xenon_draw::utc_now()));
     for l in cpu_lines(&cpu_features()) {
         log(&l);
     }
