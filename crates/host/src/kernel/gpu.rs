@@ -1086,6 +1086,16 @@ pub mod capture {
         f.flush()
     }
 
+    /// The base level of the texture `f` fetches, decoded from guest
+    /// memory, or why it cannot be.
+    fn base_level(rt: &Runtime, f: &TextureFetch) -> Result<xenon_texture::Image, String> {
+        let need = bytes_needed(f).map_err(|e| e.to_string())?;
+        let bytes = Physical(rt)
+            .read_bytes(f.base_address, need)
+            .ok_or_else(|| format!("its {need} bytes are past guest memory"))?;
+        decode_base_level(f, &bytes).map_err(|e| e.to_string())
+    }
+
     /// Returns (draws, textures written).
     pub fn dump(rt: &Runtime, cmds: &[Command], dir: &Path) -> std::io::Result<(usize, usize)> {
         std::fs::create_dir_all(dir)?;
@@ -1112,17 +1122,23 @@ pub mod capture {
                         if !seen.insert((f.base_address, f.width(), f.height())) {
                             continue;
                         }
-                        let Ok(need) = bytes_needed(&f) else { continue };
-                        let Some(bytes) = Physical(rt).read_bytes(f.base_address, need) else {
-                            continue;
-                        };
-                        if let Ok(img) = decode_base_level(&f, &bytes) {
-                            let name = format!(
-                                "tex_{:08x}_{}x{}_{:?}.bmp",
-                                f.base_address, img.width, img.height, f.format
-                            );
-                            write_bmp(&dir.join(name), img.width, img.height, &img.rgba8)?;
-                            written += 1;
+                        match base_level(rt, &f) {
+                            Ok(img) => {
+                                let name = format!(
+                                    "tex_{:08x}_{}x{}_{:?}.bmp",
+                                    f.base_address, img.width, img.height, f.format
+                                );
+                                write_bmp(&dir.join(name), img.width, img.height, &img.rgba8)?;
+                                written += 1;
+                            }
+                            // Named in the list and the log, so a texture
+                            // with no BMP has a reason.
+                            Err(why) => {
+                                if let Some(entry) = used.last_mut() {
+                                    let _ = write!(entry, " (not written: {why})");
+                                }
+                                note("capture", &format!("texture not written: {why}"));
+                            }
                         }
                     }
                     let _ = writeln!(
@@ -1563,6 +1579,48 @@ mod tests {
             g.run_ring(&rt, TEST_RING, TEST_RING_WORDS, 0, end, &mut idle),
             end
         );
+    }
+
+    /// A texture the capture cannot write is listed in draws.txt with the
+    /// reason, not skipped in silence.
+    #[test]
+    fn capture_names_textures_it_cannot_write() {
+        use xenon_gpu::regs::SHADER_CONSTANT_FETCH;
+        use xenon_gpu::{Draw, IndexSource, PrimitiveType};
+        // Format numbers (xenon_texture::TextureFormat): Ctx1 does not
+        // convert; k_8_8_8_8 does.
+        const CTX1: u32 = 60;
+        const K8_8_8_8: u32 = 6;
+        // 64x64 2D, pitch 64, linear.
+        let fetch =
+            |format: u32, base: u32| [2 | (2 << 22), format | base, 63 | (63 << 13), 0, 0, 1 << 9];
+        let mut values = fetch(CTX1, 0x2_0000).to_vec();
+        // The last physical page: its 16 KB run past guest memory.
+        values.extend(fetch(K8_8_8_8, 0x1FFF_F000));
+        let cmds = [
+            Command::WriteRegisters {
+                base: SHADER_CONSTANT_FETCH,
+                values,
+            },
+            Command::Draw(Draw {
+                primitive: PrimitiveType::TriangleList,
+                index_count: 3,
+                source: IndexSource::Auto,
+                initiator: 0,
+                viz_query: None,
+            }),
+        ];
+        let rt = runtime_with_ring(&[]);
+        let dir = std::env::temp_dir().join(format!("xenon-capture-{}", std::process::id()));
+        assert_eq!(capture::dump(&rt, &cmds, &dir).unwrap(), (1, 0));
+        let list = std::fs::read_to_string(dir.join("draws.txt")).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        for want in [
+            "t0=00020000 (not written: unsupported texture format Ctx1)",
+            "t1=1ffff000 (not written: its 16384 bytes are past guest memory)",
+        ] {
+            assert!(list.contains(want), "{want}: {list}");
+        }
     }
 
     /// Numbers, decimal or hex, are masked; names with digits are not.
