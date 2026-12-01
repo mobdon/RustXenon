@@ -7944,13 +7944,24 @@ impl Drawer {
                     });
                     // Keyed by the buffer's and texture's identity, which
                     // never changes.
-                    #[allow(clippy::mutable_key_type)]
-                    let decodes = &mut self.mirrors[i].decodes;
-                    // Rows decoded again vary with the resolves: a bound.
-                    if decodes.len() >= 64 {
-                        decodes.clear();
+                    let m = &mut self.mirrors[i];
+                    // A group holds its texture and buffer: once either is
+                    // no longer the mirror's (a kept texture made again at
+                    // another scale, a scaled copy's buffer replaced), the
+                    // group only keeps it alive, tens of MB at a drawing
+                    // scale above 1.
+                    if m.decodes.len() >= 8 {
+                        let (views, scaled, buf) = (&m.views, &m.scaled, &m.buf);
+                        m.decodes.retain(|(_, _, b, t), _| {
+                            views.values().any(|k| k.tex == *t)
+                                && (b == buf || scaled.iter().any(|c| c.buf == *b))
+                        });
                     }
-                    decodes.insert(key, bg.clone());
+                    // Rows decoded again vary with the resolves: a bound.
+                    if m.decodes.len() >= 64 {
+                        m.decodes.clear();
+                    }
+                    m.decodes.insert(key, bg.clone());
                     bg
                 }
             };
