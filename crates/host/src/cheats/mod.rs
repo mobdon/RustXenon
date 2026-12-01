@@ -453,7 +453,9 @@ fn wrap_weapon_hits(
 /// rounds go off in one pack, for sniper rifles only.
 fn weapon_hits(rt: &Runtime, c: &mut Context) {
     let on = EXPLOSIVE.load(Ordering::Relaxed);
-    let shot = SHOTS.get().filter(|s| on && s.returns.contains(&(c.lr as u32)));
+    let shot = SHOTS
+        .get()
+        .filter(|s| on && s.returns.contains(&(c.lr as u32)));
     if let Some(s) = shot {
         note_impact(rt, c, s);
     }
@@ -2618,7 +2620,10 @@ mod tests {
             (&TELEPORT[..], Row::Teleport),
             (&EXPLOSIVE_BULLETS[..], Row::Toggle(ExplosiveBullets)),
         ];
-        for (n, row) in needs.into_iter().flat_map(|(ns, r)| ns.iter().map(move |&n| (n, r))) {
+        for (n, row) in needs
+            .into_iter()
+            .flat_map(|(ns, r)| ns.iter().map(move |&n| (n, r)))
+        {
             s.natives = all;
             s.natives[n as usize] = ABSENT;
             s.use_pack(&rt, 0);
@@ -2851,6 +2856,7 @@ mod tests {
     const SOMETHING: u32 = 0x4000_0100;
     const GLASS: [f32; 3] = [1.0, 2.0, 3.0];
     const WALL: [f32; 3] = [-4.5, 5.0, 60.25];
+    const NO_BLASTS: Vec<[f32; 3]> = Vec::new();
 
     fn game_player_character(rt: &Runtime, c: &mut Context) {
         c.r[3] = rt.mem.read_u32(PLAYER_AT) as u64;
@@ -2869,7 +2875,12 @@ mod tests {
         rt.register(PLAYER_CHARACTER_FN, game_player_character);
         rt.mem.write_u32(PLAYER_AT, PLAYER_CHARACTER);
         if wrapped {
-            assert!(wrap_weapon_hits(&mut rt, HITS_FN, PLAYER_CHARACTER_FN, RETURNS));
+            assert!(wrap_weapon_hits(
+                &mut rt,
+                HITS_FN,
+                PLAYER_CHARACTER_FN,
+                RETURNS
+            ));
         }
         (rt, s, l)
     }
@@ -2879,9 +2890,11 @@ mod tests {
     fn shoot(rt: &Runtime, to: u32, shooter: u32, hits: &[Option<[f32; 3]>]) {
         for (i, hit) in hits.iter().enumerate() {
             let entry = HIT_LIST + i as u32 * HIT_BYTES;
-            rt.mem.write_u32(entry, if hit.is_some() { SOMETHING } else { 0 });
+            rt.mem
+                .write_u32(entry, if hit.is_some() { SOMETHING } else { 0 });
             for (k, v) in hit.unwrap_or_default().into_iter().enumerate() {
-                rt.mem.write_u32(entry + HIT_POINT + 4 * k as u32, v.to_bits());
+                rt.mem
+                    .write_u32(entry + HIT_POINT + 4 * k as u32, v.to_bits());
             }
         }
         let mut c = Context::new();
@@ -2915,14 +2928,19 @@ mod tests {
         let ran = |rt: &Runtime| rt.mem.read_u32(RAN);
         frame(&rt, &mut s, 0);
         shoot(&rt, SHOT_RETURN, PLAYER_CHARACTER, &[Some(WALL)]);
-        assert_eq!((blasts(&rt, &mut s), ran(&rt)), (vec![], 1), "off");
+        assert_eq!((blasts(&rt, &mut s), ran(&rt)), (NO_BLASTS, 1), "off");
         press(&rt, &mut s, Toggle::ExplosiveBullets);
         // Through glass into a wall: one explosion, at the wall, the next
         // frame. The game's own function still runs.
-        shoot(&rt, SHOT_RETURN, PLAYER_CHARACTER, &[Some(GLASS), Some(WALL), None]);
+        shoot(
+            &rt,
+            SHOT_RETURN,
+            PLAYER_CHARACTER,
+            &[Some(GLASS), Some(WALL), None],
+        );
         assert_eq!((blasts(&rt, &mut s), ran(&rt)), (vec![WALL], 2));
         assert_eq!(rt.mem.read_u32(RAN + 4), WEAPON, "its own arguments");
-        assert_eq!(blasts(&rt, &mut s), vec![], "once");
+        assert_eq!(blasts(&rt, &mut s), NO_BLASTS, "once");
         // A sniper rifle's travelling bullet too.
         shoot(&rt, SNIPER_RETURN, PLAYER_CHARACTER, &[Some(GLASS)]);
         assert_eq!(blasts(&rt, &mut s), vec![GLASS]);
@@ -2935,12 +2953,12 @@ mod tests {
         rt.mem.write_u32(PLAYER_AT, 0);
         shoot(&rt, SHOT_RETURN, 0, &[Some(WALL)]);
         rt.mem.write_u32(PLAYER_AT, PLAYER_CHARACTER);
-        assert_eq!((blasts(&rt, &mut s), ran(&rt)), (vec![], 8));
+        assert_eq!((blasts(&rt, &mut s), ran(&rt)), (NO_BLASTS, 8));
         // A save load sets the game's clock back: a shot from just before
         // it belongs to the game that was left.
         shoot(&rt, SHOT_RETURN, PLAYER_CHARACTER, &[Some(WALL)]);
         world(|w| w.time = 0);
-        assert_eq!(blasts(&rt, &mut s), vec![]);
+        assert_eq!(blasts(&rt, &mut s), NO_BLASTS);
         // A burst faster than the game keeps explosions: the rest go.
         for _ in 0..MAX_IMPACTS + 2 {
             shoot(&rt, SHOT_RETURN, PLAYER_CHARACTER, &[Some(WALL)]);
@@ -2950,9 +2968,9 @@ mod tests {
         // switches the toggle off: no explosion, then or later.
         shoot(&rt, SHOT_RETURN, PLAYER_CHARACTER, &[Some(WALL)]);
         world(|w| w.pack = 1);
-        assert_eq!(blasts(&rt, &mut s), vec![]);
+        assert_eq!(blasts(&rt, &mut s), NO_BLASTS);
         shoot(&rt, SHOT_RETURN, PLAYER_CHARACTER, &[Some(WALL)]);
-        assert_eq!(blasts(&rt, &mut s), vec![]);
+        assert_eq!(blasts(&rt, &mut s), NO_BLASTS);
     }
 
     #[test]
@@ -2980,12 +2998,27 @@ mod tests {
         press(&rt, &mut s, Toggle::ExplosiveBullets);
         // No wrapper for a game without the hook file's returns, or a
         // build without either function.
-        assert!(!wrap_weapon_hits(&mut rt, HITS_FN, PLAYER_CHARACTER_FN, None));
-        assert!(!wrap_weapon_hits(&mut rt, ABSENT, PLAYER_CHARACTER_FN, RETURNS));
+        assert!(!wrap_weapon_hits(
+            &mut rt,
+            HITS_FN,
+            PLAYER_CHARACTER_FN,
+            None
+        ));
+        assert!(!wrap_weapon_hits(
+            &mut rt,
+            ABSENT,
+            PLAYER_CHARACTER_FN,
+            RETURNS
+        ));
         assert!(!wrap_weapon_hits(&mut rt, HITS_FN, ABSENT, RETURNS));
         shoot(&rt, SHOT_RETURN, PLAYER_CHARACTER, &[Some(WALL)]);
-        assert_eq!(blasts(&rt, &mut s), vec![], "the game's function alone");
-        assert!(wrap_weapon_hits(&mut rt, HITS_FN, PLAYER_CHARACTER_FN, RETURNS));
+        assert_eq!(blasts(&rt, &mut s), NO_BLASTS, "the game's function alone");
+        assert!(wrap_weapon_hits(
+            &mut rt,
+            HITS_FN,
+            PLAYER_CHARACTER_FN,
+            RETURNS
+        ));
         shoot(&rt, SHOT_RETURN, PLAYER_CHARACTER, &[Some(WALL)]);
         assert_eq!(blasts(&rt, &mut s), vec![WALL]);
     }
