@@ -297,16 +297,22 @@ pub fn nt_cancel_timer(rt: &Runtime, c: &mut Context) {
     ret(c, STATUS_SUCCESS);
 }
 
+/// The highest dispatcher header type (a synchronization timer). A header
+/// with a higher type byte is no dispatcher object.
+const LAST_DISPATCHER_TYPE: u8 = 9;
+
 /// What a stall report says about the guest object at `a`: its kind and
-/// state, and for a lock the thread holding it.
+/// state, for a lock the thread holding it, and the header's type byte.
+/// Any type byte becomes an object (see [`from_header`]), so a wait on a
+/// pointer to something else shows here as a type no dispatcher has.
 pub fn describe(rt: &Runtime, a: u32) -> String {
     let held = |m: &CriticalSection| match m.owner() {
         Some(id) => format!("held by {}", crate::thread_name(id)),
         None => "free".into(),
     };
     let set = |e: &Event| if e.is_set() { "set" } else { "not set" };
-    match rt.find_object::<KObj>(a).as_deref() {
-        None => "no host object".into(),
+    let state = match rt.find_object::<KObj>(a).as_deref() {
+        None => return "no host object".into(),
         Some(KObj::Event(e)) => format!("event, {}", set(e)),
         Some(KObj::Thread(e)) => {
             format!("thread, {}", if e.is_set() { "ended" } else { "running" })
@@ -315,7 +321,15 @@ pub fn describe(rt: &Runtime, a: u32) -> String {
         Some(KObj::Semaphore(s)) => format!("semaphore, count {}", s.count()),
         Some(KObj::Mutant(m)) => format!("mutant, {}", held(m)),
         Some(KObj::Section(m)) => format!("critical section, {}", held(m)),
-    }
+    };
+    // Read only where a host object is: the guest used that memory as one.
+    let ty = rt.mem.read_u8(a);
+    let odd = if ty > LAST_DISPATCHER_TYPE {
+        " (no dispatcher object has it)"
+    } else {
+        ""
+    };
+    format!("{state}, header type {ty:#04x}{odd}")
 }
 
 /// Waits for one object: STATUS_SUCCESS or STATUS_TIMEOUT.

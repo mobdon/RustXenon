@@ -1065,7 +1065,10 @@ fn stall_report_names_the_lock_holder() {
     let cs = 0x3_2000u64;
     let mut c = ctx(0x1_C000);
     call(rt, &mut c, objects::rtl_initialize_critical_section, &[cs]);
-    assert_eq!(objects::describe(rt, cs as u32), "critical section, free");
+    assert_eq!(
+        objects::describe(rt, cs as u32),
+        "critical section, free, header type 0x01"
+    );
     let rt2 = rt.clone();
     std::thread::Builder::new()
         .name("holder".into())
@@ -1080,9 +1083,19 @@ fn stall_report_names_the_lock_holder() {
         .unwrap();
     assert_eq!(
         objects::describe(rt, cs as u32),
-        "critical section, held by holder"
+        "critical section, held by holder, header type 0x01"
     );
     assert_eq!(objects::describe(rt, 0x3_2100), "no host object");
+    // A wait on a pointer to something else (here a code address, as the
+    // first word of a vtable holds) makes an event of it; the report shows
+    // the type byte no dispatcher object has.
+    let not_an_object = 0x3_2200;
+    rt.mem.write_u32(not_an_object, 0x8200_1234);
+    objects::get(rt, not_an_object);
+    assert_eq!(
+        objects::describe(rt, not_an_object),
+        "event, not set, header type 0x82 (no dispatcher object has it)"
+    );
 }
 
 #[test]
