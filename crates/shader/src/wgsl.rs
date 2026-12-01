@@ -662,6 +662,17 @@ fn xe_tfetch_size(w2: u32, w5: u32) -> vec2<f32> {
     let b = select(13u, 11u, dim == 2u);
     return vec2<f32>(vec2<u32>(extractBits(w2, 0u, b), extractBits(w2, b, b)) + 1u);
 }
+
+// The size in texels of a texture the host holds at a whole multiple k > 1
+// of its guest `size` on both axes (a resolve kept at the drawing scale),
+// else `size`. Textures under 16 texels keep `size`: block formats pad
+// small ones, which is no scale.
+fn xe_host_texels(size: vec2<f32>, host: vec2<u32>) -> vec2<f32> {
+    let h = vec2<f32>(host);
+    let k = h.x / size.x;
+    let scaled = k > 1.0 && k == floor(k) && h.y == size.y * k && size.x >= 16.0;
+    return select(size, h, scaled);
+}
 ";
 
 /// Translates one vertex or pixel program to a WGSL module with entry point
@@ -1633,8 +1644,16 @@ impl Gen {
             coord = format!("({coord}) / size");
         }
         if t.offset[0] != 0 || t.offset[1] != 0 {
+            // The offset is in texels of the texture as the host holds it: a
+            // resolve kept at the drawing scale is a whole multiple of its
+            // guest size, and a pass drawn at that scale then samples its
+            // neighbours as the console does at 1x (half-texel offsets blend
+            // the centre texel in) instead of `scale` host texels away.
+            self.line(&format!(
+                "let tsize = xe_host_texels(size, textureDimensions(tex{n}));"
+            ));
             coord = format!(
-                "{coord} + vec2<f32>({}, {}) / size",
+                "{coord} + vec2<f32>({}, {}) / tsize",
                 flit(t.offset[0] as f32 * 0.5),
                 flit(t.offset[1] as f32 * 0.5)
             );
