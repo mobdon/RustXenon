@@ -289,10 +289,7 @@ fn untranslated_lines(words: &BTreeMap<u32, (usize, u32)>) -> Vec<String> {
         lines.push(format!("  {w:#010x} x{n}, first at {first:#010x}"));
     }
     if words.len() > UNTRANSLATED_SHOWN {
-        lines.push(format!(
-            "  ... {} more words",
-            words.len() - UNTRANSLATED_SHOWN
-        ));
+        lines.push(format!("  ... {} more", words.len() - UNTRANSLATED_SHOWN));
     }
     lines
 }
@@ -469,6 +466,6 @@ mod tests {
             .collect();
         let lines = untranslated_lines(&many);
         assert_eq!(lines.len(), UNTRANSLATED_SHOWN + 2);
-        assert_eq!(lines.last().unwrap(), "  ... 1 more words");
+        assert_eq!(lines.last().unwrap(), "  ... 1 more");
     }
 }
