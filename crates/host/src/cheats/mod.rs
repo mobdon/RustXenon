@@ -262,10 +262,10 @@ const IMPACT_SIZE: f32 = 1.0;
 const IMPACT_HEARD: u32 = 1;
 const IMPACT_HIDDEN: u32 = 0;
 const IMPACT_SHAKE: f32 = -1.0;
-/// No impact this close to the player explodes (the game's units, metres):
-/// in a run, a pistol shot into a door at arm's length knocked the player
-/// down and killed them.
-const SAFE_DISTANCE: f32 = 5.0;
+/// No impact this close to the player explodes (the game's units, metres).
+/// In runs, a blast 1.7 m away killed the player and one 6.5 m away still
+/// knocked them back and hurt them.
+const SAFE_DISTANCE: f32 = 8.0;
 
 /// Text lines: the title, the largest tab's rows, the status line and the
 /// tab names, with room to spare.
