@@ -279,11 +279,12 @@ fn mem_write_after_the_resolve_takes_the_guest_path() {
     assert_eq!(img, guest_path(&mem, f));
 }
 
-/// A fetch of the destination as another format (k_2_10_10_10) is not
-/// decoded on the GPU; the same-bits k_8_8_8_8_A view is.
+/// A fetch of the destination as a format the GPU does not decode
+/// (k_5_6_5) takes the guest path; the same-bits k_8_8_8_8_A view and
+/// k_2_10_10_10 are decoded there.
 #[test]
 fn other_fetch_formats_take_the_guest_path() {
-    for (format, kept) in [(7, 0), (14, 1)] {
+    for (format, kept) in [(5, 0), (7, 1), (14, 1)] {
         let f = fetch(format, 2, IDENTITY);
         let Some(mut d) = drawer() else { return };
         let mut mem = memory();
@@ -704,6 +705,8 @@ struct FloatCase {
     float32: bool,
     /// The resolve's exponent bias.
     exp_bias: i32,
+    /// The fetch's sign bits (dword 0).
+    sign: u32,
 }
 
 const HALF4: FloatCase = FloatCase {
@@ -715,6 +718,7 @@ const HALF4: FloatCase = FloatCase {
     paint,
     float32: true,
     exp_bias: 2,
+    sign: 0,
 };
 
 /// A 7e3 target resolved to and fetched as k_16_16_FLOAT.
@@ -746,6 +750,7 @@ const FLOAT32: FloatCase = FloatCase {
     paint,
     float32: true,
     exp_bias: 2,
+    sign: 0,
 };
 
 /// [`FLOAT32`] on a host without filterable `Rgba32Float`: k_32_FLOAT is
@@ -898,6 +903,89 @@ fn half2_resolves_are_kept_and_match_the_guest_path() {
     }
 }
 
+const RT_2_10_10_10: u32 = 2;
+const RT_16_16: u32 = 4;
+const RT_16_16_16_16: u32 = 5;
+const RT_8_8_8_8: u32 = 0;
+const FETCH_2_10_10_10: u32 = 7;
+const FETCH_2_10_10_10_AS_16_16_16_16: u32 = 54;
+const FETCH_16_16: u32 = 25;
+const FETCH_16_16_16_16: u32 = 26;
+/// Fetch sign bits of X, Y, Z and W all signed (TextureSign 1).
+const ALL_SIGNED: u32 = 0x55 << 2;
+
+/// A 16-bit fixed-point target holding negatives resolved to and fetched
+/// as k_16_16_16_16 read unsigned, as a light buffer and its bloom
+/// chain are.
+const FIXED4: FloatCase = FloatCase {
+    rt: RT_16_16_16_16,
+    dest_format: FETCH_16_16_16_16,
+    fetch_format: FETCH_16_16_16_16,
+    paint: paint_specials,
+    exp_bias: 0,
+    ..HALF4
+};
+
+/// [`FIXED4`] read with every component signed.
+const FIXED4_SNORM: FloatCase = FloatCase {
+    sign: ALL_SIGNED,
+    ..FIXED4
+};
+
+/// [`FIXED4_SNORM`] from a k_16_16 target, resolved to and fetched as
+/// k_16_16 (XYYY), as a G-buffer's normals are.
+const FIXED2_SNORM: FloatCase = FloatCase {
+    rt: RT_16_16,
+    dest_format: FETCH_16_16,
+    fetch_format: FETCH_16_16,
+    ..FIXED4_SNORM
+};
+
+/// [`FIXED4`] uploaded as `Rgba16Float`.
+const FIXED4_AS_HALF: FloatCase = FloatCase {
+    float32: false,
+    ..FIXED4
+};
+
+/// [`FIXED2_SNORM`] uploaded as `Rgba16Float`.
+const FIXED2_SNORM_AS_HALF: FloatCase = FloatCase {
+    float32: false,
+    ..FIXED2_SNORM
+};
+
+/// A 2_10_10_10 target resolved to k_2_10_10_10 and fetched as
+/// k_2_10_10_10_AS_16_16_16_16 (8 bits a channel on the host), as a scene
+/// copy is.
+const TEN: FloatCase = FloatCase {
+    rt: RT_2_10_10_10,
+    dest_format: FETCH_2_10_10_10,
+    fetch_format: FETCH_2_10_10_10_AS_16_16_16_16,
+    out_rt: RT_8_8_8_8,
+    out: TargetFormat::Rgba8,
+    exp_bias: 0,
+    ..HALF4
+};
+
+/// 16-bit fixed-point resolves read unsigned and signed, and 2_10_10_10
+/// resolves, fetched in the same replay at the endians a game used and at
+/// others, with other swizzles: decoded on the GPU from the kept resolve,
+/// nothing hashed or uploaded, and bit for bit what the guest path samples.
+#[test]
+fn fixed_point_resolves_are_kept_and_match_the_guest_path() {
+    for (case, endian, swizzle, bytes) in [
+        (&FIXED4, 1, IDENTITY, 8),
+        (&FIXED4, 2, BGR1, 8),
+        (&FIXED4_SNORM, 1, IDENTITY, 8),
+        (&FIXED4_AS_HALF, 1, IDENTITY, 8),
+        (&FIXED2_SNORM, 1, XY11, 4),
+        (&FIXED2_SNORM_AS_HALF, 1, IDENTITY, 4),
+        (&TEN, 2, IDENTITY, 4),
+        (&TEN, 2, BGR1, 4),
+    ] {
+        kept_matches_guest_path(case, endian, swizzle, bytes);
+    }
+}
+
 /// Resolves `case` with `endian`, samples it with `swizzle` in the same
 /// replay and checks it is kept (`bytes` per texel) and matches the guest
 /// path.
@@ -906,7 +994,8 @@ fn kept_matches_guest_path(case: &FloatCase, endian: u32, swizzle: u16, bytes: u
         // The fetch endian undoes the resolve's within each word; 8in64
         // also swaps the words, which a fetch cannot undo.
         let fetch_endian = if endian == 4 { 2 } else { endian };
-        let f = fetch(case.fetch_format, fetch_endian, swizzle);
+        let mut f = fetch(case.fetch_format, fetch_endian, swizzle);
+        f[0] |= case.sign;
         let Some(mut d) = case.drawer() else { return };
         let mut mem = memory();
         vertices(&mut mem);

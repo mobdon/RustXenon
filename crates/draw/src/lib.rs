@@ -7896,11 +7896,10 @@ impl Drawer {
 
     /// The texture of `fetch` decoded on the GPU from a kept resolve holding
     /// all of its guest bytes `[addr, end)`, as [`Self::guest_texture`]
-    /// would decode them; `None` for the guest path. Only tiled 2D
-    /// k_8_8_8_8 layouts that host as `Rgba8Unorm`, k_32_FLOAT, k_32_32_FLOAT,
-    /// k_16_16_FLOAT, k_16_16_16_16_FLOAT and the depth formats k_24_8 and k_24_8_FLOAT
-    /// (any endian, swizzle and resolve format, as the bytes are the
-    /// guest's) are decoded here. Mip levels before the packed tail, up to
+    /// would decode them; `None` for the guest path. Only tiled 2D layouts
+    /// of the formats [`texel_decode`] takes (any endian, swizzle and
+    /// resolve format, as the bytes are the guest's) are decoded here. Mip
+    /// levels before the packed tail, up to
     /// the fetch's last one, that the same kept resolve holds are decoded
     /// too, so explicit and computed LODs reach them. Returns the view and
     /// the guest range it was decoded from.
@@ -7912,30 +7911,17 @@ impl Drawer {
         end: u64,
         mem: &mut Tracked,
     ) -> Result<Option<(wgpu::TextureView, u64, u64)>, Skip> {
-        use xenon_texture::{Dimension, TextureFormat as F};
+        use xenon_texture::Dimension;
         if !self.mirrors.iter().any(|m| m.lo < end && addr < m.hi) {
             return Ok(None);
         }
-        use wgpu::TextureFormat as H;
         let (w, h) = (fetch.width(), fetch.height());
         let pitch = xenon_texture::tile::align_to_tile(fetch.pitch_texels());
         let host = host_texture_format(fetch.format, fetch.sign, self.float32_filterable);
-        // (decode_float mode or None for decode_8888, guest bytes and host
-        // bytes per texel)
-        let (mode, guest_bytes, host_bytes) = match (fetch.format.data_format(), host) {
-            (F::K8_8_8_8, H::Rgba8Unorm) => (None, 4, 4),
-            (F::K32Float, H::Rgba32Float) => (Some(0), 4, 16),
-            (F::K32Float, H::Rgba16Float) => (Some(1), 4, 8),
-            (F::K16_16_16_16Float, H::Rgba16Float) => (Some(2), 8, 8),
-            (F::K16_16Float, H::Rgba16Float) => (Some(7), 4, 8),
-            (F::K32_32Float, H::Rgba32Float) => (Some(8), 8, 16),
-            (F::K32_32Float, H::Rgba16Float) => (Some(9), 8, 8),
-            (F::K24_8, H::Rgba32Float) => (Some(3), 4, 16),
-            (F::K24_8, H::Rgba16Float) => (Some(4), 4, 8),
-            (F::K24_8Float, H::Rgba32Float) => (Some(5), 4, 16),
-            (F::K24_8Float, H::Rgba16Float) => (Some(6), 4, 8),
-            _ => return Ok(None),
+        let Some((mode, guest_bytes, host_bytes)) = texel_decode(fetch, host) else {
+            return Ok(None);
         };
+        let guest_bytes = u64::from(guest_bytes);
         if !fetch.tiled
             || fetch.dimension != Dimension::D2OrStacked
             || fetch.stacked
@@ -8013,7 +7999,7 @@ impl Drawer {
         // Two-float surfaces hold data (a frame's particle states, also read
         // as vertices), not colours: decoded at the guest's size, as the
         // guest path did.
-        let data = matches!(mode, Some(8 | 9));
+        let data = host_bytes != 4 && matches!(mode, 8 | 9);
         let bands = match levels.len() {
             1 if fits && !data => self.scaled_bands(i, (addr, pitch, guest_bytes), w, h),
             _ => Vec::new(),
@@ -8087,7 +8073,7 @@ impl Drawer {
                 // row_words: the kept_* entries store to the texture, not rows.
                 0,
                 ly0,
-                mode.unwrap_or(0),
+                mode,
                 up,
                 to_y,
                 level as u32,
@@ -11058,7 +11044,7 @@ enum Texels {
 /// high, pitch in blocks, endian, swizzle, word offset, words per output
 /// row padded to `COPY_BYTES_PER_ROW_ALIGNMENT`, first row 0, decode_float
 /// mode or for detile_bc the log2 of the block bytes). `None` where the
-/// CPU decodes it: linear, 3D, stacked or signed fetches, formats the
+/// CPU decodes it: linear, 3D or stacked fetches, formats (and signs) the
 /// kernels lack, a DXT level `bc_blocks` refuses, bytes short of the level
 /// or unaligned, or an output buffer over `limit` bytes.
 fn gpu_level(
@@ -11071,32 +11057,21 @@ fn gpu_level(
 ) -> Option<(wgpu::TextureFormat, usize, [u32; 12])> {
     use wgpu::TextureFormat as H;
     use xenon_texture::{tile, Dimension, TextureFormat as F};
-    if !f.tiled
-        || f.dimension != Dimension::D2OrStacked
-        || f.stacked
-        || f.sign.contains(&1)
-        || !at.is_multiple_of(4)
-    {
+    if !f.tiled || f.dimension != Dimension::D2OrStacked || f.stacked || !at.is_multiple_of(4) {
         return None;
     }
     // (host format, entry, mode, guest and host bytes per block, block size)
-    let (host, entry, mode, bpb, host_bytes, block) = match (
-        f.format.data_format(),
-        host_texture_format(f.format, f.sign, float32),
-    ) {
-        (F::Dxt1, _) if bc => (H::Bc1RgbaUnorm, 2, 3, 8, 8, 4),
-        (F::Dxt2_3, _) if bc => (H::Bc2RgbaUnorm, 2, 4, 16, 16, 4),
-        (F::Dxt4_5, _) if bc => (H::Bc3RgbaUnorm, 2, 4, 16, 16, 4),
-        (F::K8_8_8_8, H::Rgba8Unorm) => (H::Rgba8Unorm, 0, 0, 4, 4, 1),
-        (F::K32Float, H::Rgba32Float) => (H::Rgba32Float, 1, 0, 4, 16, 1),
-        (F::K32Float, H::Rgba16Float) => (H::Rgba16Float, 1, 1, 4, 8, 1),
-        (F::K16_16_16_16Float, H::Rgba16Float) => (H::Rgba16Float, 1, 2, 8, 8, 1),
-        (F::K16_16Float, H::Rgba16Float) => (H::Rgba16Float, 1, 7, 4, 8, 1),
-        (F::K24_8, H::Rgba32Float) => (H::Rgba32Float, 1, 3, 4, 16, 1),
-        (F::K24_8, H::Rgba16Float) => (H::Rgba16Float, 1, 4, 4, 8, 1),
-        (F::K24_8Float, H::Rgba32Float) => (H::Rgba32Float, 1, 5, 4, 16, 1),
-        (F::K24_8Float, H::Rgba16Float) => (H::Rgba16Float, 1, 6, 4, 8, 1),
-        _ => return None,
+    let (host, entry, mode, bpb, host_bytes, block) = match (f.format.data_format(), bc) {
+        (F::Dxt1, true) => (H::Bc1RgbaUnorm, 2, 3, 8, 8, 4),
+        (F::Dxt2_3, true) => (H::Bc2RgbaUnorm, 2, 4, 16, 16, 4),
+        (F::Dxt4_5, true) => (H::Bc3RgbaUnorm, 2, 4, 16, 16, 4),
+        _ => {
+            let host = host_texture_format(f.format, f.sign, float32);
+            let (mode, bpb, host_bytes) = texel_decode(f, host)?;
+            // decode_8888 or decode_float.
+            let entry = usize::from(host != H::Rgba8Unorm);
+            (host, entry, mode, bpb, host_bytes, 1)
+        }
     };
     let (w, h) = (f.width(), f.height());
     if block == 4 && (f.swizzle & 0xFFF != IDENTITY_SWIZZLE || w % 4 != 0 || h % 4 != 0) {
@@ -11126,6 +11101,47 @@ fn gpu_level(
         0,
     ];
     Some((host, entry, params))
+}
+
+/// How resolve.wgsl decodes a texel of `fetch` to `host` (its
+/// [`host_texture_format`]) as the CPU path does: the mode of the entry
+/// `host` picks (decode_8888 or kept_8888 for `Rgba8Unorm`, else
+/// decode_float or a kept_float one), and the guest and host bytes per
+/// texel; `None` where only the CPU decodes it. Fetch signs matter only to
+/// the 16-bit fixed-point formats (the float and depth formats ignore
+/// them, and a signed 8-bit format hosts as floats, which no entry here
+/// takes).
+fn texel_decode(
+    fetch: &xenon_texture::TextureFetch,
+    host: wgpu::TextureFormat,
+) -> Option<(u32, u32, u32)> {
+    use wgpu::TextureFormat as H;
+    use xenon_texture::TextureFormat as F;
+    // The CPU reads a 16-bit field signed where its sign is 1.
+    // shortcut: fetches with only some components signed decode on the
+    // CPU; give the snorm modes a sign mask if one shows up.
+    let snorm = fetch.sign == [1; 4];
+    let fixed = snorm || !fetch.sign.contains(&1);
+    let fixed16 = |first: u32| first + u32::from(snorm);
+    Some(match (fetch.format.data_format(), host) {
+        (F::K8_8_8_8, H::Rgba8Unorm) => (0, 4, 4),
+        (F::K2_10_10_10, H::Rgba8Unorm) => (1, 4, 4),
+        (F::K32Float, H::Rgba32Float) => (0, 4, 16),
+        (F::K32Float, H::Rgba16Float) => (1, 4, 8),
+        (F::K16_16_16_16Float, H::Rgba16Float) => (2, 8, 8),
+        (F::K16_16Float, H::Rgba16Float) => (7, 4, 8),
+        (F::K32_32Float, H::Rgba32Float) => (8, 8, 16),
+        (F::K32_32Float, H::Rgba16Float) => (9, 8, 8),
+        (F::K24_8, H::Rgba32Float) => (3, 4, 16),
+        (F::K24_8, H::Rgba16Float) => (4, 4, 8),
+        (F::K24_8Float, H::Rgba32Float) => (5, 4, 16),
+        (F::K24_8Float, H::Rgba16Float) => (6, 4, 8),
+        (F::K16_16_16_16, H::Rgba32Float) if fixed => (fixed16(10), 8, 16),
+        (F::K16_16, H::Rgba32Float) if fixed => (fixed16(12), 4, 16),
+        (F::K16_16_16_16, H::Rgba16Float) if fixed => (fixed16(14), 8, 8),
+        (F::K16_16, H::Rgba16Float) if fixed => (fixed16(16), 4, 8),
+        _ => return None,
+    })
 }
 
 /// [`gpu_level`] of the base of `fetch` (its first `base_len` bytes) and
@@ -12627,8 +12643,8 @@ mod tests {
                 [16, 16, 32, 2, swizzle, 0, 64, 0, 3, 0, 0, 0]
             )
         );
-        // DXT without BC textures, linear, unaligned, short, signed or over
-        // the limit: the CPU's.
+        // DXT without BC textures, linear, unaligned, short or over the
+        // limit: the CPU's.
         assert_eq!(
             gpu_level(&plan_fetch(18, true, 0), 0, 4096, false, true, u64::MAX),
             None
@@ -12640,11 +12656,19 @@ mod tests {
         assert_eq!(gpu_level(&rgba8, 2, 16384, false, true, u64::MAX), None);
         assert_eq!(gpu_level(&rgba8, 0, 16383, false, true, u64::MAX), None);
         assert_eq!(gpu_level(&rgba8, 0, 16384, false, true, 16383), None);
-        let signed = xenon_texture::TextureFetch {
-            sign: [0, 1, 0, 0],
-            ..plan_fetch(36, true, 0)
+        // Signs: float formats ignore them, 16-bit fixed point reads as
+        // snorm when every component is signed and on the CPU when only
+        // some are.
+        let mode = |format, sign| {
+            let f = xenon_texture::TextureFetch {
+                sign,
+                ..plan_fetch(format, true, 0)
+            };
+            gpu_level(&f, 0, 32768, false, true, u64::MAX).map(|p| p.2[8])
         };
-        assert_eq!(gpu_level(&signed, 0, 16384, false, true, u64::MAX), None);
+        assert_eq!(mode(36, [0, 1, 0, 0]), Some(0));
+        assert_eq!(mode(26, [1; 4]), Some(11));
+        assert_eq!(mode(26, [0, 1, 0, 0]), None);
     }
 
     /// A plan covers the levels the CPU path uploads: a DXT chain stops
