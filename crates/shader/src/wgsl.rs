@@ -1865,11 +1865,17 @@ impl Gen {
             let coords = format!("uvw.xy, i32(layers.{layer})");
             sample(&format!("tex{n}"), &coords, ".xy", "size.xy")
         };
-        self.line(&format!(
-            "tv = mix({}, {}, layers.z);",
-            slice('x'),
-            slice('y')
-        ));
+        // A point volume filter in the instruction reads one slice: the
+        // second sample would only be mixed in at weight 0.
+        if t.vol_mag_filter != FILTER_FROM_FETCH_CONSTANT && t.vol_mag_filter != FILTER_LINEAR {
+            self.line(&format!("tv = {};", slice('x')));
+        } else {
+            self.line(&format!(
+                "tv = mix({}, {}, layers.z);",
+                slice('x'),
+                slice('y')
+            ));
+        }
         self.line("}");
     }
 

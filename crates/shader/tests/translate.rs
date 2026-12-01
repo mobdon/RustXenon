@@ -347,7 +347,8 @@ fn volume_texture_fetch_forms() {
     );
 
     // Register gradients: all three for the 3D texture, two per slice, in
-    // texels divided by the guest size.
+    // texels divided by the guest size. The instruction's point volume
+    // filter samples one slice.
     tf.use_register_gradients = true;
     tf.vol_mag_filter = 0;
     let words = assemble(&[exec(0, 2, true)], &[tfetch(tf), alu(export(0, r(1)))]);
@@ -359,8 +360,9 @@ fn volume_texture_fetch_forms() {
     has(&t, "let layers = xe_stacked_layers(uvw.z, size.z, false);");
     has(
         &t,
-        "textureSampleGrad(tex4, samp4, uvw.xy, i32(layers.x), tf_grad_h.xy * exp2(lod) / size.xy, tf_grad_v.xy * exp2(lod) / size.xy)",
+        "tv = textureSampleGrad(tex4, samp4, uvw.xy, i32(layers.x), tf_grad_h.xy * exp2(lod) / size.xy, tf_grad_v.xy * exp2(lod) / size.xy);",
     );
+    assert!(!t.wgsl.contains("layers.y"), "{}", t.wgsl);
 
     // A 2D fetch leaves the volume helpers out.
     let words = assemble(
