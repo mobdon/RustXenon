@@ -1,7 +1,9 @@
 // Command fields follow the packet handlers in Xenia
 // src/xenia/gpu/command_processor.cc; the resolve register bitfields follow
 // src/xenia/gpu/registers.h (RB_COPY_*, RB_SURFACE_INFO, RB_COLOR_INFO,
-// RB_DEPTH_INFO, PA_SC_WINDOW_*) as used by GetResolveInfo in draw_util.cc
+// RB_DEPTH_INFO, PA_SC_WINDOW_*) as used by GetResolveInfo in draw_util.cc;
+// the occlusion query answer follows ExecutePacketType3_EVENT_WRITE_ZPD in
+// command_processor.cc and xe_gpu_depth_sample_counts in xenos.h
 // (BSD 3-Clause, see CREDITS.md).
 
 //! The typed commands the recorder produces.
@@ -152,7 +154,8 @@ pub enum EventKind {
     Shader,
     /// EVENT_WRITE_EXT: write screen extents to `address`.
     ScreenExtent,
-    /// EVENT_WRITE_ZPD: occlusion query, samples at RB_SAMPLE_COUNT_ADDR.
+    /// EVENT_WRITE_ZPD: occlusion query, sample counts at `address`
+    /// ([`zpass_sample_counts`]).
     ZPassDone,
 }
 
@@ -161,13 +164,53 @@ pub enum EventKind {
 pub struct EventWrite {
     pub kind: EventKind,
     pub initiator: u32,
-    /// Physical address (low two bits removed) for Shader and ScreenExtent.
+    /// Physical address (low two bits removed): the packet's for Shader and
+    /// ScreenExtent, RB_SAMPLE_COUNT_ADDR at the packet for ZPassDone.
     pub address: Option<u32>,
     pub endian: Endian,
     /// Value for Shader events.
     pub value: Option<u32>,
     /// Shader events with initiator bit 31 write the frame counter instead.
     pub use_counter: bool,
+}
+
+/// Bytes of D3D's occlusion query sample counts at RB_SAMPLE_COUNT_ADDR
+/// (Xenia `xe_gpu_depth_sample_counts`): total, z fail, z pass and stencil
+/// fail, each as an A and a B little-endian word.
+pub const SAMPLE_COUNTS_BYTES: usize = 32;
+
+/// Word indices in the sample counts.
+const TOTAL_A: usize = 0;
+const ZFAIL_A: usize = 2;
+const ZFAIL_B: usize = 3;
+const ZPASS_A: usize = 4;
+const ZPASS_B: usize = 5;
+
+/// What D3D writes over ZPass A and B (older D3D: ZFail A and B) of a
+/// query's end, in guest byte order, and waits to see replaced.
+const QUERY_PENDING: [u8; 4] = 0xFFFF_FEEDu32.to_be_bytes();
+
+/// Samples every finished occlusion query reports passed: Xenia's default
+/// `query_occlusion_fake_sample_count`.
+pub const FAKE_SAMPLE_COUNT: u32 = 1000;
+
+/// The sample counts EVENT_WRITE_ZPD leaves in place of `counts`, as
+/// Xenia's EVENT_WRITE_ZPD answers with no host query: zeros at a query's
+/// begin, and [`FAKE_SAMPLE_COUNT`] samples passed at an end D3D marked
+/// pending. Unanswered, the end stays marked and the title never sees
+/// its query finish.
+// shortcut: everything queried counts as visible; count host samples if a
+// title needs occlusion to hide what it draws.
+pub fn zpass_sample_counts(counts: &[u8; SAMPLE_COUNTS_BYTES]) -> [u8; SAMPLE_COUNTS_BYTES] {
+    let word = |i: usize| &counts[4 * i..4 * i + 4];
+    let pending = |a: usize, b: usize| word(a) == QUERY_PENDING && word(b) == QUERY_PENDING;
+    let mut out = [0; SAMPLE_COUNTS_BYTES];
+    if pending(ZPASS_A, ZPASS_B) || pending(ZFAIL_A, ZFAIL_B) {
+        for i in [TOTAL_A, ZPASS_A] {
+            out[4 * i..4 * i + 4].copy_from_slice(&FAKE_SAMPLE_COUNT.to_le_bytes());
+        }
+    }
+    out
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
