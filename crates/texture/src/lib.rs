@@ -585,6 +585,27 @@ mod tests {
     }
 
     #[test]
+    fn ctx1_guest_block_decodes_with_8in16_and_8in32() {
+        // One 4x4 block: endpoint 0 X 0x90 Y 0x30, endpoint 1 X 0x00 Y 0xF0,
+        // codes 1 in row 0 and 2 in row 1. Big-endian guest memory holds
+        // each 16-bit endpoint as X:Y for k8in16, and the endpoint word as
+        // X1:Y1:X0:Y0 for k8in32.
+        let codes: u32 = 0x0000_AA55;
+        let in16 = [0x9030u16, 0x00F0, codes as u16, (codes >> 16) as u16];
+        let in32 = [0x00F0_9030u32, codes];
+        let guest16: Vec<u8> = in16.iter().flat_map(|w| w.to_be_bytes()).collect();
+        let guest32: Vec<u8> = in32.iter().flat_map(|w| w.to_be_bytes()).collect();
+        for (endian, guest) in [(Endian::K8in16, guest16), (Endian::K8in32, guest32)] {
+            let words = fetch_words(TextureFormat::Ctx1, endian, false, 4, 4, 32, RGBA);
+            let img = decode_base_level(&TextureFetch::decode(words), &guest).unwrap();
+            assert_eq!(&img.rgba8[0..4], &[0x00, 0xF0, 0xF0, 0xF0], "{endian:?}");
+            // (2 * 0x90 + 0x00) / 3 = 0x60, (2 * 0x30 + 0xF0) / 3 = 0x70.
+            assert_eq!(&img.rgba8[16..20], &[0x60, 0x70, 0x70, 0x70], "{endian:?}");
+            assert_eq!(&img.rgba8[60..64], &[0x90, 0x30, 0x30, 0x30], "{endian:?}");
+        }
+    }
+
+    #[test]
     fn short_input_and_3d_are_errors() {
         let fetch = TextureFetch::decode(fetch_words(
             TextureFormat::K8,

@@ -1604,14 +1604,14 @@ mod tests {
     fn capture_names_textures_it_cannot_write() {
         use xenon_gpu::regs::SHADER_CONSTANT_FETCH;
         use xenon_gpu::{Draw, IndexSource, PrimitiveType};
-        // Format numbers (xenon_texture::TextureFormat): Ctx1 does not
-        // convert; k_8_8_8_8 does.
-        const CTX1: u32 = 60;
+        // Format numbers (xenon_texture::TextureFormat): DXT3A_AS_1_1_1_1
+        // does not convert; k_8_8_8_8 does.
+        const DXT3A_AS_1_1_1_1: u32 = 61;
         const K8_8_8_8: u32 = 6;
         // 64x64 2D, pitch 64, linear.
         let fetch =
             |format: u32, base: u32| [2 | (2 << 22), format | base, 63 | (63 << 13), 0, 0, 1 << 9];
-        let mut values = fetch(CTX1, 0x2_0000).to_vec();
+        let mut values = fetch(DXT3A_AS_1_1_1_1, 0x2_0000).to_vec();
         // The last physical page: its 16 KB run past guest memory.
         values.extend(fetch(K8_8_8_8, 0x1FFF_F000));
         let cmds = [
@@ -1633,7 +1633,7 @@ mod tests {
         let list = std::fs::read_to_string(dir.join("draws.txt")).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         for want in [
-            "t0=00020000 (not written: unsupported texture format Ctx1)",
+            "t0=00020000 (not written: unsupported texture format Dxt3AAs1_1_1_1)",
             "t1=1ffff000 (not written: its 16384 bytes are past guest memory)",
         ] {
             assert!(list.contains(want), "{want}: {list}");

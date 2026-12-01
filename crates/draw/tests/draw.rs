@@ -800,8 +800,8 @@ fn unusable_texture_slots_sample_zeros() {
         .flat_map(|&(x, y)| [f(x), f(y), f(0.0), f(0.5), f(0.5)])
         .collect();
     mem.write_words(VERTS, &verts);
-    const CTX1: u32 = 60;
-    let fetch = [2 | (1 << 22), CTX1 | TEXTURE, 0, 0, 0, 1 << 9];
+    const DXT3A_AS_1_1_1_1: u32 = 61;
+    let fetch = [2 | (1 << 22), DXT3A_AS_1_1_1_1 | TEXTURE, 0, 0, 0, 1 << 9];
     let mut s = Stream::default();
     s.setup()
         .resolve(&mut mem, W, H, false, Some((rgba(CLEAR), 0)))
@@ -819,7 +819,7 @@ fn unusable_texture_slots_sample_zeros() {
         report.warnings,
         [
             "texture slot without a texture fetch constant drawn with zeros",
-            "unsupported texture format Ctx1; drawn with zeros",
+            "unsupported texture format Dxt3AAs1_1_1_1; drawn with zeros",
         ],
         "{report:?}"
     );
