@@ -19,7 +19,9 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
 - Ported code (step 2, rewritten in Rust with bounds checks, marked at the
   top of each file):
   - `crates/recomp/src/xex.rs`: executable header layout and load steps,
-    from `XenonUtils/xex.h` and `xex.cpp`.
+    from `XenonUtils/xex.h` and `xex.cpp`. The built-in retail console key
+    (`RETAIL_KEY`) is the value `XenonUtils/xex.h` publishes as
+    `Xex2RetailKey`.
   - `crates/recomp/src/patch.rs`: title-update application steps, from
     `XenonUtils/xex_patcher.cpp`. That file says it was referenced from
     Xenia's `xex_module.cc` (BSD 3-Clause, see the Xenia section).

@@ -26,6 +26,7 @@ USAGE:
                       [--hooks <hooks.toml>] [--games <dir>] [--list <file>]
     xenon-recomp build <executable> --out <dir> [scan options]
                       [--range <bytes>] [--max-part <instructions>] [--mem-gb <n>]
+    xenon-recomp patch <executable> <title update> <out> [--key <32 hex digits>]
     xenon-recomp unpack <disc image or package> <dir>
 
 scan    Loads the executable (applying the title update in memory), finds
@@ -42,13 +43,18 @@ build   Writes the executable as a Cargo workspace under --out (one crate
         no console window; the log goes to rustxenon-play.log).
         The output is derived from the game: keep it local, never commit it.
 
+patch   Applies a title update (the default.xexp from its package) and
+        writes the result as a plain executable (no encryption, no
+        compression) for scan, build and the host. Keep it local.
+
 unpack  Copies every file of the player's own disc image into <dir> (the
         game folder the host reads), or of a content package such as a title
         update (into its own folder, which the host reads as update:).
         Files already there with the right size are skipped.
 
-The console key for encrypted executables comes from --key or the
-XENON_CONSOLE_KEY environment variable; it is never stored in this repository.
+Encrypted executables and title updates decrypt with the built-in retail
+key. --key or the XENON_CONSOLE_KEY environment variable adds a console key,
+tried first.
 Without --hooks, <sha256>/hooks.toml in the --games folder (default: this
 repository's games folder) is used when it exists; both commands print which.
 The SHA-256 is of the executable as loaded (patched).";
@@ -56,7 +62,7 @@ The SHA-256 is of the executable as loaded (patched).";
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cmd = args.first().map(String::as_str);
-    if !matches!(cmd, Some("scan" | "build" | "unpack")) || args.len() < 2 {
+    if !matches!(cmd, Some("scan" | "build" | "patch" | "unpack")) || args.len() < 2 {
         println!("{USAGE}");
         return if args.iter().any(|a| a == "-h" || a == "--help") {
             ExitCode::SUCCESS
@@ -67,6 +73,7 @@ fn main() -> ExitCode {
     let r = match cmd {
         Some("scan") => scan(&args[1], &args[2..]),
         Some("build") => build(&args[1], &args[2..]),
+        Some("patch") => patch_exe(&args[1], &args[2..]),
         _ => unpack(&args[1], args.get(2).map_or("", String::as_str)),
     };
     match r {
@@ -104,6 +111,44 @@ fn parse_key(hex: &str) -> Result<[u8; 16], String> {
 
 fn read(path: &str) -> Result<Vec<u8>, String> {
     std::fs::read(path).map_err(|e| format!("{path}: {e}"))
+}
+
+/// Reads the executable and applies the title update `patch`, if any, in
+/// memory. Also returns the extra console keys from --key or XENON_CONSOLE_KEY.
+fn read_exe(
+    exe: &str,
+    patch: Option<&str>,
+    args: &[String],
+) -> Result<(Vec<u8>, Vec<[u8; 16]>), String> {
+    let env_key = std::env::var("XENON_CONSOLE_KEY").ok();
+    let keys = match opt(args, "--key").or(env_key.as_deref()) {
+        Some(k) => vec![parse_key(k)?],
+        None => vec![],
+    };
+    let mut file = read(exe)?;
+    if let Some(p) = patch {
+        file = patch::apply(&file, &read(p)?, &keys).map_err(|e| e.to_string())?;
+    }
+    Ok((file, keys))
+}
+
+fn sha256_hex(b: &[u8]) -> String {
+    Sha256::digest(b)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// `patch <executable> <title update> <out>`: writes the patched executable.
+fn patch_exe(exe: &str, args: &[String]) -> Result<(), String> {
+    let (Some(update), Some(out)) = (args.first(), args.get(1)) else {
+        return Err("patch needs <executable> <title update> <out>".into());
+    };
+    let (file, _) = read_exe(exe, Some(update), args)?;
+    std::fs::write(out, &file).map_err(|e| format!("{out}: {e}"))?;
+    println!("wrote       {out} ({} bytes)", file.len());
+    println!("sha256      {}", sha256_hex(&file));
+    Ok(())
 }
 
 fn unpack(image: &str, out: &str) -> Result<(), String> {
@@ -220,19 +265,8 @@ fn default_games() -> PathBuf {
 /// Loads the executable, its hook file and the analysis, and prints the
 /// SHA-256 and which hook file was used.
 fn load(exe: &str, args: &[String]) -> Result<(String, xex::Image, analysis::Analysis), String> {
-    let env_key = std::env::var("XENON_CONSOLE_KEY").ok();
-    let keys = match opt(args, "--key").or(env_key.as_deref()) {
-        Some(k) => vec![parse_key(k)?],
-        None => vec![],
-    };
-    let mut file = read(exe)?;
-    if let Some(p) = opt(args, "--patch") {
-        file = patch::apply(&file, &read(p)?, &keys).map_err(|e| e.to_string())?;
-    }
-    let sha: String = Sha256::digest(&file)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let (file, keys) = read_exe(exe, opt(args, "--patch"), args)?;
+    let sha = sha256_hex(&file);
     let img = xex::load(&file, &keys).map_err(|e| e.to_string())?;
 
     let hooks_path = match opt(args, "--hooks") {
