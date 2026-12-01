@@ -369,6 +369,31 @@ struct Scaled {
     stamp: u64,
 }
 
+/// Whether `outer` holds every pixel of `inner`.
+fn rect_contains(outer: resolve::Rect, inner: resolve::Rect) -> bool {
+    outer.x0 <= inner.x0 && outer.y0 <= inner.y0 && inner.x1 <= outer.x1 && inner.y1 <= outer.y1
+}
+
+/// The rectangle `a` and `b` make together, when they make one: one holds
+/// the other, or they share both edges across and touch or overlap along.
+fn rect_union(a: resolve::Rect, b: resolve::Rect) -> Option<resolve::Rect> {
+    use resolve::Rect;
+    if rect_contains(a, b) {
+        return Some(a);
+    }
+    if rect_contains(b, a) {
+        return Some(b);
+    }
+    let rows = (a.x0, a.x1) == (b.x0, b.x1) && a.y0 <= b.y1 && b.y0 <= a.y1;
+    let columns = (a.y0, a.y1) == (b.y0, b.y1) && a.x0 <= b.x1 && b.x0 <= a.x1;
+    (rows || columns).then(|| Rect {
+        x0: a.x0.min(b.x0),
+        y0: a.y0.min(b.y0),
+        x1: a.x1.max(b.x1),
+        y1: a.y1.max(b.y1),
+    })
+}
+
 /// Bytes of [`Scaled`] copies kept, over every kept resolve.
 const SCALED_LIMIT: u64 = 512 << 20;
 
@@ -2494,6 +2519,9 @@ pub struct Drawer {
     limit_drops: [u64; 2],
     /// Memo entries [`Drawer::forget_dropped_kept`] dropped so far.
     kept_forgotten: u64,
+    /// The scaled copies over the front buffer at the last swap that had a
+    /// kept resolve but no whole-frame copy, for the run log.
+    sharp_miss: String,
     /// Swaps under [`Drawer::sharp_front`] at a scale above 1: from a
     /// scaled copy, and at guest size because no kept resolve held the
     /// front buffer, because the CPU wrote it since, or because no scaled
@@ -4060,6 +4088,7 @@ impl Drawer {
             scaled_buffers: 0,
             limit_drops: [0; 2],
             kept_forgotten: 0,
+            sharp_miss: String::new(),
             sharp_frames: [0; 4],
             decode_in_batch: std::env::var("XENON_DECODE_IN_BATCH").as_deref() != Ok("0"),
             late: None,
@@ -4680,7 +4709,11 @@ impl Drawer {
             copies.len(),
             self.scaled_buffers,
             self.kept_forgotten,
-        )
+        ) + &if self.sharp_miss.is_empty() {
+            String::new()
+        } else {
+            format!(" (last without one: {})", self.sharp_miss)
+        }
     }
 
     /// What wgpu itself holds: live objects (a count that keeps rising is a
@@ -9873,14 +9906,20 @@ impl Drawer {
         // A scaled copy under this resolve is stale; its buffer may serve
         // the new one. One of another rectangle of the same destination
         // surface (a band of a tiled frame) holds other texels and stays.
+        // One that holds this rectangle among others of the surface (bands
+        // joined by resolve_scaled) stays too: the resolve rewrites its part
+        // in place, so a surface drawn in bands keeps one copy and no buffer
+        // is made for a band each frame.
         let spares = &mut self.spare_scaled;
         m.scaled.retain(|c| {
-            let other_texels = (c.lo, c.pitch, c.bytes) == (lo, pitch, dest_bytes)
+            let same = (c.lo, c.pitch, c.bytes) == (lo, pitch, dest_bytes);
+            let other_texels = same
                 && (c.rect.y1 <= rect.y0
                     || rect.y1 <= c.rect.y0
                     || c.rect.x1 <= rect.x0
                     || rect.x1 <= c.rect.x0);
-            let apart = other_texels || c.hi <= lo || hi <= c.lo;
+            let holds = same && s > 1 && rect_contains(c.rect, rect) && c.rect != rect;
+            let apart = other_texels || holds || c.hi <= lo || hi <= c.lo;
             if !apart {
                 spares.put(c.buf.size(), c.buf.size(), c.buf.clone());
             }
@@ -9998,12 +10037,33 @@ impl Drawer {
         bands
     }
 
+    /// A buffer of at least `size` bytes for a [`Scaled`] copy: a spare of
+    /// up to twice that (a joined copy's buffer serves its bands), else a
+    /// new one. Copyable, so a joined copy can grow.
+    fn scaled_buffer(&mut self, size: u64) -> wgpu::Buffer {
+        let fit =
+            (self.spare_scaled.items.iter()).rposition(|(k, _, _)| (size..=2 * size).contains(k));
+        if let Some((_, b, buf)) = fit.and_then(|n| self.spare_scaled.items.remove(n)) {
+            self.spare_scaled.bytes -= b;
+            return buf;
+        }
+        self.scaled_buffers += 1;
+        self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("scaled resolve"),
+            size,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    }
+
     /// The [`Scaled`] copy of the resolve [`Self::resolve_gpu`] just
     /// recorded with `params` from `tex` by `resolve_pipelines` entry
     /// `entry`: the same shader over the host pixels, one per guest pixel,
-    /// into a buffer of its own (a spare one of the size if kept) of
-    /// `dest_bytes` per texel. Kept in mirror `i`, the oldest copies
-    /// dropped past [`SCALED_LIMIT`].
+    /// into a buffer (a spare one if kept) of `dest_bytes` per texel, or
+    /// into the copy of the surface's other bands. Kept in mirror `i`, the
+    /// oldest copies dropped past [`SCALED_LIMIT`].
     fn resolve_scaled(
         &mut self,
         mut params: [u32; RESOLVE_PARAMS],
@@ -10034,15 +10094,39 @@ impl Drawer {
         params[10] = 0;
         params[11] = 1;
         let offset = self.stage_uniform(&params)?;
-        let buf = self.spare_scaled.take(&size).unwrap_or_else(|| {
-            self.scaled_buffers += 1;
-            self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("scaled resolve"),
-                size,
-                usage: wgpu::BufferUsages::STORAGE,
-                mapped_at_creation: false,
+        // A copy of the same surface holding this rectangle, or beside it
+        // making one rectangle with it (bands of one frame): the resolve
+        // writes into that copy, so a surface drawn in bands ends in one
+        // copy from (0, 0), the form a swap shows (sharp_front), and the
+        // next frame's bands rewrite it in place.
+        let joined = (self.mirrors[i].scaled.iter())
+            .position(|c| {
+                (c.lo, c.pitch, c.bytes) == (lo, pitch, dest_bytes)
+                    && rect_union(c.rect, rect).is_some()
             })
-        });
+            .and_then(|j| {
+                let c = &self.mirrors[i].scaled[j];
+                let u = rect_union(c.rect, rect)?;
+                let need =
+                    xenon_texture::tile::tiled_extent_2d(s * u.x1, s * u.y1, s * pitch, dest_bytes)
+                        .ok()?;
+                let need = u64::from(need);
+                (need <= self.max_storage).then(|| (j, u, need, c.buf.clone()))
+            });
+        let buf = match &joined {
+            Some((_, _, need, old)) if old.size() >= *need => old.clone(),
+            Some((_, _, need, old)) => {
+                // Grown: the rows so far are a prefix of the tiled layout
+                // at the same pitch, so they copy over as they are.
+                let buf = self.scaled_buffer(*need);
+                self.end_pass(PassEnd::Copy);
+                let batch = Batch::of(&mut self.batch, &self.device);
+                batch.enc.copy_buffer_to_buffer(old, 0, &buf, 0, old.size());
+                self.spare_scaled.put(old.size(), old.size(), old.clone());
+                buf
+            }
+            None => self.scaled_buffer(size),
+        };
         let arena = self.arena.as_ref().expect("staged");
         let layout = &self.resolve_layouts[entry].0;
         let bg = resolve_group(&self.device, layout, tex, entry, &buf, arena);
@@ -10056,15 +10140,22 @@ impl Drawer {
         // this one now writes it, so their decodes must go after it too.
         self.resolve_pending = true;
         self.scaled_clock += 1;
-        self.mirrors[i].scaled.push(Scaled {
-            lo,
-            hi,
-            rect,
-            pitch,
-            bytes: dest_bytes,
-            buf,
-            stamp: self.scaled_clock,
-        });
+        let stamp = self.scaled_clock;
+        match joined {
+            Some((j, u, _, _)) => {
+                let c = &mut self.mirrors[i].scaled[j];
+                (c.rect, c.hi, c.buf, c.stamp) = (u, c.hi.max(hi), buf, stamp);
+            }
+            None => self.mirrors[i].scaled.push(Scaled {
+                lo,
+                hi,
+                rect,
+                pitch,
+                bytes: dest_bytes,
+                buf,
+                stamp,
+            }),
+        }
         loop {
             let all = self.mirrors.iter().flat_map(|m| &m.scaled);
             let total: u64 = all.clone().map(|c| c.buf.size()).sum();
@@ -10142,6 +10233,34 @@ impl Drawer {
                 _ => 3,
             };
             self.sharp_frames[why] += 1;
+            if let (3, Some(i)) = (why, kept) {
+                // What the kept resolve held instead, for the run log: the
+                // copies over the front buffer by their start past it.
+                let copies: Vec<String> = (self.mirrors[i].scaled.iter())
+                    .filter(|c| c.lo < hi && lo < c.hi)
+                    .map(|c| {
+                        let r = c.rect;
+                        format!(
+                            "{:+} rows {}..{} cols {}..{} pitch {} bytes {}",
+                            c.lo as i64 - lo as i64,
+                            r.y0,
+                            r.y1,
+                            r.x0,
+                            r.x1,
+                            c.pitch,
+                            c.bytes
+                        )
+                    })
+                    .collect();
+                self.sharp_miss = format!(
+                    "{width}x{height} pitch {pitch}: {}",
+                    if copies.is_empty() {
+                        "no copy".to_string()
+                    } else {
+                        copies.join("; ")
+                    }
+                );
+            }
         }
         if let (true, Some(i)) = (late, kept) {
             // The GPU decodes the frame (byte order, tiling, swizzle) into
@@ -10909,6 +11028,28 @@ fn host_texture_format(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bands_of_one_surface_join_into_one_rectangle() {
+        let r = |x0, y0, x1, y1| resolve::Rect { x0, y0, x1, y1 };
+        let (top, bottom) = (r(0, 0, 1280, 368), r(0, 368, 1280, 720));
+        assert_eq!(rect_union(top, bottom), Some(r(0, 0, 1280, 720)));
+        assert_eq!(rect_union(bottom, top), Some(r(0, 0, 1280, 720)));
+        // Side by side, and one inside the other.
+        assert_eq!(
+            rect_union(r(0, 0, 640, 720), r(640, 0, 1280, 720)),
+            Some(r(0, 0, 1280, 720))
+        );
+        assert_eq!(
+            rect_union(r(0, 0, 1280, 720), top),
+            Some(r(0, 0, 1280, 720))
+        );
+        // A gap, or edges that do not line up, make no rectangle.
+        assert_eq!(rect_union(r(0, 0, 1280, 300), bottom), None);
+        assert_eq!(rect_union(r(0, 0, 1000, 368), bottom), None);
+        assert!(rect_contains(r(0, 0, 1280, 720), bottom));
+        assert!(!rect_contains(bottom, top));
+    }
 
     /// A manifest key fits only the translations a draw would build it
     /// from: a translator change to any field it takes from them makes it
