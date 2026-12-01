@@ -12,8 +12,8 @@
 //! every range is bounds-checked.
 
 use crate::xex::{
-    aes_cbc_decrypt, aes_ecb_decrypt, be16, be32, block_chain, decode_image, err, key, slice,
-    Compression, Error, Format, Header, Result, Security, DEVKIT_KEY,
+    aes_cbc_decrypt, aes_ecb_decrypt, be16, be32, block_chain, candidate_keys, decode_image, err,
+    key, slice, Compression, Error, Format, Header, Result, Security,
 };
 
 const MODULE_PATCH: u32 = 0x10 | 0x20 | 0x40;
@@ -118,7 +118,7 @@ pub fn apply(base: &[u8], patch: &[u8], keys: &[[u8; 16]]) -> Result<Vec<u8>> {
 
     // The patch names the base's image key; that also tells us the console key.
     let mut matched = None;
-    for k in keys.iter().chain([&DEVKIT_KEY]) {
+    for k in candidate_keys(keys) {
         let base_key = aes_ecb_decrypt(k, &bsec.aes_key);
         let new_key = aes_ecb_decrypt(k, &nsec.aes_key);
         if aes_ecb_decrypt(&new_key, &image_key_source) == base_key {
@@ -220,7 +220,7 @@ mod tests {
         new.extend([0xEE; 0x100]); // image grows
 
         for packing in [Packing::Basic, Packing::Lzx] {
-            for key in [Some(KEY), None] {
+            for key in [Some(KEY), None, Some(crate::xex::RETAIL_KEY)] {
                 let base = spec.build(&old, packing, key);
                 let patch = spec.build_patch(&base, &old, &new, key);
                 let out =

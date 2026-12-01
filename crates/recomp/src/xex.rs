@@ -10,9 +10,9 @@
 //! (MIT, see CREDITS.md), rewritten in Rust with every read bounds-checked.
 //!
 //! Keys: an encrypted file's image key is itself encrypted with a console
-//! key, which is not in this repository. The caller passes candidate keys
-//! (the player supplies the retail key); the all-zero development key is
-//! always tried last. The right key is the one that yields a valid image.
+//! key. The caller may pass candidate keys; the built-in retail key, then the
+//! all-zero development key, are always tried after them ([`candidate_keys`]).
+//! The right key is the one that yields a valid image.
 
 use sha1::{Digest, Sha1};
 use std::fmt;
@@ -35,8 +35,18 @@ pub(crate) fn err<T>(msg: impl Into<String>) -> Result<T> {
 }
 
 pub const MAGIC: &[u8; 4] = b"XEX2";
-/// The development console key. Retail keys come from the player.
+/// The development console key.
 pub const DEVKIT_KEY: [u8; 16] = [0; 16];
+/// The retail console key, shared by every retail title; the value XenonRecomp
+/// (`XenonUtils/xex.h`, MIT) and Xenia publish. The owner chose to ship it.
+pub const RETAIL_KEY: [u8; 16] = [
+    0x20, 0xb1, 0x85, 0xa5, 0x9d, 0x28, 0xfd, 0xc3, 0x40, 0x58, 0x3f, 0xbb, 0x08, 0x96, 0xbf, 0x91,
+];
+
+/// The caller's keys first, then the built-in retail and development keys.
+pub(crate) fn candidate_keys(keys: &[[u8; 16]]) -> impl Iterator<Item = &[u8; 16]> {
+    keys.iter().chain([&RETAIL_KEY, &DEVKIT_KEY])
+}
 
 pub mod key {
     pub const FILE_FORMAT_INFO: u32 = 0x0000_03FF;
@@ -427,7 +437,7 @@ pub fn load(file: &[u8], keys: &[[u8; 16]]) -> Result<Image> {
         return map(file, &h, &sec, decode_image(file, &h, &sec, &fmt, None)?);
     }
     let mut last = Error("no key".into());
-    for k in keys.iter().chain([&DEVKIT_KEY]) {
+    for k in candidate_keys(keys) {
         let session = aes_ecb_decrypt(k, &sec.aes_key);
         match decode_image(file, &h, &sec, &fmt, Some(&session)) {
             Ok(img) if img.starts_with(b"MZ") => return map(file, &h, &sec, img),
@@ -590,7 +600,8 @@ mod tests {
         let spec = XexSpec::sample();
         let plain = spec.image();
         for packing in [Packing::None, Packing::Basic, Packing::Lzx] {
-            for key in [None, Some(KEY), Some(DEVKIT_KEY)] {
+            // RETAIL_KEY and DEVKIT_KEY are not passed in: they are built in.
+            for key in [None, Some(KEY), Some(DEVKIT_KEY), Some(RETAIL_KEY)] {
                 let file = spec.build(&plain, packing, key);
                 let img =
                     load(&file, &[KEY]).unwrap_or_else(|e| panic!("{packing:?} {key:?}: {e}"));

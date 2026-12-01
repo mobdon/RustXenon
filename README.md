@@ -241,6 +241,7 @@ depend on that.
 ```sh
 xenon-recomp unpack <your disc image> <game folder>
 xenon-recomp unpack <your title update package> <update folder>
+xenon-recomp patch <game folder>/default.xex <update folder>/default.xexp <executable>
 xenon-recomp build <executable> --out <build folder> [--mem-gb 16]
 cd <build folder> && cargo build
 # or, for the double-click player (no console window):
@@ -250,7 +251,9 @@ cd <build folder> && cargo build --features game/player
 `unpack` reads the console's disc file system (at any of the disc
 generations' partition offsets) or a content package (the read-only
 layout, with its interleaved hash tables), refusing unsafe names.
-`build` writes a local Cargo workspace:
+`patch` applies the title update and writes a plain executable (encrypted
+retail files decrypt with the built-in retail key). `build` writes a local
+Cargo workspace:
 
 - one crate per fixed guest address range (`--range`, default 256 KB of
   code), so ranges compile in parallel and a change rebuilds one crate;
