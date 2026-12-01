@@ -288,6 +288,94 @@ fn texture_fetch_variants() {
     );
 }
 
+/// A 3D-or-stacked fetch declares its slot as a 2D array (binding 2n) and a
+/// 3D texture (TEXTURE_3D_BINDING + n) and samples the one the fetch
+/// constant's dimension names: the 3D texture at (x, y, z), else the
+/// slices `xe_stacked_layers` picks at depth z, blended by the volume
+/// magnification filter (the fetch constant's bit 0 of dword 4 unless the
+/// instruction sets it).
+#[test]
+fn volume_texture_fetch_forms() {
+    let mut tf = TextureFetch::fetch_2d(1, 0, 4);
+    tf.dim = TextureDim::D3OrStacked;
+    tf.src_swizzle = 0b10_01_00; // x, y, z
+    let words = assemble(&[exec(0, 2, true)], &[tfetch(tf), alu(export(0, r(1)))]);
+    let t = ok(&words, Pixel);
+    assert_eq!(t.info.textures_used, 1 << 4);
+    assert_eq!(t.info.textures_3d_or_stacked, 1 << 4);
+    assert_eq!(xenon_shader::TEXTURE_3D_BINDING, 64);
+    has(&t, "@group(1) @binding(8) var tex4: texture_2d_array<f32>;");
+    has(&t, "@group(1) @binding(9) var samp4: sampler;");
+    has(&t, "@group(1) @binding(68) var tex3d4: texture_3d<f32>;");
+    // Slot 4's dwords 2, 4 and 5 are fetch dwords 26, 28 and 29.
+    has(
+        &t,
+        "let size = xe_tfetch_size_3d(xe_fetch(6u)[2u], xe_fetch(7u)[1u]);",
+    );
+    has(&t, "let uvw = r[0].xyz;");
+    has(&t, "if (xe_tfetch_is_3d(xe_fetch(7u)[1u])) {");
+    has(&t, "tv = textureSampleBias(tex3d4, samp4, uvw, lod);");
+    has(
+        &t,
+        "let layers = xe_stacked_layers(uvw.z, size.z, extractBits(xe_fetch(7u)[0u], 0u, 1u) == 1u);",
+    );
+    has(
+        &t,
+        "tv = mix(textureSampleBias(tex4, samp4, uvw.xy, i32(layers.x), lod), textureSampleBias(tex4, samp4, uvw.xy, i32(layers.y), lod), layers.z);",
+    );
+    has(
+        &t,
+        "let v = xe_tfetch_sign_bias(tv, xe_fetch(6u)[0u], xe_fetch(6u)[3u]);",
+    );
+
+    // Vertex stage: explicit LOD; texel coordinates and offsets over the
+    // guest size; the instruction's linear volume filter.
+    tf.unnormalized = true;
+    tf.offset = [1, -2, 3];
+    tf.vol_mag_filter = 1;
+    let words = assemble(&[exec(0, 2, true)], &[tfetch(tf), alu(export(62, r(1)))]);
+    let t = ok(&words, Vertex);
+    has(
+        &t,
+        "let uvw = (r[0].xyz) / size + vec3<f32>(0.5f, -1.0f, 1.5f) / size;",
+    );
+    has(&t, "tv = textureSampleLevel(tex3d4, samp4, uvw, lod);");
+    has(&t, "let layers = xe_stacked_layers(uvw.z, size.z, true);");
+    has(
+        &t,
+        "textureSampleLevel(tex4, samp4, uvw.xy, i32(layers.y), lod)",
+    );
+
+    // Register gradients: all three for the 3D texture, two per slice, in
+    // texels divided by the guest size.
+    tf.use_register_gradients = true;
+    tf.vol_mag_filter = 0;
+    let words = assemble(&[exec(0, 2, true)], &[tfetch(tf), alu(export(0, r(1)))]);
+    let t = ok(&words, Pixel);
+    has(
+        &t,
+        "tv = textureSampleGrad(tex3d4, samp4, uvw, tf_grad_h * exp2(lod) / size, tf_grad_v * exp2(lod) / size);",
+    );
+    has(&t, "let layers = xe_stacked_layers(uvw.z, size.z, false);");
+    has(
+        &t,
+        "textureSampleGrad(tex4, samp4, uvw.xy, i32(layers.x), tf_grad_h.xy * exp2(lod) / size.xy, tf_grad_v.xy * exp2(lod) / size.xy)",
+    );
+
+    // A 2D fetch leaves the volume helpers out.
+    let words = assemble(
+        &[exec(0, 2, true)],
+        &[
+            tfetch(TextureFetch::fetch_2d(1, 0, 4)),
+            alu(export(0, r(1))),
+        ],
+    );
+    let t = ok(&words, Pixel);
+    assert_eq!(t.info.textures_3d_or_stacked, 0);
+    assert!(!t.wgsl.contains("xe_stacked_layers"), "{}", t.wgsl);
+    has(&t, "@group(1) @binding(8) var tex4: texture_2d<f32>;");
+}
+
 /// A texture instruction of `op` reading `src` with `swizzle`, writing
 /// `dest` (for the ones with a result).
 fn tex_op(op: TextureOp, dest: u32, src: u32, swizzle: u32) -> TextureFetch {
@@ -952,12 +1040,24 @@ fn unsupported_features_are_errors() {
         Vertex,
     );
     assert!(m.contains("memory export"), "{m}");
-    // Cube and 3D fetches and the texture ops still unsupported.
-    for dim in [TextureDim::D1, TextureDim::D3OrStacked, TextureDim::Cube] {
+    // 1D and cube fetches and the texture ops still unsupported.
+    for dim in [TextureDim::D1, TextureDim::Cube] {
         let mut tf = TextureFetch::fetch_2d(0, 0, 0);
         tf.dim = dim;
         unsupported(assemble(&[exec(0, 1, true)], &[tfetch(tf)]), Pixel);
     }
+    // One slot fetched as 2D and as 3D or stacked would need two textures
+    // at one binding.
+    let mut volume = TextureFetch::fetch_2d(1, 0, 0);
+    volume.dim = TextureDim::D3OrStacked;
+    let m = unsupported(
+        assemble(
+            &[exec(0, 2, true)],
+            &[tfetch(TextureFetch::fetch_2d(0, 0, 0)), tfetch(volume)],
+        ),
+        Pixel,
+    );
+    assert!(m.contains("slot 0"), "{m}");
     for op in [
         TextureOp::GetBorderColorFrac,
         TextureOp::GetComputedLod,
