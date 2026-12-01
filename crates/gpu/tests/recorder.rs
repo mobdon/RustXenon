@@ -803,6 +803,41 @@ fn wait_reg_mem_display_names_the_condition() {
     );
 }
 
+/// The compare a wait shows is the one `matches` applies, for each
+/// function the packet's 3-bit field holds: the two tables cannot drift.
+#[test]
+fn wait_reg_mem_display_compare_agrees_with_matches() {
+    const REFERENCE: u32 = 5;
+    for function in 0..=7 {
+        let w = WaitRegMem {
+            function,
+            memory: false,
+            poll_addr: COHER_STATUS_HOST,
+            endian: Endian::None,
+            reference: REFERENCE,
+            mask: !0,
+            wait: 0,
+        };
+        let text = w.to_string();
+        // "register 0x.... & 0x........ <compare> 0x........"
+        let compare = text.split_whitespace().rev().nth(1).unwrap();
+        for v in [REFERENCE - 1, REFERENCE, REFERENCE + 1] {
+            let want = match compare {
+                "never" => false,
+                "<" => v < REFERENCE,
+                "<=" => v <= REFERENCE,
+                "==" => v == REFERENCE,
+                "!=" => v != REFERENCE,
+                ">=" => v >= REFERENCE,
+                ">" => v > REFERENCE,
+                "always" => true,
+                other => panic!("{text}: unknown compare {other}"),
+            };
+            assert_eq!(w.matches(v), want, "{text} for {v}");
+        }
+    }
+}
+
 /// Warning texts leave out addresses and sizes: two packets with the same
 /// problem at other addresses read the same, so a log keyed on the text
 /// shows the problem once.
