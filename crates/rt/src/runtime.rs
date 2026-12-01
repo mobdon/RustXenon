@@ -332,7 +332,7 @@ impl Runtime {
     /// kind of trap it is.
     #[cold]
     pub fn trap(&self, _ctx: &mut Context, pc: u32) -> ! {
-        let word = crate::guard::readable(pc, 4).then(|| self.mem.read_u32(pc));
+        let word = self.mem.readable(pc, 4).then(|| self.mem.read_u32(pc));
         panic!(
             "guest trap at {pc:#010x} ({})",
             word.map_or("trap", trap_kind)

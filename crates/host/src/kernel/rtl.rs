@@ -846,12 +846,12 @@ const CPP_EXCEPTION: u32 = 0xE06D_7363;
 /// first catchable type's descriptor. Every pointer is the title's data, so
 /// each read is checked first.
 fn thrown_type(rt: &Runtime, throw_info: u32) -> String {
-    let read = |a: u32| xenon_rt::guard::readable(a, 4).then(|| rt.mem.read_u32(a));
+    let read = |a: u32| rt.mem.readable(a, 4).then(|| rt.mem.read_u32(a));
     let name = read(throw_info.wrapping_add(0xC)) // the catchable type array
         .and_then(|types| read(types.wrapping_add(4))) // its first catchable type
         .and_then(|first| read(first.wrapping_add(4))) // that type's descriptor
         .map(|d| d.wrapping_add(8))
-        .filter(|&n| xenon_rt::guard::readable(n, 64))
+        .filter(|&n| rt.mem.readable(n, 64))
         .map(|n| cstr(rt, n));
     name.filter(|n| n.starts_with(".?A"))
         .unwrap_or_else(|| "an unknown type".into())
