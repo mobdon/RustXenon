@@ -2532,3 +2532,50 @@ fn usage_line_names_a_held_heap_instead_of_waiting() {
         "{line}"
     );
 }
+
+/// A spin lock taken again on the control region that holds it (a DPC run
+/// at insert time on its inserter's) stops with a message instead of
+/// spinning for ever; a try on it just fails.
+#[test]
+fn spin_lock_taken_again_by_its_holder_stops() {
+    let e = env();
+    let rt = e.rt.clone();
+    let lock = 0x5_0300u32;
+    let mut c = ctx(0x5_8000);
+    c.r[13] = 0x5_0400;
+    rt.mem.write_u32(lock, 0);
+    call(&rt, &mut c, objects::kf_acquire_spin_lock, &[lock as u64]);
+    let tried = call(
+        &rt,
+        &mut c,
+        objects::ke_try_to_acquire_spin_lock_at_raised_irql,
+        &[lock as u64],
+    );
+    assert_eq!(tried, 0, "a try on a held lock fails without stopping");
+    // On a thread of its own, so the test fails instead of hanging if the
+    // second acquire spins.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut again = c.clone();
+    let rt2 = rt.clone();
+    std::thread::spawn(move || {
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            call(
+                &rt2,
+                &mut again,
+                objects::kf_acquire_spin_lock,
+                &[lock as u64],
+            )
+        }));
+        let _ = tx.send(r.err().and_then(|p| p.downcast::<String>().ok()));
+    });
+    let stopped = rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the second acquire spun instead of stopping")
+        .expect("the second acquire returned instead of stopping");
+    assert!(
+        stopped.contains("spin lock 0x00050300 taken again"),
+        "{stopped}"
+    );
+    call(&rt, &mut c, objects::kf_release_spin_lock, &[lock as u64]);
+    assert_eq!(rt.mem.read_u32(lock), 0);
+}
