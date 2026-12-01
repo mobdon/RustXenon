@@ -9,6 +9,7 @@ use super::video::GPU_REGS;
 use super::*;
 use std::sync::mpsc::{Receiver, SyncSender};
 use std::sync::Arc;
+use xenon_gpu::pm4::{Opcode, PM4_EVENT_WRITE_ZPD};
 use xenon_gpu::{Command, Endian, EventKind, GuestRead, Recorder, WaitRegMem};
 
 pub const CP_RB_RPTR: u32 = 0x01C4;
@@ -241,6 +242,10 @@ pub struct Gpu {
     draw: Option<Draw>,
     /// The newest frame the drawer produced.
     pub last_frame: Arc<Mutex<Option<Arc<xenon_draw::Frame>>>>,
+    /// Bit n: a note about type-3 opcode n was made (see
+    /// [`Gpu::note_opcode`]), so a packet the host skips in every frame
+    /// costs one log line, not a format and a lock per packet.
+    noted: u128,
 }
 
 enum Draw {
@@ -623,12 +628,17 @@ impl Gpu {
         wptr: u32,
         idle: &mut dyn FnMut(&mut Gpu),
     ) -> u32 {
-        let r = self
-            .rec
-            .record_ring(&Physical(rt), ring, words, rptr, wptr)
-            .unwrap_or(wptr);
+        let r = match self.rec.record_ring(&Physical(rt), ring, words, rptr, wptr) {
+            Ok(r) => r,
+            Err(e) => {
+                capture::note("gpu", &format!("ring span skipped: {e}"));
+                wptr
+            }
+        };
         let cmds = self.take_commands();
-        self.rec.warnings.clear();
+        for w in self.rec.warnings.drain(..) {
+            capture::note("gpu", &format!("PM4 stream: {w}"));
+        }
         if capture::BUNDLE.load(std::sync::atomic::Ordering::Relaxed) {
             for c in &cmds {
                 if let Command::LoadShader { stage, .. } = c {
@@ -725,6 +735,14 @@ impl Gpu {
                         rt.mem.write_u16(gpu_to_cpu(a) + 2 * k as u32, v);
                     }
                 }
+                // shortcut: occlusion queries are only noted; if a title
+                // waits on one or culls by it, answer as Xenia's
+                // EVENT_WRITE_ZPD does, with RB_SAMPLE_COUNT_ADDR taken when
+                // the packet is recorded (`rec.regs` here is the span's end).
+                (EventKind::ZPassDone, _) => self.note_opcode(PM4_EVENT_WRITE_ZPD, || {
+                    "occlusion query (EVENT_WRITE_ZPD) not answered: no sample count is written"
+                        .into()
+                }),
                 _ => {}
             },
             Command::CondWrite {
@@ -753,7 +771,19 @@ impl Gpu {
                 STATE.store(1, Ordering::Relaxed);
             }
             Command::Interrupt { cpu_mask } => self.interrupts.push(*cpu_mask),
+            Command::Unknown { opcode, .. } => self.note_opcode(*opcode, || {
+                format!("PM4 {} packet not handled; skipped", Opcode(*opcode))
+            }),
             _ => {}
+        }
+    }
+
+    /// Notes `why()` the first time it is asked for `opcode`.
+    fn note_opcode(&mut self, opcode: u32, why: impl FnOnce() -> String) {
+        let bit = 1u128 << (opcode % u128::BITS);
+        if self.noted & bit == 0 {
+            self.noted |= bit;
+            capture::note("gpu", &why());
         }
     }
 }
@@ -1394,6 +1424,80 @@ mod tests {
         g.rec.record_words(&mem, &words);
         assert!(swapped(&g.take_commands()));
         assert_eq!(g.rec.commands.capacity(), 0);
+    }
+
+    /// Physical address of the rings the tests below run.
+    const TEST_RING: u32 = 0x1000;
+    /// Dwords in those rings.
+    const TEST_RING_WORDS: u32 = 64;
+
+    /// Guest memory over the first physical megabyte with `words` at
+    /// [`TEST_RING`].
+    fn runtime_with_ring(words: &[u32]) -> Runtime {
+        let rt = Runtime::new(xenon_rt::GuestMemory::new(
+            PHYSICAL_VIEW.0 as usize + (1 << 20),
+        ));
+        for (i, w) in words.iter().enumerate() {
+            rt.mem.write_u32(gpu_to_cpu(TEST_RING) + 4 * i as u32, *w);
+        }
+        rt
+    }
+
+    /// Whether the log's newest lines hold `text`.
+    fn logged(text: &str) -> bool {
+        crate::tail().iter().any(|l| l.contains(text))
+    }
+
+    /// Packets the host skips, recorder warnings and a ring it cannot read
+    /// each leave a line in the log without a drawer.
+    #[test]
+    fn skipped_packets_and_stream_problems_are_logged() {
+        use xenon_gpu::pm4::{build::type3, PM4_SET_CONSTANT, PM4_SET_STATE};
+        let words = [
+            type3(PM4_SET_STATE, &[0]),
+            type3(PM4_EVENT_WRITE_ZPD, &[0x15]),
+            type3(PM4_SET_STATE, &[1]),
+            // Constant type 9 is none of 0..=4.
+            type3(PM4_SET_CONSTANT, &[0x0009_0000, 1]),
+        ]
+        .concat();
+        let rt = runtime_with_ring(&words);
+        let mut g = Gpu::default();
+        let end = words.len() as u32;
+        let r = g.run_ring(&rt, TEST_RING, TEST_RING_WORDS, 0, end, &mut |_| {});
+        assert_eq!(r, end);
+        assert!(g.rec.warnings.is_empty());
+        assert_eq!(
+            g.noted,
+            1 << PM4_SET_STATE | 1 << PM4_EVENT_WRITE_ZPD,
+            "{:#x}",
+            g.noted
+        );
+        // Noted once: the text is not even made again.
+        let mut asked = 0;
+        g.note_opcode(PM4_SET_STATE, || {
+            asked += 1;
+            String::new()
+        });
+        assert_eq!(asked, 0);
+        for line in [
+            "[gpu] PM4 SET_STATE packet not handled; skipped",
+            "[gpu] occlusion query (EVENT_WRITE_ZPD) not answered",
+            "[gpu] PM4 stream: constant load of unknown constant type 9; skipped",
+        ] {
+            assert!(logged(line), "{line}: {:?}", crate::tail());
+        }
+        // A read pointer past the ring: the span is skipped, and said so.
+        let past = TEST_RING_WORDS + 6;
+        assert_eq!(
+            g.run_ring(&rt, TEST_RING, TEST_RING_WORDS, past, 2, &mut |_| {}),
+            2
+        );
+        assert!(
+            logged("[gpu] ring span skipped: ring pointers read=70 write=2"),
+            "{:?}",
+            crate::tail()
+        );
     }
 
     /// Numbers, decimal or hex, are masked; names with digits are not.
