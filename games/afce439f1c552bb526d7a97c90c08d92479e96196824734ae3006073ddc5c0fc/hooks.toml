@@ -8,3 +8,10 @@ setjmp = 0x82fbaf40
 # The C library's longjmp: built as the runtime's unwind back to the frame
 # of the setjmp call.
 longjmp = 0x82d07a00
+# A physics library's assert and error report (object, type, id, message,
+# source file, line); the release build formats it and drops the text, and
+# a debug break often follows. Logged as [game error].
+error_report = 0x82b505b8
+# The script machine's runtime error (state, printf-style message, ...),
+# before it unwinds. Logged as [script error].
+script_error = 0x82aea0e0

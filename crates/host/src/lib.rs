@@ -11,6 +11,7 @@
 pub mod cheats;
 pub mod cpu_profile;
 pub mod frame_wait;
+mod game_errors;
 pub mod heap;
 mod hook_roles;
 pub mod kernel;
@@ -892,6 +893,7 @@ pub fn run(sha256: &str, regs: &[fn(&mut Runtime)]) -> ExitCode {
     vehicle::install(&mut rt, sha256);
     cheats::install(&mut rt, sha256, &home, net);
     frame_wait::install(&mut rt, sha256);
+    game_errors::install(&mut rt, sha256);
     let rt = rt.share();
     set_runtime(rt.clone());
     log(&format!("call table: {} MB", rt.table_bytes() >> 20));
