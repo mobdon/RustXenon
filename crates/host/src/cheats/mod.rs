@@ -38,7 +38,7 @@ use layout::Shape;
 use menu::{Action, Menu, Row, Tab, Toggle};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock, TryLockError};
 use xenon_input::Pad;
 use xenon_rt::{Context, GuestFn, Runtime};
 
@@ -515,6 +515,22 @@ fn impacts() -> std::sync::MutexGuard<'static, Vec<[f32; 3]>> {
     IMPACTS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// `m` unless another thread holds it. A script error raised by a native
+/// the menu called unwinds through the tick (a guest longjmp, see
+/// `xenon_rt::jump`) and poisons [`STATE`]; the menu's state is host data
+/// and stays usable, so the menu goes on instead of dying silently.
+fn try_unpoisoned<T>(m: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
+    match m.try_lock() {
+        Ok(g) => Some(g),
+        Err(TryLockError::WouldBlock) => None,
+        Err(TryLockError::Poisoned(p)) => {
+            log("a script error unwound through the menu's tick");
+            m.clear_poison();
+            Some(p.into_inner())
+        }
+    }
+}
+
 /// A line in the game's log, under the mod's name.
 fn log(text: &str) {
     crate::log(&format!("cheat menu: {text}"));
@@ -570,7 +586,7 @@ fn wanted(dir: &Path, net: NetMode) -> Wanted {
 /// frame check runs once a frame.
 fn wait(rt: &Runtime, c: &mut Context) {
     // Never block a script: a busy menu skips this call.
-    if let Ok(mut s) = STATE.try_lock() {
+    if let Some(mut s) = try_unpoisoned(&STATE) {
         let due = s.as_mut().and_then(|s| Some((s.new_frame(rt, c)?, s)));
         if let Some((now, s)) = due {
             let buttons = crate::kernel::input::held_buttons();
@@ -1605,6 +1621,23 @@ mod tests {
     /// The stand-ins' world; a failed test leaves it usable for the next.
     fn world_lock() -> std::sync::MutexGuard<'static, Option<World>> {
         WORLD.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A guest longjmp through a tick poisons the menu's lock; the next
+    /// tick still gets it, and the one after finds it clean. A lock held
+    /// elsewhere is skipped.
+    #[test]
+    fn a_longjmp_through_the_tick_leaves_the_menu_usable() {
+        let m = Mutex::new(1);
+        let unwound = std::panic::catch_unwind(|| {
+            let _held = m.lock().unwrap();
+            std::panic::resume_unwind(Box::new("a guest longjmp"));
+        });
+        assert!(unwound.is_err() && m.is_poisoned());
+        assert_eq!(try_unpoisoned(&m).as_deref(), Some(&1));
+        assert!(!m.is_poisoned());
+        let _held = m.lock().unwrap();
+        assert!(try_unpoisoned(&m).is_none());
     }
 
     fn fake<const I: usize>(rt: &Runtime, c: &mut Context) {

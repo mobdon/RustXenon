@@ -31,6 +31,12 @@ pub struct Options {
     pub crates: PathBuf,
     /// Executable SHA-256, checked by the host at start.
     pub sha256: String,
+    /// The title's setjmp (the `setjmp` role): functions that call it
+    /// resume after a longjmp.
+    pub setjmp: Option<u32>,
+    /// The title's longjmp (the `longjmp` role): built as the runtime's
+    /// unwind to the matching setjmp call.
+    pub longjmp: Option<u32>,
 }
 
 /// Default guest bytes per generated crate. Measured on a synthetic
@@ -57,6 +63,8 @@ pub struct Stats {
     pub promoted: usize,
     /// Guest instructions of those functions, all their parts counted.
     pub promoted_instructions: usize,
+    /// Functions that call setjmp, each run inside the runtime's frame.
+    pub setjmp_callers: usize,
     pub instructions: usize,
     pub written: usize,
     pub unchanged: usize,
@@ -77,6 +85,17 @@ fn put(path: &Path, text: &str, st: &mut Stats) -> io::Result<()> {
 
 fn path_str(p: &Path) -> String {
     p.display().to_string().replace('\\', "/")
+}
+
+/// The Rust text of one guest function: the runtime's unwind for the
+/// title's longjmp, otherwise the translated body, built to resume after
+/// a longjmp when it calls the title's setjmp.
+fn function_code(name: &str, start: u32, words: &[u32], extra: &[u32], o: &Options) -> String {
+    if o.longjmp == Some(start) {
+        emit::longjmp(name)
+    } else {
+        emit::block_function(name, start, words, extra, o.max_part, o.setjmp)
+    }
 }
 
 pub fn write(img: &Image, a: &Analysis, out: &Path, o: &Options) -> io::Result<Stats> {
@@ -106,15 +125,13 @@ pub fn write(img: &Image, a: &Analysis, out: &Path, o: &Options) -> io::Result<S
         let k = (f.start - img.base) / o.range;
         let (src, fns) = chunks.entry(k).or_default();
         let ex = extra.get(&f.start).map_or(&[][..], Vec::as_slice);
-        let code = emit::block_function(
-            &format!("f_{:08x}", f.start),
-            f.start,
-            &words,
-            ex,
-            o.max_part,
-        );
+        let name = format!("f_{:08x}", f.start);
+        let code = function_code(&name, f.start, &words, ex, o);
         if code.contains("_p1(") {
             st.split += 1;
+        }
+        if code.contains(emit::SETJMP_FRAME) {
+            st.setjmp_callers += 1;
         }
         if code.contains(emit::PROMOTED) {
             st.promoted += 1;
@@ -291,9 +308,35 @@ mod tests {
             jobs: 4,
             crates: Path::new(env!("CARGO_MANIFEST_DIR")).join(".."),
             sha256: "0".repeat(64),
+            setjmp: None,
+            longjmp: None,
         };
         let st = write(&img, &a, Path::new(&out), &o).unwrap();
         eprintln!("{st:?}");
+    }
+
+    /// The two roles reach the code: the longjmp role is the runtime's
+    /// unwind, and a caller of the setjmp role runs in a frame.
+    #[test]
+    fn setjmp_and_longjmp_roles_pick_the_code() {
+        const START: u32 = 0x8200_0000;
+        const SETJMP: u32 = START + 0x100;
+        // bl SETJMP, then blr.
+        let words = [0x4800_0001 | (SETJMP - START), 0x4E80_0020];
+        let o = |setjmp, longjmp| Options {
+            range: DEFAULT_RANGE,
+            max_part: 4000,
+            jobs: 1,
+            crates: PathBuf::new(),
+            sha256: String::new(),
+            setjmp,
+            longjmp,
+        };
+        let code = |o: &Options| function_code("f", START, &words, &[], o);
+        assert!(code(&o(None, Some(START))).contains("xenon_rt::jump::longjmp(rt, c)"));
+        assert!(code(&o(Some(SETJMP), None)).contains(emit::SETJMP_FRAME));
+        let plain = code(&o(None, None));
+        assert!(!plain.contains("xenon_rt::jump::"), "{plain}");
     }
 
     #[test]
