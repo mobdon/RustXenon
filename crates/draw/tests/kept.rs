@@ -18,6 +18,12 @@ const SMALL: u32 = VERTS + 0x100;
 const SCREEN: u32 = VERTS + 0x200;
 /// Four 8x8 rectangles in a row from the top-left corner, 0x40 apart.
 const SPECIALS: u32 = VERTS + 0x300;
+/// A rectangle over every row from the left edge to an eighth of a pixel
+/// before the centres of column EDGE_COLUMN (edges on the centres are
+/// snapped to whole guest pixels): at scale 2 it covers only the first
+/// host pixel of that column, at scale 1 none of it.
+const EDGE: u32 = VERTS + 0x500;
+const EDGE_COLUMN: u32 = W / 2;
 /// The target `sample` draws into.
 const OUT: RenderTargetKey = RenderTargetKey {
     base_tiles: 256,
@@ -42,7 +48,8 @@ fn fetch(format: u32, endian: u32, swizzle: u16) -> [u32; 6] {
 }
 
 /// Vertex data: a four-colour gradient quad over the whole target, a blue
-/// 32x32 rectangle, and a whole-target quad with texture coordinates.
+/// 32x32 rectangle, a whole-target quad with texture coordinates, and the
+/// SPECIALS and EDGE rectangles.
 fn vertices(mem: &mut SliceMemory) {
     let (w, h) = (W as f32, H as f32);
     mem.write_words(
@@ -79,6 +86,15 @@ fn vertices(mem: &mut SliceMemory) {
             ]),
         );
     }
+    let x = EDGE_COLUMN as f32 + 0.375;
+    mem.write_words(
+        EDGE,
+        &color_verts(&[
+            (0.0, 0.0, 0.0, blue),
+            (x, 0.0, 0.0, blue),
+            (0.0, h, 0.0, blue),
+        ]),
+    );
 }
 
 /// Draws the gradient into the COLOR_KEY target.
@@ -104,6 +120,27 @@ fn paint_specials(s: &mut Stream) -> &mut Stream {
         s.regs(SHADER_CONSTANT_FLOAT + 256 * 4, &c)
             .vertex_fetch(0, SPECIALS + 0x40 * i, 12)
             .draw_auto(PRIM_RECT_LIST, 3);
+    }
+    s
+}
+
+/// The EDGE rectangle's colour. Resolves to k_16_16 and k_16_16_16_16
+/// store 0 to 1 as unorm16, so read signed, red is about 0.5 and green
+/// negative (0 on an 8-bit target).
+const EDGE_COLOUR: [f32; 4] = [0.25, 0.75, 0.5, 1.0];
+
+/// Two colours, no gradient: the whole target 0, then the EDGE rectangle
+/// EDGE_COLOUR.
+fn paint_edge(s: &mut Stream) -> &mut Stream {
+    s.shader(false, &vs_color()).shader(true, &ps_const());
+    for (c, at, prim, words) in [
+        ([0.0; 4], PAINT, PRIM_QUAD_LIST, 16),
+        (EDGE_COLOUR, EDGE, PRIM_RECT_LIST, 12),
+    ] {
+        // Pixel c0 is float constant 256; 4 words a vertex.
+        s.regs(SHADER_CONSTANT_FLOAT + 256 * 4, &c.map(f))
+            .vertex_fetch(0, at, words)
+            .draw_auto(prim, words / 4);
     }
     s
 }
@@ -280,7 +317,7 @@ fn mem_write_after_the_resolve_takes_the_guest_path() {
 }
 
 /// A fetch of the destination as a format the GPU does not decode
-/// (k_5_6_5) takes the guest path; the same-bits k_8_8_8_8_A view and
+/// (k_6_5_5) takes the guest path; the same-bits k_8_8_8_8_A view and
 /// k_2_10_10_10 are decoded there.
 #[test]
 fn other_fetch_formats_take_the_guest_path() {
@@ -911,8 +948,6 @@ const FETCH_2_10_10_10: u32 = 7;
 const FETCH_2_10_10_10_AS_16_16_16_16: u32 = 54;
 const FETCH_16_16: u32 = 25;
 const FETCH_16_16_16_16: u32 = 26;
-/// Fetch sign bits of X, Y, Z and W all signed (TextureSign 1).
-const ALL_SIGNED: u32 = 0x55 << 2;
 
 /// A 16-bit fixed-point target holding negatives resolved to and fetched
 /// as k_16_16_16_16 read unsigned, as a light buffer and its bloom
@@ -1409,6 +1444,64 @@ fn depth_resolves_are_sampled_at_the_scale() {
     }
 }
 
+/// At scale 2, 16-bit fixed-point resolves read unsigned and signed and
+/// 2_10_10_10 resolves, sampled texel for texel, are kept (nothing
+/// uploaded) and decoded from their scaled copies, as the other kept
+/// formats are: shown as a sharp front buffer, the sampled picture is the
+/// drawn one host pixel for host pixel, two colours with the edge inside
+/// the guest pixels of EDGE_COLUMN. A texture at the guest's size would
+/// give both host pixels of that column the guest texel, a mean of the two.
+#[test]
+fn fixed_point_resolves_are_sampled_at_the_scale() {
+    const S: u32 = 2;
+    for case in [&FIXED4, &FIXED2_SNORM, &TEN] {
+        let Some(mut d) = drawer() else { return };
+        if d.set_scale(S) != S {
+            eprintln!("SKIP: the device cannot draw at scale {S}");
+            return;
+        }
+        d.sharp_front = true;
+        let mut mem = memory();
+        vertices(&mut mem);
+        let mut f = fetch(case.fetch_format, 2, IDENTITY);
+        f[0] |= case.sign;
+        let mut s = Stream::default();
+        let edge = FloatCase {
+            paint: paint_edge,
+            ..*case
+        };
+        edge.paint_and_resolve(s.setup(), &mut mem, 2);
+        sample(&mut s, f);
+        s.regs(RB_COLOR_INFO, &[OUT.base_tiles]);
+        resolve_to(&mut s, &mut mem, W, H, DEST2);
+        s.regs(RB_COLOR_INFO, &[COLOR_BASE]).swap_at(DEST2, W, H);
+        let r = run(&mut d, &s, &mut mem);
+        assert!(r.unsupported.is_empty(), "{r:?}");
+        let t = &r.timings;
+        assert_eq!((t.textures_kept, t.textures_uploaded), (1, 0), "{r:?}");
+        // Sharp frames come one swap late.
+        let mut swap = Stream::default();
+        swap.swap_at(DEST2, W, H);
+        let frames = run(&mut d, &swap, &mut mem).frames;
+        let [sampled] = &frames[..] else {
+            panic!("{} frames", frames.len());
+        };
+        let (w, h) = (S * W, S * H);
+        assert_eq!((sampled.width, sampled.height), (w, h));
+        let at = |x, y| px(&sampled.rgba8, w, x, y);
+        let (inside, outside) = (at(0, 0), at(w - 1, 0));
+        assert_ne!(inside, outside, "format {}", case.fetch_format);
+        for (x, y) in (0..h).flat_map(|y| (0..w).map(move |x| (x, y))) {
+            let drawn = if x <= S * EDGE_COLUMN {
+                inside
+            } else {
+                outside
+            };
+            assert_eq!(at(x, y), drawn, "format {} at {x}, {y}", case.fetch_format);
+        }
+    }
+}
+
 const FETCH_16_16_16_16_EXPAND: u32 = 29;
 /// Mip level 1 of a 64x64 8-byte texture at DEST: right after the base.
 const MIP: u32 = DEST + W * H * 8;
@@ -1418,7 +1511,7 @@ const MIP: u32 = DEST + W * H * 8;
 /// one mip at MIP, sampling levels `min`..=1, all filters linear.
 fn mip_fetch(min: u32) -> [u32; 6] {
     let mut f = fetch(FETCH_16_16_16_16_EXPAND, 2, IDENTITY);
-    f[0] |= 0x55 << 2;
+    f[0] |= ALL_SIGNED;
     f[3] |= 1 | (1 << 19) | (1 << 21) | (1 << 23);
     f[4] = (min << 2) | (1 << 6);
     f[5] |= MIP;
