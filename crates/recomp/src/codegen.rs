@@ -87,6 +87,17 @@ fn path_str(p: &Path) -> String {
     p.display().to_string().replace('\\', "/")
 }
 
+/// The Rust text of one guest function: the runtime's unwind for the
+/// title's longjmp, otherwise the translated body, built to resume after
+/// a longjmp when it calls the title's setjmp.
+fn function_code(name: &str, start: u32, words: &[u32], extra: &[u32], o: &Options) -> String {
+    if o.longjmp == Some(start) {
+        emit::longjmp(name)
+    } else {
+        emit::block_function(name, start, words, extra, o.max_part, o.setjmp)
+    }
+}
+
 pub fn write(img: &Image, a: &Analysis, out: &Path, o: &Options) -> io::Result<Stats> {
     let mut st = Stats::default();
     // Block starts that only jump tables show, by function start.
@@ -115,11 +126,7 @@ pub fn write(img: &Image, a: &Analysis, out: &Path, o: &Options) -> io::Result<S
         let (src, fns) = chunks.entry(k).or_default();
         let ex = extra.get(&f.start).map_or(&[][..], Vec::as_slice);
         let name = format!("f_{:08x}", f.start);
-        let code = if o.longjmp == Some(f.start) {
-            emit::longjmp(&name)
-        } else {
-            emit::block_function(&name, f.start, &words, ex, o.max_part, o.setjmp)
-        };
+        let code = function_code(&name, f.start, &words, ex, o);
         if code.contains("_p1(") {
             st.split += 1;
         }
@@ -306,6 +313,30 @@ mod tests {
         };
         let st = write(&img, &a, Path::new(&out), &o).unwrap();
         eprintln!("{st:?}");
+    }
+
+    /// The two roles reach the code: the longjmp role is the runtime's
+    /// unwind, and a caller of the setjmp role runs in a frame.
+    #[test]
+    fn setjmp_and_longjmp_roles_pick_the_code() {
+        const START: u32 = 0x8200_0000;
+        const SETJMP: u32 = START + 0x100;
+        // bl SETJMP, then blr.
+        let words = [0x4800_0001 | (SETJMP - START), 0x4E80_0020];
+        let o = |setjmp, longjmp| Options {
+            range: DEFAULT_RANGE,
+            max_part: 4000,
+            jobs: 1,
+            crates: PathBuf::new(),
+            sha256: String::new(),
+            setjmp,
+            longjmp,
+        };
+        let code = |o: &Options| function_code("f", START, &words, &[], o);
+        assert!(code(&o(None, Some(START))).contains("xenon_rt::jump::longjmp(rt, c)"));
+        assert!(code(&o(Some(SETJMP), None)).contains(emit::SETJMP_FRAME));
+        let plain = code(&o(None, None));
+        assert!(!plain.contains("xenon_rt::jump::"), "{plain}");
     }
 
     #[test]

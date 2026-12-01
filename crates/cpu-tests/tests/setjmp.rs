@@ -17,7 +17,7 @@ const BUF_OFFSET: u64 = 96;
 const OUTER_BUF: u64 = SP + BUF_OFFSET;
 const INNER_BUF: u64 = INNER_SP + BUF_OFFSET;
 /// The C library's jmp_buf size: the word after it is the caller's own.
-const JMP_BUF_BYTES: u64 = 0x540;
+const JMP_BUF_BYTES: u64 = xenon_rt::jump::JMP_BUF_BYTES as u64;
 /// Guest words the throwers read and write.
 const DEPTH: u32 = 0x100;
 const TARGET: u32 = 0x104;

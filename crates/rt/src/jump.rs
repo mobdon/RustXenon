@@ -41,6 +41,19 @@ const SAVED_V: u32 = 0x140;
 const SCALAR_BYTES: u32 = 8;
 /// Bytes of one saved vector register.
 const VECTOR_BYTES: u32 = 16;
+/// Bytes of the platform C library's `jmp_buf`: the last saved register
+/// (v127) ends here.
+pub const JMP_BUF_BYTES: u32 = 0x540;
+/// Bytes of the call instruction before a setjmp's resume address.
+const CALL_BYTES: u32 = 4;
+
+/// Where vector register `i` (from v64) is saved. The title's setjmp
+/// stores them with `stvx`, which aligns the address down to 16 bytes,
+/// so this does too: then any buffer, aligned or not, reads back as the
+/// title's own longjmp (`lvx`) would read it.
+fn saved_v(buf: u32, i: u32) -> u32 {
+    (buf + SAVED_V + VECTOR_BYTES * i) & !(VECTOR_BYTES - 1)
+}
 /// The first register of each kind the buffer holds. The ones below are the
 /// callee's to change, so a longjmp leaves them as they are.
 const FIRST_R: usize = 13;
@@ -107,7 +120,7 @@ pub fn setjmp(rt: &Runtime, c: &mut Context, target: u32) {
         got == (me.sp, me.resume),
         "setjmp at {:#010x} into {:#010x}: r1 and LR are not at +{SAVED_R1:#x} and +{SAVED_LR:#x} \
          (found {got:x?}, want {:x?})",
-        me.resume.wrapping_sub(4),
+        me.resume.wrapping_sub(CALL_BYTES),
         me.buf,
         (me.sp, me.resume)
     );
@@ -183,7 +196,7 @@ pub fn longjmp(rt: &Runtime, c: &mut Context) {
         now == (r.sp, r.resume),
         "longjmp to {buf:#010x} from {from:#010x}: the buffer changed since the setjmp at \
          {:#010x} (r1 and LR now {now:x?})",
-        r.resume.wrapping_sub(4)
+        r.resume.wrapping_sub(CALL_BYTES)
     );
     resume_unwind(Box::new(LongJmp { buf, val }));
 }
@@ -199,7 +212,7 @@ fn restore(mem: &GuestMemory, c: &mut Context, buf: u32, val: u64) {
         *f = f64::from_bits(mem.read_u64(buf + SAVED_F + SCALAR_BYTES * i));
     }
     for (i, v) in (0..).zip(&mut c.v[FIRST_V..]) {
-        *v = mem.read_v128(buf + SAVED_V + VECTOR_BYTES * i);
+        *v = mem.read_v128(saved_v(buf, i));
     }
     c.cr = mem.read_u32(buf + SAVED_CR);
     c.lr = mem.read_u32(buf + SAVED_LR) as u64;
@@ -218,7 +231,7 @@ pub fn save(rt: &Runtime, c: &mut Context) {
         mem.write_u64(buf + SAVED_F + SCALAR_BYTES * i, f.to_bits());
     }
     for (i, v) in (0..).zip(&c.v[FIRST_V..]) {
-        mem.write_v128(buf + SAVED_V + VECTOR_BYTES * i, *v);
+        mem.write_v128(saved_v(buf, i), *v);
     }
     mem.write_u32(buf + SAVED_CR, c.cr);
     mem.write_u32(buf + SAVED_LR, c.lr as u32);
@@ -231,7 +244,6 @@ mod tests {
     use super::*;
 
     /// The C library's `jmp_buf` size: the word after it is the caller's.
-    const JMP_BUF_BYTES: u32 = 0x540;
     const BUF: u32 = 0x1000;
     const SP: u64 = 0x3000;
     /// A hand-written function in the shape the emitter gives a setjmp
@@ -393,6 +405,15 @@ mod tests {
             throw(rt, c, 1);
         });
         assert!(stop_message(&rt, &mut context()).contains("buffer changed"));
+    }
+
+    /// stvx and lvx drop the low four address bits, so an unaligned
+    /// buffer's vector slots sit where the guest's own code put them.
+    #[test]
+    fn vector_slots_align_down_like_stvx() {
+        assert_eq!(saved_v(BUF, 0), BUF + SAVED_V);
+        assert_eq!(saved_v(BUF + 8, 0), BUF + SAVED_V);
+        assert_eq!(saved_v(BUF + 8, 63), BUF + SAVED_V + VECTOR_BYTES * 63);
     }
 
     #[test]
