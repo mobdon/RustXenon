@@ -211,11 +211,14 @@ fn thread_label(host: &str, guests: &[kernel::threads::Summary]) -> String {
             .find(|g| g.id == id)
             .map_or_else(|| format!("guest thread {id}"), guest_label);
     }
-    // The names these threads are started with in kernel::audio and video.
     let role = match host {
-        "gpu" => "runs the graphics interrupt callback for the command processor",
-        "vblank" => "runs the graphics interrupt callback for the vertical blank",
-        h if h.starts_with("audio-") => "runs the audio render callback",
+        kernel::video::GPU_THREAD => {
+            "runs the graphics interrupt callback for the command processor"
+        }
+        kernel::video::VBLANK_THREAD => {
+            "runs the graphics interrupt callback for the vertical blank"
+        }
+        h if h.starts_with(kernel::audio::AUDIO_THREAD_PREFIX) => "runs the audio render callback",
         _ => "",
     };
     role.into()
@@ -1510,9 +1513,12 @@ mod tests {
         );
         // Not in the table (yet, or the table was busy).
         assert_eq!(thread_label("guest-9", &guests), "guest thread 9");
-        assert!(thread_label("audio-0", &guests).contains("audio render callback"));
-        assert!(thread_label("gpu", &guests).contains("command processor"));
-        assert!(thread_label("vblank", &guests).contains("vertical blank"));
+        let audio = format!("{}0", super::kernel::audio::AUDIO_THREAD_PREFIX);
+        assert!(thread_label(&audio, &guests).contains("audio render callback"));
+        let gpu = super::kernel::video::GPU_THREAD;
+        assert!(thread_label(gpu, &guests).contains("command processor"));
+        let vblank = super::kernel::video::VBLANK_THREAD;
+        assert!(thread_label(vblank, &guests).contains("vertical blank"));
         assert_eq!(thread_label("window", &guests), "");
         assert_eq!(thread_label("guest-x", &guests), "");
         assert_eq!(super::in_brackets(""), "");
