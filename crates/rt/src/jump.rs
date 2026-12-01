@@ -111,9 +111,17 @@ pub fn setjmp(rt: &Runtime, c: &mut Context, target: u32) {
         me.buf,
         (me.sp, me.resume)
     );
-    // The same call made again (a loop) needs no second record.
-    if !c.jumps.0.contains(&me) {
-        c.jumps.0.push(me);
+    // One record per buffer and frame (r1): the buffer holds only the
+    // latest call into it, from this site again (a loop) or another one.
+    // Replacing in place keeps the indexes the frames' marks count.
+    match c
+        .jumps
+        .0
+        .iter()
+        .rposition(|r| (r.buf, r.sp) == (me.buf, me.sp))
+    {
+        Some(i) => c.jumps.0[i] = me,
+        None => c.jumps.0.push(me),
     }
 }
 
@@ -227,10 +235,12 @@ mod tests {
     const BUF: u32 = 0x1000;
     const SP: u64 = 0x3000;
     /// A hand-written function in the shape the emitter gives a setjmp
-    /// caller: a setjmp at START, resuming at START + 4, then a call of
-    /// BODY, where each test does its part.
+    /// caller: a setjmp at START, resuming at START + 4, one more into the
+    /// same buffer resuming at OTHER_RESUME, the first again (a loop), then
+    /// a call of BODY, where each test does its part.
     const START: u32 = 0x8200_0000;
     const RESUME: u32 = START + 4;
+    const OTHER_RESUME: u32 = START + 12;
     const SETJMP: u32 = 0x8200_1000;
     const LONGJMP: u32 = 0x8200_2000;
     const BODY: u32 = 0x8200_3000;
@@ -239,12 +249,12 @@ mod tests {
 
     fn hand_at(rt: &Runtime, c: &mut Context, entry: u32) {
         if entry == START {
-            for _ in 0..2 {
+            for resume in [RESUME, OTHER_RESUME, RESUME] {
                 c.r[3] = BUF as u64;
-                c.lr = RESUME as u64;
+                c.lr = resume as u64;
                 setjmp(rt, c, SETJMP);
             }
-            c.lr = START as u64 + 8;
+            c.lr = OTHER_RESUME as u64 + 4;
             rt.call(c, BODY);
             return;
         }
@@ -331,10 +341,11 @@ mod tests {
         assert_eq!(m.read_u32(BUF + JMP_BUF_BYTES), 0x5EB7_1E11);
     }
 
-    /// A longjmp in the same frame resumes after the setjmp with r3 = 1 for
-    /// a 0, and a setjmp made twice from one place leaves one record.
+    /// A longjmp in the same frame resumes after the latest setjmp into its
+    /// buffer, with r3 = 1 for a 0. Setjmp calls into one buffer from two
+    /// places, the first one twice, leave one record: the latest call's.
     #[test]
-    fn longjmp_resumes_after_the_setjmp_and_keeps_one_record() {
+    fn longjmp_resumes_after_the_latest_setjmp_and_keeps_one_record() {
         let rt = runtime(|rt, c| {
             assert_eq!(c.jumps.0.len(), 1);
             throw(rt, c, 0);
