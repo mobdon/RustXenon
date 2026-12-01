@@ -31,6 +31,16 @@ pub const XBOXKRNL: &[(u16, &str, GuestFn)] = &[
     ),
     (25, "ExTerminateThread", threads::ex_terminate_thread),
     (40, "HalReturnToFirmware", rtl::hal_return_to_firmware),
+    (
+        43,
+        "InterlockedFlushSList",
+        objects::interlocked_flush_slist,
+    ),
+    (
+        44,
+        "InterlockedPopEntrySList",
+        objects::interlocked_pop_entry_slist,
+    ),
     (52, "IoCheckShareAccess", files::io_check_share_access),
     (53, "IoCompleteRequest", files::io_complete_request),
     (55, "IoCreateDevice", files::io_create_device),

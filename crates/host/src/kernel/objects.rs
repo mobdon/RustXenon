@@ -1,5 +1,5 @@
 //! Kernel dispatcher objects (events, semaphores, mutants, timers, threads),
-//! critical sections, spin locks and waits.
+//! critical sections, spin locks, waits and interlocked lists.
 //!
 //! Every object is keyed by the guest address of its dispatcher header
 //! (type byte at +0, signal state at +4, semaphore limit at +0x10); the
@@ -538,6 +538,45 @@ pub fn rtl_leave_critical_section(rt: &Runtime, c: &mut Context) {
 
 /// Whether an unowned critical section leave has been reported.
 static LEFT_UNOWNED: AtomicBool = AtomicBool::new(false);
+
+// ---- interlocked lists -------------------------------------------------------
+
+/// Takes the first entry (`all` false) or every entry of the list whose
+/// SLIST_HEADER is at `header`; gives the first entry taken, 0 when the
+/// list is empty. The header is one 8-byte word: the first entry (high 32
+/// bits), the depth (16 bits) and a sequence number (low 16 bits), which
+/// only a push changes. It is swapped whole, so a guest's own
+/// `ldarx`/`stdcx.` push sees all of an update or none.
+fn slist_take(rt: &Runtime, header: u32, all: bool) -> u32 {
+    loop {
+        let old = rt.mem.read_u64(header);
+        let first = (old >> 32) as u32;
+        if first == 0 {
+            return 0;
+        }
+        let (next, depth) = if all {
+            (0, 0)
+        } else {
+            (rt.mem.read_u32(first), ((old >> 16) as u16).wrapping_sub(1))
+        };
+        let new = (u64::from(next) << 32) | (u64::from(depth) << 16) | (old & 0xFFFF);
+        if rt.mem.cas_u64(header, old, new) {
+            return first;
+        }
+    }
+}
+
+/// (header) -> the old first entry; the list is left empty.
+pub fn interlocked_flush_slist(rt: &Runtime, c: &mut Context) {
+    let first = slist_take(rt, arg(rt, c, 0), true);
+    ret(c, first);
+}
+
+/// (header) -> the first entry, or 0 for an empty list.
+pub fn interlocked_pop_entry_slist(rt: &Runtime, c: &mut Context) {
+    let first = slist_take(rt, arg(rt, c, 0), false);
+    ret(c, first);
+}
 
 // ---- spin locks and interrupt levels -----------------------------------------
 

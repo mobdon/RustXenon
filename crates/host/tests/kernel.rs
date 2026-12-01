@@ -1588,3 +1588,36 @@ fn dpc_is_laid_out_and_runs_at_once_with_its_arguments() {
     assert_eq!(rt.mem.read_u8(dpc + 3), 2, "target processor kept");
     call(rt, &mut c, memory::mm_free_physical_memory, &[0, p as u64]);
 }
+
+#[test]
+fn interlocked_lists_pop_and_flush() {
+    let e = env();
+    let rt = &e.rt;
+    let mut c = ctx(0x5_8000);
+    let (head, a, b) = (0x5_0200u32, 0x5_0210u32, 0x5_0220u32);
+    // SLIST_HEADER: first entry, depth, sequence number.
+    let header = |first: u32, depth: u64| (u64::from(first) << 32) | (depth << 16) | 7;
+    // a then b, depth 2.
+    let two = |rt: &Runtime| {
+        rt.mem.write_u32(a, b);
+        rt.mem.write_u32(b, 0);
+        rt.mem.write_u64(head, header(a, 2));
+    };
+    let pop = |c: &mut Context| call(rt, c, objects::interlocked_pop_entry_slist, &[head as u64]);
+    let flush = |c: &mut Context| call(rt, c, objects::interlocked_flush_slist, &[head as u64]);
+    two(rt);
+    assert_eq!(pop(&mut c), a as u64);
+    assert_eq!(rt.mem.read_u64(head), header(b, 1));
+    assert_eq!(pop(&mut c), b as u64);
+    assert_eq!(rt.mem.read_u64(head), header(0, 0));
+    // An empty list gives 0 and stays as it was.
+    assert_eq!(pop(&mut c), 0);
+    assert_eq!(rt.mem.read_u64(head), header(0, 0));
+    assert_eq!(flush(&mut c), 0);
+    assert_eq!(rt.mem.read_u64(head), header(0, 0));
+    // A flush gives the old first entry, still linked to the rest.
+    two(rt);
+    assert_eq!(flush(&mut c), a as u64);
+    assert_eq!(rt.mem.read_u64(head), header(0, 0));
+    assert_eq!(rt.mem.read_u32(a), b);
+}
