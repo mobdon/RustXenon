@@ -1,0 +1,10 @@
+# Found by our own analysis of the executable.
+sha256 = "afce439f1c552bb526d7a97c90c08d92479e96196824734ae3006073ddc5c0fc"
+
+[hooks]
+# The C library's setjmp: its two callers (the script machine's protected
+# call and one global error handler) are built to resume after a longjmp.
+setjmp = 0x82fbaf40
+# The C library's longjmp: built as the runtime's unwind back to the frame
+# of the setjmp call.
+longjmp = 0x82d07a00
