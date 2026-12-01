@@ -303,8 +303,12 @@ titles test them with 64-bit record compares.
 | Stops | Bug checks, exceptions other than the debugger's thread-naming one, structured exception unwinding, reboot and title launch stop with their arguments |
 
 When the title stops, the host prints the panic, the newest call targets,
-the guest return addresses (walked from the stack back chain), frames
-presented, memory in use and the imports called. When no frame arrives for
+the guest return addresses (walked from the stack back chain), the
+recompiled guest functions on the host stack (`f_<address>`, where the
+program has symbol names), frames presented, memory in use, each thread and
+every import called. The report runs on a thread of its own for at most 5 s,
+so a lock the stopping thread holds cannot keep the stop from ending the
+run. When no frame arrives for
 three seconds it prints each thread's last import and return addresses, and
 again each time the stall doubles (6, 12, 24 s ...), so a wait shows up
 apart from running out of memory.

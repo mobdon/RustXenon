@@ -2579,3 +2579,19 @@ fn spin_lock_taken_again_by_its_holder_stops() {
     call(&rt, &mut c, objects::kf_release_spin_lock, &[lock as u64]);
     assert_eq!(rt.mem.read_u32(lock), 0);
 }
+
+/// Named as the generated code names a guest function, to find in a real
+/// host backtrace.
+#[inline(never)]
+fn f_8200abcd() -> String {
+    std::hint::black_box(std::backtrace::Backtrace::force_capture().to_string())
+}
+
+/// A stop's host backtrace names the generated guest functions on it. In
+/// this binary, not the library's: naming a backtrace loads the symbols,
+/// a large allocation that upsets the library's Rust heap test.
+#[test]
+fn guest_frames_are_found_in_a_real_backtrace() {
+    let text = f_8200abcd();
+    assert_eq!(xenon_host::guest_frames(&text), ["f_8200abcd"], "{text}");
+}

@@ -985,7 +985,8 @@ fn host_rss() -> Option<u64> {
 }
 
 /// Stops the run: the reason, this thread's last calls and guest return
-/// addresses, then the full report (every thread). Never returns.
+/// addresses, then the guest functions on its host stack and the full
+/// report (every thread). Never returns.
 fn stop(why: &str) -> ! {
     claim_stop(101);
     let name = std::thread::current().name().unwrap_or("?").to_string();
@@ -1010,12 +1011,19 @@ fn stop(why: &str) -> ! {
             ));
         }
     }
+    // Captured here, on the stopping thread; named on the report's thread,
+    // inside its time limit, since naming reads the program's symbols.
+    let host_stack = std::backtrace::Backtrace::force_capture();
     // Taken before the report, whose lines would push these off the screen.
     let mut lines = tail();
     lines.push("The full report follows in rustxenon-play.log.".into());
+    let stop_report = move || {
+        log(&guest_frames_line(&host_stack.to_string()));
+        report();
+    };
     // The kernel is installed before RT is set; without it there is
     // nothing to report.
-    if RT.get().is_some() && !finishes_within(STOP_REPORT_WAIT, report) {
+    if RT.get().is_some() && !finishes_within(STOP_REPORT_WAIT, stop_report) {
         log(&format!(
             "the report stopped after {} s, likely on a lock the stopped thread holds \
              (its last line above shows where); stopping anyway",
@@ -1023,6 +1031,62 @@ fn stop(why: &str) -> ! {
         ));
     }
     show(101, lines)
+}
+
+/// Most generated guest functions a stop lists from the host stack.
+const GUEST_FRAMES_SHOWN: usize = 32;
+
+/// The stop's line of generated guest functions found in `backtrace`, the
+/// text of the stopping thread's host backtrace. Each guest function is a
+/// host function named by its address and calls the next through the
+/// runtime, so this is the exact guest call chain even where the guest
+/// stack walk is stale (code that called no import since) or impossible.
+fn guest_frames_line(backtrace: &str) -> String {
+    let frames = guest_frames(backtrace);
+    if frames.is_empty() {
+        "guest functions on the host stack: none found (no recompiled code ran on this \
+         thread, or the program has no symbol names for it)"
+            .into()
+    } else {
+        format!(
+            "guest functions on the host stack, newest first: {}",
+            frames.join(" ")
+        )
+    }
+}
+
+/// The generated guest functions in a host backtrace's text, newest first
+/// and at most [`GUEST_FRAMES_SHOWN`]: `f_` and eight hex digits (a guest
+/// address), maybe with the suffix of a split part (`_p1`) or a setjmp
+/// body (`_at`).
+pub fn guest_frames(backtrace: &str) -> Vec<&str> {
+    // Frame lines read "<n>: <path>::<name>"; source lines read "at <file>".
+    backtrace
+        .lines()
+        .filter_map(|l| l.trim_start().split_once(": "))
+        .filter_map(|(_, symbol)| symbol.rsplit("::").next())
+        .filter(|name| is_guest_function(name))
+        .take(GUEST_FRAMES_SHOWN)
+        .collect()
+}
+
+/// Whether `name` is a generated guest function's (see [`guest_frames`]).
+fn is_guest_function(name: &str) -> bool {
+    const ADDRESS_DIGITS: usize = 8;
+    let Some(rest) = name.strip_prefix("f_") else {
+        return false;
+    };
+    let digits = |s: &str, hex: bool| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_digit() || hex && matches!(b, b'a'..=b'f'))
+    };
+    let (Some(address), Some(suffix)) = (rest.get(..ADDRESS_DIGITS), rest.get(ADDRESS_DIGITS..))
+    else {
+        return false;
+    };
+    let part = |s: &str| s.strip_prefix("_p").is_some_and(|n| digits(n, false));
+    digits(address, true) && (suffix.is_empty() || suffix == "_at" || part(suffix))
 }
 
 /// Longest a stop waits for its report. The report reads state behind many
@@ -1271,6 +1335,38 @@ mod tests {
         assert!(t.elapsed() >= wait && t.elapsed() < 20 * wait);
         drop(held);
         assert!(super::finishes_within(Duration::from_secs(10), || {}));
+    }
+
+    /// Generated functions are picked out of a backtrace's frame lines,
+    /// with their part and setjmp suffixes, and nothing that only looks
+    /// like one. (tests/kernel.rs checks a real backtrace.)
+    #[test]
+    fn guest_frames_keeps_only_generated_functions_newest_first() {
+        let text = "   0: std::backtrace::Backtrace::force_capture
+             at /rustc/library/std/src/backtrace.rs:312:13
+   1: game_code_2::f_82001234_p2
+             at ./gen/game_code_2/src/lib.rs:10:5
+   2: game_code_2::f_82001234
+   3: game_code_0::f_8200abcd_at
+   4: game_code_0::f_8200abcd::{{closure}}
+   5: other::f_8200abc
+   6: other::f_8200ABCD
+   7: other::f_8200abcd_q1
+   8: other::f_8200abcd_p
+   9: other::xf_8200abcd
+  10: xenon_rt::runtime::Runtime::call_fast
+  11: game_code_1::f_82000010";
+        assert_eq!(
+            super::guest_frames(text),
+            ["f_82001234_p2", "f_82001234", "f_8200abcd_at", "f_82000010"]
+        );
+        assert!(super::guest_frames_line(text)
+            .ends_with("newest first: f_82001234_p2 f_82001234 f_8200abcd_at f_82000010"));
+        assert!(super::guest_frames_line("   0: main").contains("none found"));
+        let deep: String = (0..100u32)
+            .map(|i| format!("{i}: g::f_{:08x}\n", 0x8200_0000 + 4 * i))
+            .collect();
+        assert_eq!(super::guest_frames(&deep).len(), super::GUEST_FRAMES_SHOWN);
     }
 
     #[test]
