@@ -369,6 +369,37 @@ struct Scaled {
     stamp: u64,
 }
 
+/// The wall-clock time now in UTC, as `2026-12-01 03:27:34 UTC`: run logs
+/// count seconds from the start, and a crash has to be matched to the
+/// system event log.
+pub fn utc_now() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    utc_text(secs)
+}
+
+/// `secs` since 1970 as a UTC date and time (the proleptic Gregorian
+/// calendar, from H. Hinnant's days-from-civil inverse).
+fn utc_text(secs: u64) -> String {
+    let (days, s) = ((secs / 86_400) as i64, secs % 86_400);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02} UTC",
+        s / 3600,
+        s / 60 % 60,
+        s % 60
+    )
+}
+
 /// Whether `outer` holds every pixel of `inner`.
 fn rect_contains(outer: resolve::Rect, inner: resolve::Rect) -> bool {
     outer.x0 <= inner.x0 && outer.y0 <= inner.y0 && inner.x1 <= outer.x1 && inner.y1 <= outer.y1
@@ -843,6 +874,10 @@ struct Submitter {
     threads: Vec<std::thread::JoinHandle<()>>,
     /// The last submissions and when the GPU was seen to finish each.
     ring: Arc<Mutex<watch::Ring<wgpu::SubmissionIndex>>>,
+    /// Set when the device is lost: the threads stop polling it, since a
+    /// poll of a lost device panics inside wgpu and that panic, not the
+    /// loss, became the log's stop line.
+    lost: Arc<AtomicBool>,
 }
 
 /// Finish time, submit time, the first validation error and the
@@ -937,12 +972,17 @@ impl Submitter {
         let (poll_tx, polls) = std::sync::mpsc::channel::<wgpu::SubmissionIndex>();
         let ring: Arc<Mutex<watch::Ring<_>>> = Arc::default();
         let submits = ring.clone();
+        let lost = Arc::new(AtomicBool::new(false));
+        let (poll_lost, submit_lost) = (lost.clone(), lost.clone());
         let poller = device.clone();
         let poll_thread = std::thread::Builder::new()
             .name("xenon-draw poll".into())
             .spawn(move || {
                 while let Ok(first) = polls.recv() {
                     let index = polls.try_iter().last().unwrap_or(first);
+                    if poll_lost.load(Ordering::Relaxed) {
+                        continue;
+                    }
                     let _ = poller.poll(wgpu::PollType::Wait {
                         submission_index: Some(index),
                         timeout: Some(Duration::from_secs(5)),
@@ -981,7 +1021,9 @@ impl Submitter {
                     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
                     // Maps the chunks recalled after earlier submits whose
                     // work the GPU finished.
-                    let _ = device.poll(wgpu::PollType::Poll);
+                    if !submit_lost.load(Ordering::Relaxed) {
+                        let _ = device.poll(wgpu::PollType::Poll);
+                    }
                     let mut cmds = Vec::new();
                     let mut dones = Vec::with_capacity(finished.len());
                     for (upload, bufs, finish) in finished {
@@ -1049,6 +1091,7 @@ impl Submitter {
             state: Mutex::new(SubmitState::default()),
             threads: vec![thread, poll_thread],
             ring,
+            lost,
         }
     }
 
@@ -3961,10 +4004,12 @@ impl Drawer {
             device,
             queue,
             adapter: format!(
-                "{} ({:?}, {:?}){}{}",
+                "{} ({:?}, {:?}, driver {} {}){}{}",
                 info.name,
                 info.backend,
                 info.device_type,
+                info.driver,
+                info.driver_info,
                 if flags.contains(wgpu::InstanceFlags::VALIDATION) {
                     ", validation on"
                 } else {
@@ -4347,8 +4392,13 @@ impl Drawer {
     pub fn watch_submits(&self, log: fn(&str)) {
         let ring = Arc::downgrade(&self.submitter.ring);
         let lost = ring.clone();
+        let (flag, watch_lost) = (self.submitter.lost.clone(), self.submitter.lost.clone());
         self.device.set_device_lost_callback(move |reason, why| {
-            log(&format!("[draw] GPU device lost ({reason:?}): {why}"));
+            flag.store(true, Ordering::Relaxed);
+            log(&format!(
+                "[draw] GPU device lost ({reason:?}) at {}: {why}",
+                utc_now()
+            ));
             let Some(ring) = lost.upgrade() else { return };
             let Ok(r) = ring.lock() else { return };
             for l in r.dump(Instant::now()) {
@@ -4361,6 +4411,9 @@ impl Drawer {
             .spawn(move || {
                 let mut before = Instant::now();
                 while let Some(ring) = ring.upgrade() {
+                    if watch_lost.load(Ordering::Relaxed) {
+                        break;
+                    }
                     let lines;
                     (lines, before) = stamp_finished(&device, &ring, before);
                     // Not held while logging or asleep: the drawer may drop.
@@ -6411,6 +6464,7 @@ impl Drawer {
     /// Waits for all submitted GPU work, bounded by the drawer's timeout.
     fn wait_idle(&self) -> Result<(), Error> {
         self.submitter.drain();
+        self.not_lost()?;
         match self.device.poll(wgpu::PollType::Wait {
             submission_index: None,
             timeout: Some(self.timeout),
@@ -6521,6 +6575,15 @@ impl Drawer {
         Ok(out)
     }
 
+    /// An error once the device is lost: polling it then panics inside
+    /// wgpu instead of returning one.
+    fn not_lost(&self) -> Result<(), Error> {
+        if self.submitter.lost.load(Ordering::Relaxed) {
+            return Err(Error::Gpu("the GPU device was lost".into()));
+        }
+        Ok(())
+    }
+
     /// Polls until `mapped` reports or the drawer's timeout passes.
     fn poll_mapped(&self, index: wgpu::SubmissionIndex, slot: &Mapped) -> Result<(), Error> {
         let deadline = Instant::now() + self.timeout;
@@ -6529,6 +6592,7 @@ impl Drawer {
             timeout: Some(self.timeout),
         };
         loop {
+            self.not_lost()?;
             match self.device.poll(poll) {
                 Ok(_) => {}
                 Err(wgpu::PollError::Timeout) => return Err(Error::Timeout),
@@ -11039,6 +11103,15 @@ fn host_texture_format(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn utc_text_is_the_calendar_date() {
+        assert_eq!(utc_text(0), "1970-01-01 00:00:00 UTC");
+        // A leap day, and the end of a century year that is not one.
+        assert_eq!(utc_text(951_782_400), "2000-02-29 00:00:00 UTC");
+        assert_eq!(utc_text(4_107_542_399), "2100-02-28 23:59:59 UTC");
+        assert_eq!(utc_text(1_796_095_654), "2026-12-01 03:27:34 UTC");
+    }
 
     #[test]
     fn bands_of_one_surface_join_into_one_rectangle() {

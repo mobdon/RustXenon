@@ -21,11 +21,14 @@
 //! scale = 1
 //! distance_blur = true # false turns off the game's distance blur, where
 //!                      # its hooks.toml names the shader that draws it
+//! gpu_decode = true    # false decodes textures on the CPU (fewer GPU
+//!                      # compute passes; a test switch)
 //! ```
 //!
 //! Every key is optional. `run.toml` wins over `settings.toml`, which wins
 //! over the defaults; for `[draw]`, set environment variables
-//! (`XENON_ANISO`, `XENON_FORCE_LINEAR`, `XENON_SCALE`, `XENON_PS_CONSTANTS`)
+//! (`XENON_ANISO`, `XENON_FORCE_LINEAR`, `XENON_SCALE`, `XENON_PS_CONSTANTS`,
+//! `XENON_GPU_TEXTURE_DECODE`)
 //! win over both. A bad
 //! value or unknown key is a warning and that key is left unset: a settings
 //! file never stops the game. The launcher's `[launcher]` table is skipped.
@@ -49,6 +52,7 @@ pub struct Layer {
     pub force_linear: Option<bool>,
     pub scale: Option<u32>,
     pub distance_blur: Option<bool>,
+    pub gpu_decode: Option<bool>,
 }
 
 impl Layer {
@@ -63,6 +67,7 @@ impl Layer {
             force_linear: self.force_linear.or(base.force_linear),
             scale: self.scale.or(base.scale),
             distance_blur: self.distance_blur.or(base.distance_blur),
+            gpu_decode: self.gpu_decode.or(base.gpu_decode),
         }
     }
 
@@ -108,6 +113,7 @@ impl Layer {
                 "XENON_PS_CONSTANTS",
                 blur_off.then(|| xenon_draw::ps_constants_env(no_blur)),
             ),
+            ("XENON_GPU_TEXTURE_DECODE", self.gpu_decode.map(flag)),
         ]
         .into_iter()
         .filter_map(|(k, v)| Some((k, v?)))
@@ -163,6 +169,7 @@ pub fn parse(name: &str, text: &str, warn: &mut Vec<String>) -> Run {
                         "window.fullscreen" => (None, Some(&mut l.fullscreen)),
                         "draw.force_linear" => (None, Some(&mut l.force_linear)),
                         "draw.distance_blur" => (None, Some(&mut l.distance_blur)),
+                        "draw.gpu_decode" => (None, Some(&mut l.gpu_decode)),
                         _ => {
                             bad(&key, "a known setting");
                             continue;
@@ -303,6 +310,7 @@ mod tests {
                 force_linear: Some(false),
                 scale: Some(2),
                 distance_blur: Some(false),
+                gpu_decode: None,
             }
         );
     }
@@ -409,6 +417,12 @@ mod tests {
         assert!(blur(None).draw_env(&no_blur, |_| false).is_empty());
         let mine = |k: &str| k == "XENON_PS_CONSTANTS";
         assert!(blur(Some(false)).draw_env(&no_blur, mine).is_empty());
+        let cpu = Layer {
+            gpu_decode: Some(false),
+            ..Layer::default()
+        };
+        let want = ("XENON_GPU_TEXTURE_DECODE", "0".to_string());
+        assert_eq!(cpu.draw_env(&[], |_| false), [want]);
     }
 
     #[test]
