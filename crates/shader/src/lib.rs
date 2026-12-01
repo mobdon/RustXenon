@@ -55,7 +55,13 @@
 //!   and Xenia asserts).
 //! - Texture fetch slot `n` binds `@group(1) @binding(2n)` as
 //!   `texture_2d<f32>` and `@group(1) @binding(2n+1)` as `sampler`, only for
-//!   the slots in [`ShaderInfo::textures_used`]. The drawer applies the
+//!   the slots in [`ShaderInfo::textures_used`]. A slot fetched as 3D or
+//!   stacked ([`ShaderInfo::textures_3d_or_stacked`]) binds `@binding(2n)`
+//!   as `texture_2d_array<f32>` (a stacked texture's slices) and also
+//!   `@binding(TEXTURE_3D_BINDING + n)` as `texture_3d<f32>`
+//!   ([`TEXTURE_3D_BINDING`]); the fetch constant's dimension picks which
+//!   one is sampled. 1D and cube fetches fail with [`Error::Unsupported`].
+//!   The drawer applies the
 //!   fetch constant's swizzle and converts signed components (sign 1) when
 //!   it uploads the texture, so the host filters signed values; the texture
 //!   the shader samples holds those swizzled, signed-converted texels.
@@ -134,5 +140,6 @@ pub use wgsl::{
     translate, translate_with, watchdog_steps, Error, Group0, ParamGen, ParamGenPrimitive,
     ShaderInfo, ShaderStage, Translated, VertexFetchReach, DEPTH_MEMBER, DEPTH_STORE,
     DYNAMIC_VS_ENTRY, PIXEL_FLOAT_CONSTS_BINDING, PIXEL_FLOAT_CONST_BASE, RECORD_ADDRESS_QUAD,
-    RECORD_LOCATION, RECORD_VS_ENTRY, TEMP_REGISTERS, VERTEX_FLOAT_CONSTS_BINDING, WATCHDOG_STEPS,
+    RECORD_LOCATION, RECORD_VS_ENTRY, TEMP_REGISTERS, TEXTURE_3D_BINDING,
+    VERTEX_FLOAT_CONSTS_BINDING, WATCHDOG_STEPS,
 };

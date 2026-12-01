@@ -1529,7 +1529,8 @@ struct PipelineKey {
         Option<wgpu::StencilState>,
     )>,
     cull: (wgpu::FrontFace, Option<wgpu::Face>),
-    textures: u32,
+    /// The texture slots, as [`key_bits`] gives them.
+    textures: u64,
 }
 
 /// The [`Drawer::pipelines`] entry the last draw found, so the next draw
@@ -1759,11 +1760,11 @@ struct Manifest {
 
 /// A draw's texture slot mask and its slots' views and samplers, in slot
 /// order.
-type TextureGroupKey = (u32, Vec<(wgpu::TextureView, wgpu::Sampler)>);
+type TextureGroupKey = (u64, Vec<(wgpu::TextureView, wgpu::Sampler)>);
 
 /// A draw's texture slot mask, and the fetch constants of those slots with
 /// each slot's packed fetch filter overrides ([`pack_filters`]).
-type TextureSetKey = (u32, Vec<([u32; 6], u32)>);
+type TextureSetKey = (u64, Vec<([u32; 6], u32)>);
 
 /// The [`Drawer::texture_sets`] entry the last draw bound: the next draw
 /// with the same key binds it without a lookup while the entry is valid
@@ -1796,6 +1797,42 @@ type TextureSet = (
     Vec<([u32; 6], u64)>,
     u64,
 );
+
+/// The views group 1 binds for texture `view` in a slot whose fetches are
+/// 3D or stacked (`volume`) or 2D, as the shaders declare them (see
+/// [`ShaderInfo::textures_3d_or_stacked`]): a `texture_2d` (slice 0 of a
+/// stacked texture; zeros for a 3D one), else a `texture_2d_array` of every
+/// slice and a `texture_3d`, with `zeros` (a 1x1 2D and a 1x1x1 3D view)
+/// as the one the texture is not.
+fn slot_views(
+    view: &wgpu::TextureView,
+    volume: bool,
+    (zero, zero_volume): (&wgpu::TextureView, &wgpu::TextureView),
+) -> (wgpu::TextureView, Option<wgpu::TextureView>) {
+    use wgpu::TextureViewDimension as V;
+    let texture = view.texture();
+    let as_view = |t: &wgpu::Texture, dimension, array_layer_count| {
+        t.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(dimension),
+            array_layer_count,
+            ..Default::default()
+        })
+    };
+    let solid = texture.dimension() == wgpu::TextureDimension::D3;
+    match (volume, solid) {
+        (false, true) => (zero.clone(), None),
+        (false, false) if texture.depth_or_array_layers() == 1 => (view.clone(), None),
+        (false, false) => (as_view(texture, V::D2, Some(1)), None),
+        (true, false) => (
+            as_view(texture, V::D2Array, None),
+            Some(zero_volume.clone()),
+        ),
+        (true, true) => (
+            as_view(zero.texture(), V::D2Array, None),
+            Some(view.clone()),
+        ),
+    }
+}
 
 /// A fetch instruction's filter overrides as one word: 0 for none, else
 /// bit 31 with mag, min, mip and aniso in bytes 0 to 3.
@@ -1849,14 +1886,27 @@ fn translate_words(
         .map_err(|e| e.to_string())
 }
 
+/// Bit `VOLUME_SLOTS_SHIFT + n` of a draw's texture mask: slot n is fetched
+/// as 3D or stacked ([`ShaderInfo::textures_3d_or_stacked`]), so its group 1
+/// bindings are a 2D array and a 3D texture. Bits 0..32 are the slots used.
+const VOLUME_SLOTS_SHIFT: u32 = 32;
+
 /// The pipeline key's fields that come from the two stages' translations:
 /// the interpolators the pixel stage reads and the vertex stage does not
-/// write, and the texture slots either fetches.
-fn key_bits(vs: &ShaderInfo, ps: &ShaderInfo) -> (u16, u32) {
+/// write, and the texture slots either fetches (with
+/// [`VOLUME_SLOTS_SHIFT`]'s bits).
+fn key_bits(vs: &ShaderInfo, ps: &ShaderInfo) -> (u16, u64) {
+    let volume = vs.textures_3d_or_stacked | ps.textures_3d_or_stacked;
     (
         ps.interpolators_read & !vs.interpolators_written,
-        vs.textures_used | ps.textures_used,
+        u64::from(vs.textures_used | ps.textures_used) | u64::from(volume) << VOLUME_SLOTS_SHIFT,
     )
+}
+
+/// Whether texture mask `mask` ([`key_bits`]) has slot `n` fetched as 3D
+/// or stacked.
+fn volume_slot(mask: u64, n: u32) -> bool {
+    mask >> (VOLUME_SLOTS_SHIFT + n) & 1 != 0
 }
 
 /// Whether a draw with these translations could ask for `key`: the key's
@@ -2281,7 +2331,7 @@ pub struct Drawer {
     pipeline_uses: u64,
     pipeline_cap: usize,
     pipeline_drops: u64,
-    texture_layouts: HashMap<u32, (wgpu::BindGroupLayout, wgpu::PipelineLayout)>,
+    texture_layouts: HashMap<u64, (wgpu::BindGroupLayout, wgpu::PipelineLayout)>,
     group0: wgpu::BindGroupLayout,
     clear_layout: wgpu::BindGroupLayout,
     clear_module: wgpu::ShaderModule,
@@ -2468,6 +2518,9 @@ pub struct Drawer {
     max_buffer: u64,
     /// 1x1 texture of zeros bound for a slot without a usable texture.
     zero_texture: wgpu::TextureView,
+    /// 1x1x1 3D texture of zeros, the 3D binding of a 3D-or-stacked slot
+    /// whose texture is not 3D.
+    zero_volume: wgpu::TextureView,
     zero_sampler: wgpu::Sampler,
     /// Whether `Rgba32Float` textures can be sampled with filtering; without
     /// it wide formats are uploaded as `Rgba16Float`.
@@ -4025,22 +4078,26 @@ impl Drawer {
         });
         let zero_sampler = device.create_sampler(&Default::default());
         // wgpu zero-initialises new textures, so nothing is written.
-        let zero_texture = device
-            .create_texture(&wgpu::TextureDescriptor {
-                label: Some("zero texture"),
-                size: wgpu::Extent3d {
-                    width: 1,
-                    height: 1,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            })
-            .create_view(&Default::default());
+        let zero = |dimension| {
+            device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some("zero texture"),
+                    size: wgpu::Extent3d {
+                        width: 1,
+                        height: 1,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                })
+                .create_view(&Default::default())
+        };
+        let zero_texture = zero(wgpu::TextureDimension::D2);
+        let zero_volume = zero(wgpu::TextureDimension::D3);
         let submitter = Submitter::new(device.clone(), queue.clone());
         let mut d = Drawer {
             gpu_adapter: adapter.clone(),
@@ -4144,6 +4201,7 @@ impl Drawer {
             arena_align: arena_align(&limits),
             max_buffer: limits.max_buffer_size,
             zero_texture,
+            zero_volume,
             zero_sampler,
             float32_filterable: required_features.contains(wgpu::Features::FLOAT32_FILTERABLE),
             clamp_to_border: required_features
@@ -4879,7 +4937,8 @@ impl Drawer {
     /// The host format and texels of each level (none for levels left as
     /// zeros) that the guest path uploads for fetch constant `constant`
     /// from its guest bytes `bytes` (the base's when it reads the base,
-    /// then each mip level's), read back from the GPU, with 32-bit float
+    /// then each mip level's), read back from the GPU (layer 0 of a stacked
+    /// or 3D texture), with 32-bit float
     /// textures filterable or not (`float32`); and whether the GPU decoded
     /// them ([`Drawer::gpu_texture_decode`]). For tests.
     #[doc(hidden)]
@@ -4912,7 +4971,8 @@ impl Drawer {
         let decoded = self.decode_levels(&fetch, bytes, base, base_len, &mips);
         self.float32_filterable = keep;
         let (host, levels, gpu) = decoded?;
-        let tex = self.upload_levels(host, bytes, &levels, wgpu::TextureUsages::COPY_SRC)?;
+        let shape = host_shape(&fetch);
+        let tex = self.upload_levels(host, shape, bytes, &levels, wgpu::TextureUsages::COPY_SRC)?;
         let mut enc = (self.pre.take())
             .unwrap_or_else(|| self.device.create_command_encoder(&Default::default()));
         let (bw, bh) = host.block_dimensions();
@@ -7418,24 +7478,33 @@ impl Drawer {
         Ok(m)
     }
 
-    fn texture_layout(&mut self, mask: u32) -> (wgpu::BindGroupLayout, wgpu::PipelineLayout) {
+    /// The texture bind group layout of draws with texture mask `mask`
+    /// ([`key_bits`]), and their pipeline layout.
+    fn texture_layout(&mut self, mask: u64) -> (wgpu::BindGroupLayout, wgpu::PipelineLayout) {
         let (device, group0) = (&self.device, &self.group0);
         self.texture_layouts
             .entry(mask)
             .or_insert_with(|| {
+                use wgpu::TextureViewDimension as V;
+                let vis = wgpu::ShaderStages::VERTEX_FRAGMENT;
+                let texture = |binding, view_dimension| wgpu::BindGroupLayoutEntry {
+                    binding,
+                    visibility: vis,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension,
+                        multisampled: false,
+                    },
+                    count: None,
+                };
                 let mut entries = Vec::new();
                 for n in (0..32).filter(|n| mask & (1 << n) != 0) {
-                    let vis = wgpu::ShaderStages::VERTEX_FRAGMENT;
-                    entries.push(wgpu::BindGroupLayoutEntry {
-                        binding: 2 * n,
-                        visibility: vis,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                            multisampled: false,
-                        },
-                        count: None,
-                    });
+                    if volume_slot(mask, n) {
+                        entries.push(texture(2 * n, V::D2Array));
+                        entries.push(texture(xenon_shader::TEXTURE_3D_BINDING + n, V::D3));
+                    } else {
+                        entries.push(texture(2 * n, V::D2));
+                    }
                     entries.push(wgpu::BindGroupLayoutEntry {
                         binding: 2 * n + 1,
                         visibility: vis,
@@ -7661,7 +7730,7 @@ impl Drawer {
     /// [`Drawer::texture_groups`] or made and kept there.
     fn texture_group(
         &mut self,
-        tex_mask: u32,
+        tex_mask: u64,
         textures: Vec<(wgpu::TextureView, wgpu::Sampler)>,
         g1_layout: &wgpu::BindGroupLayout,
     ) -> wgpu::BindGroup {
@@ -7672,9 +7741,15 @@ impl Drawer {
                 g.get().0.clone()
             }
             Entry::Vacant(v) => {
-                let slots = (0..32).filter(|n| tex_mask & (1 << n) != 0);
+                let slots: Vec<u32> = (0..32).filter(|n| tex_mask & (1 << n) != 0).collect();
+                let zeros = (&self.zero_texture, &self.zero_volume);
+                let views: Vec<_> = (slots.iter().zip(&v.key().1))
+                    .map(|(&n, (view, _))| slot_views(view, volume_slot(tex_mask, n), zeros))
+                    .collect();
                 let mut entries = Vec::new();
-                for (n, (view, sampler)) in slots.zip(&v.key().1) {
+                for ((&n, (_, sampler)), (view, view_3d)) in
+                    slots.iter().zip(&v.key().1).zip(&views)
+                {
                     entries.push(wgpu::BindGroupEntry {
                         binding: 2 * n,
                         resource: wgpu::BindingResource::TextureView(view),
@@ -7683,6 +7758,12 @@ impl Drawer {
                         binding: 2 * n + 1,
                         resource: wgpu::BindingResource::Sampler(sampler),
                     });
+                    if let Some(view_3d) = view_3d {
+                        entries.push(wgpu::BindGroupEntry {
+                            binding: xenon_shader::TEXTURE_3D_BINDING + n,
+                            resource: wgpu::BindingResource::TextureView(view_3d),
+                        });
+                    }
                 }
                 let g = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("draw group 1"),
@@ -8289,9 +8370,12 @@ impl Drawer {
         if width > self.max_dim || height > self.max_dim {
             return Err(format!("texture {width}x{height}"));
         }
-        // GPU bytes, the levels left as zeros included.
+        // GPU bytes, the levels left as zeros included (a layered texture
+        // has its base alone: mip_fetches lays out only single-slice 2D
+        // chains).
+        let shape = host_shape(fetch);
         let (bw, bh) = host.block_dimensions();
-        let block = u64::from(host.block_copy_size(None).unwrap_or(4));
+        let block = u64::from(host.block_copy_size(None).unwrap_or(4)) * u64::from(shape.1);
         let blocks = |w: u32, h: u32| u64::from(w.div_ceil(bw)) * u64::from(h.div_ceil(bh));
         let len: u64 = levels.iter().map(|&(w, h, _)| blocks(w, h) * block).sum();
         // Host texel bytes of the levels with texels, decoded here or there.
@@ -8316,7 +8400,7 @@ impl Drawer {
         let by = &mut report.timings.uploads_by_format[bucket];
         by.0 += 1;
         by.1 += uploaded;
-        let tex = self.upload_levels(host, bytes, &levels, wgpu::TextureUsages::empty())?;
+        let tex = self.upload_levels(host, shape, bytes, &levels, wgpu::TextureUsages::empty())?;
         let view = tex.create_view(&Default::default());
         let key_hash = hash_bytes(&to_bytes(&key.0)) ^ key.1;
         if self.texture_evicted.remove(&key_hash) {
@@ -8423,24 +8507,30 @@ impl Drawer {
     /// decoded from `bytes` (the guest bytes [`Drawer::texture_from`]
     /// takes) by compute passes recorded in `pre`, which runs before the
     /// open batch: the texture is new, so no draw recorded yet samples it.
-    /// `usage` adds to the texture's usages.
+    /// `shape`: the dimension and depth or array layers ([`host_shape`]),
+    /// which each level's CPU texels hold one after another. `usage` adds
+    /// to the texture's usages.
     fn upload_levels(
         &mut self,
         host: wgpu::TextureFormat,
+        (dimension, layers): (wgpu::TextureDimension, u32),
         bytes: &[u8],
         levels: &[(u32, u32, Option<Texels>)],
         usage: wgpu::TextureUsages,
     ) -> Result<wgpu::Texture, String> {
+        if layers > 1 && levels.len() > 1 {
+            return Err(format!("{layers}-layer texture with mip levels"));
+        }
         let tex = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("guest texture"),
             size: wgpu::Extent3d {
                 width: levels[0].0,
                 height: levels[0].1,
-                depth_or_array_layers: 1,
+                depth_or_array_layers: layers,
             },
             mip_level_count: levels.len() as u32,
             sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
+            dimension,
             format: host,
             usage: usage | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
@@ -8451,7 +8541,7 @@ impl Drawer {
             let size = wgpu::Extent3d {
                 width: *w,
                 height: *h,
-                depth_or_array_layers: 1,
+                depth_or_array_layers: layers,
             };
             let at = wgpu::TexelCopyTextureInfo {
                 texture: &tex,
@@ -8466,7 +8556,7 @@ impl Drawer {
                     let rows = h / host.block_dimensions().1;
                     let layout = wgpu::TexelCopyBufferLayout {
                         offset: 0,
-                        bytes_per_row: Some(data.len() as u32 / rows),
+                        bytes_per_row: Some(data.len() as u32 / (rows * layers)),
                         rows_per_image: Some(rows),
                     };
                     self.queue.write_texture(at, data, layout, size);
@@ -8968,6 +9058,11 @@ impl Drawer {
         let filters =
             |n: u32| vs_i.texture_filters[n as usize].or(ps_i.texture_filters[n as usize]);
         let both = vs_i.textures_used & ps_i.textures_used;
+        if both & (vs_i.textures_3d_or_stacked ^ ps_i.textures_3d_or_stacked) != 0 {
+            return unsupported(
+                "texture slot fetched as 2D by one stage, 3D or stacked by the other",
+            );
+        }
         let differ = (0..32)
             .any(|n| both & (1 << n) != 0 && vs_i.texture_filters[n] != ps_i.texture_filters[n]);
         if differ || (vs_i.texture_filter_conflicts | ps_i.texture_filter_conflicts) != 0 {
@@ -9317,7 +9412,12 @@ impl Drawer {
         let mut textures = Vec::new();
         if set.is_none() {
             for n in (0..32).filter(|n| tex_mask & (1 << n) != 0) {
-                textures.push(self.texture(n, filters(n), mem, report)?);
+                let (view, sampler) = self.texture(n, filters(n), mem, report)?;
+                let solid = view.texture().dimension() == wgpu::TextureDimension::D3;
+                if solid && !volume_slot(tex_mask, n) {
+                    report.warn("3D texture fetched as 2D drawn with zeros");
+                }
+                textures.push((view, sampler));
             }
         }
         self.timings.textures += lap(&mut t);
@@ -10884,23 +10984,26 @@ fn drop_stale<V>(
 }
 
 /// The base level of `fetch` from its guest bytes as host texels: host
-/// format, width, height and texel bytes. BC blocks when `bc` and
-/// [`bc_blocks`] takes them; Rgba8Unorm, or floats where
-/// [`host_texture_format`] picks them (32-bit ones with `float32`).
+/// format, width, height and texel bytes (every layer of
+/// [`host_shape`], one after another). BC blocks when `bc` and
+/// [`bc_blocks`] takes them (a 2D texture of one layer); Rgba8Unorm, or
+/// floats where [`host_texture_format`] picks them (32-bit ones with
+/// `float32`).
 fn decode_level(
     fetch: &xenon_texture::TextureFetch,
     bytes: &[u8],
     bc: bool,
     float32: bool,
 ) -> Result<(wgpu::TextureFormat, u32, u32, Vec<u8>), xenon_texture::Error> {
-    if bc {
+    let (dimension, layers) = host_shape(fetch);
+    if bc && dimension == wgpu::TextureDimension::D2 && layers == 1 {
         if let Some((format, blocks)) = bc_blocks(fetch, bytes)? {
             return Ok((format, fetch.width(), fetch.height(), blocks));
         }
     }
     let host = host_texture_format(fetch.format, fetch.sign, float32);
     if host == wgpu::TextureFormat::Rgba8Unorm {
-        let img = xenon_texture::decode_base_level(fetch, bytes)?;
+        let img = xenon_texture::decode_layers(fetch, bytes, layers)?;
         return Ok((host, img.width, img.height, img.rgba8));
     }
     use xenon_texture::TextureFormat as F;
@@ -10910,11 +11013,11 @@ fn decode_level(
     );
     if half && host == wgpu::TextureFormat::Rgba16Float {
         // Halves straight through: the f32 round trip is the identity for them.
-        let rgba = xenon_texture::decode_base_level_f16(fetch, bytes)?;
+        let rgba = xenon_texture::decode_layers_f16(fetch, bytes, layers)?;
         let data = rgba.iter().flat_map(|h| h.to_le_bytes()).collect();
         return Ok((host, fetch.width(), fetch.height(), data));
     }
-    let img = xenon_texture::decode_base_level_f32(fetch, bytes)?;
+    let img = xenon_texture::decode_layers_f32(fetch, bytes, layers)?;
     let data = if host == wgpu::TextureFormat::Rgba32Float {
         img.rgba.iter().flat_map(|v| v.to_le_bytes()).collect()
     } else {
@@ -10924,6 +11027,20 @@ fn decode_level(
             .collect()
     };
     Ok((host, img.width, img.height, data))
+}
+
+/// The host texture `fetch` decodes to: 3D for a 3D texture, else 2D; and
+/// its depth or array layers, the slices of a stacked texture. Guest sizes
+/// (at most 2048 x 2048 x 1024, 64 slices) fit any WebGPU adapter's limits.
+// shortcut: a cube texture is face 0 alone, a 2D texture, as cube fetches
+// are not translated; upload all six faces as a cube once they are.
+fn host_shape(fetch: &xenon_texture::TextureFetch) -> (wgpu::TextureDimension, u32) {
+    use xenon_texture::Dimension;
+    match fetch.dimension {
+        Dimension::D3 => (wgpu::TextureDimension::D3, fetch.depth()),
+        Dimension::Cube => (wgpu::TextureDimension::D2, 1),
+        _ => (wgpu::TextureDimension::D2, fetch.depth()),
+    }
 }
 
 /// Whether the guest path reads the base level of `fetch`: not when its

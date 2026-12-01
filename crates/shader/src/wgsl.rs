@@ -85,6 +85,12 @@ pub struct ShaderInfo {
     /// Bit n: texture fetch slot n is sampled (bindings 2n and 2n+1 of
     /// group 1 are declared).
     pub textures_used: u32,
+    /// Bit n: slot n is fetched as 3D or stacked (a subset of
+    /// [`Self::textures_used`]). Binding 2n is then a `texture_2d_array` (a
+    /// stacked texture's slices) and binding [`TEXTURE_3D_BINDING`] + n a
+    /// `texture_3d`; the fetch constant's dimension picks the one sampled,
+    /// so the drawer binds zeros as the other.
+    pub textures_3d_or_stacked: u32,
     /// Entry n: the mag, min, mip and aniso filter fields of slot n's
     /// fetches when they override the fetch constant's (3, 3, 3 and 7 keep
     /// its value); `None` when they all keep it. The drawer's sampler
@@ -174,6 +180,15 @@ pub struct Translated {
 pub const VERTEX_FLOAT_CONSTS_BINDING: u32 = 4;
 /// `@group(0)` binding of the pixel stage's float constants.
 pub const PIXEL_FLOAT_CONSTS_BINDING: u32 = 5;
+/// `@group(1)` binding of slot n's `texture_3d` is this plus n, for the
+/// slots in [`ShaderInfo::textures_3d_or_stacked`]: past the 64 bindings of
+/// the 32 slots' textures and samplers.
+pub const TEXTURE_3D_BINDING: u32 = 64;
+
+/// A fetch instruction's filter field that takes the fetch constant's.
+const FILTER_FROM_FETCH_CONSTANT: u32 = 3;
+/// `TextureFilter` linear.
+const FILTER_LINEAR: u32 = 1;
 
 /// How a module reads its draw's data in `@group(0)` (see the crate docs).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -671,6 +686,45 @@ fn xe_host_texels(size: vec2<f32>, host: vec2<u32>) -> vec2<f32> {
     let k = h.x / size.x;
     let scaled = k > 1.0 && k == floor(k) && h.y == size.y * k;
     return select(size, h, scaled);
+}
+";
+
+// The 3D-or-stacked fetches' helpers. The fetch instruction cannot tell a
+// 3D texture from a stacked one; the fetch constant's dimension (dword 5
+// bits 9..10) can, as in Xenia's 3D-or-stacked fetch.
+// shortcut: slices past a stack clamp to its ends whatever the fetch
+// constant's z clamp mode (wrap included); apply the mode if a title wraps
+// its slices.
+const VOLUME_TFETCH_PRELUDE: &str = "
+fn xe_tfetch_is_3d(w5: u32) -> bool {
+    return extractBits(w5, 9u, 2u) == 2u;
+}
+
+// The guest base level width, height and depth of fetch constant dwords 2
+// and 5: 11, 11 and 10 bits for a 3D texture, else 13, 13 and 6 for the
+// slices of a stacked one (xe_gpu_texture_fetch_t).
+fn xe_tfetch_size_3d(w2: u32, w5: u32) -> vec3<f32> {
+    if (xe_tfetch_is_3d(w5)) {
+        let s = vec3<u32>(extractBits(w2, 0u, 11u), extractBits(w2, 11u, 11u), extractBits(w2, 22u, 10u));
+        return vec3<f32>(s + 1u);
+    }
+    let s = vec3<u32>(extractBits(w2, 0u, 13u), extractBits(w2, 13u, 13u), extractBits(w2, 26u, 6u));
+    return vec3<f32>(s + 1u);
+}
+
+// The two slices of a stacked texture a fetch at normalized depth z blends,
+// and the second one's weight: with a linear volume filter the slices whose
+// centres are either side of z * depth, else the slice z * depth falls in
+// (twice, weight 0). Slices past the stack clamp to its ends.
+fn xe_stacked_layers(z: f32, depth: f32, linear: bool) -> vec3<f32> {
+    let last = depth - 1.0;
+    if (!linear) {
+        let l = clamp(floor(z * depth), 0.0, last);
+        return vec3<f32>(l, l, 0.0);
+    }
+    let t = z * depth - 0.5;
+    let l = floor(t);
+    return vec3<f32>(clamp(l, 0.0, last), clamp(l + 1.0, 0.0, last), t - l);
 }
 ";
 
@@ -1604,33 +1658,131 @@ impl Gen {
             | TextureOp::GetGradients => return self.texture_register_op(t),
             _ => return Self::unsupported(format!("texture instruction {:?}", t.op)),
         }
-        if t.dim != TextureDim::D2 {
-            return Self::unsupported(format!("{:?} texture fetch (only 2D is handled)", t.dim));
-        }
+        let volume = match t.dim {
+            TextureDim::D2 => false,
+            TextureDim::D3OrStacked => true,
+            // shortcut: 1D and cube fetches fail, so their draws are skipped;
+            // translate them when a title needs them (a cube turns the cube
+            // instruction's face coordinates back into a direction, and the
+            // drawer uploads all six faces as a cube view).
+            _ => {
+                return Self::unsupported(format!(
+                    "{:?} texture fetch (only 2D, 3D and stacked are handled)",
+                    t.dim
+                ))
+            }
+        };
         // As Xenia: register gradients only count with computed LOD; they
         // also give the vertex stage a computed LOD.
         let grad_lod = t.use_computed_lod && t.use_register_gradients;
         let n = t.slot;
-        // Volume filters are left out: only 2D fetches get here.
+        let slot_bit = 1 << n;
+        if self.info.textures_used & slot_bit != 0
+            && (self.info.textures_3d_or_stacked & slot_bit != 0) != volume
+        {
+            return Self::unsupported(format!(
+                "texture slot {n} fetched both as 2D and as 3D or stacked"
+            ));
+        }
+        // shortcut: the volume filters reach only the blend between a stacked
+        // texture's slices (see volume_sample); the sampler filters a 3D
+        // texture's depth as its width. Key samplers on them if a title
+        // filters depth apart from width.
         let filters = [t.mag_filter, t.min_filter, t.mip_filter, t.aniso_filter].map(|f| f as u8);
         let filters = (filters != [3, 3, 3, 7]).then_some(filters);
         let slot = &mut self.info.texture_filters[n as usize];
-        if self.info.textures_used & (1 << n) == 0 {
+        if self.info.textures_used & slot_bit == 0 {
             *slot = filters;
         } else if *slot != filters {
-            self.info.texture_filter_conflicts |= 1 << n;
+            self.info.texture_filter_conflicts |= slot_bit;
         }
-        self.info.textures_used |= 1 << n;
+        self.info.textures_used |= slot_bit;
+        if volume {
+            self.info.textures_3d_or_stacked |= slot_bit;
+        }
         if let Some(v) = t.predicate {
             self.line(&format!("if (p0 == {v}) {{"));
         } else {
             self.line("{");
         }
-        let src = temp_ref(t.src, t.src_relative);
-        let sw: String = (0..2)
+        if volume {
+            self.volume_coord(t);
+        } else {
+            self.plane_coord(t);
+        }
+        // LOD bias: the fetch constant's (dword 4 bits 12..21, signed, 1/32
+        // steps; Xenia xenos.h xe_gpu_texture_fetch_t), the register LOD if
+        // used, then the instruction's (1/16 steps), as
+        // spirv_shader_translator_fetch.cc adds them.
+        self.line(&format!(
+            "let lod = f32(extractBits(bitcast<i32>({}), 12u, 10u)) / 32.0{} + {};",
+            fetch_dword(n * 6 + 4),
+            if t.use_register_lod { " + tf_lod" } else { "" },
+            flit(t.lod_bias as f32 / 16.0)
+        ));
+        if grad_lod
+            || t.use_register_lod
+            || !(t.use_computed_lod && self.stage == ShaderStage::Pixel)
+        {
+            self.info.texture_explicit_lod |= slot_bit;
+        }
+        if t.lod_bias != 0 {
+            self.info.texture_lod_bias |= slot_bit;
+        }
+        let pixel = self.stage == ShaderStage::Pixel;
+        // The sampling call of `tex` at `coords`; register gradients take
+        // the components `grad` and, with coordinates in texels, are divided
+        // by `size`.
+        let sample = |tex: &str, coords: &str, grad: &str, size: &str| {
+            if grad_lod {
+                // Register gradients scaled by 2^lod (Xenia's gradient form
+                // of the bias), normalized when the coordinates are in texels.
+                let norm = if t.unnormalized {
+                    format!(" / {size}")
+                } else {
+                    String::new()
+                };
+                format!(
+                    "textureSampleGrad({tex}, samp{n}, {coords}, tf_grad_h{grad} * exp2(lod){norm}, tf_grad_v{grad} * exp2(lod){norm})"
+                )
+            } else if t.use_computed_lod && pixel {
+                format!("textureSampleBias({tex}, samp{n}, {coords}, lod)")
+            } else {
+                // No derivatives in the vertex stage; without computed LOD
+                // the bias is the LOD.
+                format!("textureSampleLevel({tex}, samp{n}, {coords}, lod)")
+            }
+        };
+        let sampled = if volume {
+            self.volume_sample(t, &sample);
+            "tv".to_string()
+        } else {
+            sample(&format!("tex{n}"), "uv", ".xy", "size")
+        };
+        self.line(&format!(
+            "let v = xe_tfetch_sign_bias({sampled}, {}, {});",
+            fetch_dword(n * 6),
+            fetch_dword(n * 6 + 3)
+        ));
+        self.fetch_store(t.dest, t.dest_relative, t.dest_swizzle);
+        self.line("}");
+        Ok(())
+    }
+
+    /// The source swizzle's first `count` components of a texture fetch's
+    /// coordinate register.
+    fn fetch_coord(t: &TextureFetch, count: u32) -> String {
+        let sw: String = (0..count)
             .map(|c| comp((t.src_swizzle >> (2 * c)) & 3))
             .collect();
-        let mut coord = format!("{src}.{sw}");
+        format!("{}.{sw}", temp_ref(t.src, t.src_relative))
+    }
+
+    /// Writes `uv`, a 2D fetch's normalized coordinates (and `size`, the
+    /// guest size, when the fetch needs it).
+    fn plane_coord(&mut self, t: &TextureFetch) {
+        let n = t.slot;
+        let mut coord = Self::fetch_coord(t, 2);
         let needs_size = t.unnormalized || t.offset[0] != 0 || t.offset[1] != 0;
         if needs_size {
             self.line(&format!(
@@ -1658,47 +1810,68 @@ impl Gen {
             );
         }
         self.line(&format!("let uv = {coord};"));
-        // LOD bias: the fetch constant's (dword 4 bits 12..21, signed, 1/32
-        // steps; Xenia xenos.h xe_gpu_texture_fetch_t), the register LOD if
-        // used, then the instruction's (1/16 steps), as
-        // spirv_shader_translator_fetch.cc adds them.
+    }
+
+    /// Writes `size`, the guest width, height and depth, and `uvw`, the
+    /// normalized coordinates of a 3D-or-stacked fetch. The drawer holds
+    /// these textures at their guest size, so offsets are in guest texels.
+    fn volume_coord(&mut self, t: &TextureFetch) {
+        let n = t.slot;
         self.line(&format!(
-            "let lod = f32(extractBits(bitcast<i32>({}), 12u, 10u)) / 32.0{} + {};",
-            fetch_dword(n * 6 + 4),
-            if t.use_register_lod { " + tf_lod" } else { "" },
-            flit(t.lod_bias as f32 / 16.0)
+            "let size = xe_tfetch_size_3d({}, {});",
+            fetch_dword(n * 6 + 2),
+            fetch_dword(n * 6 + 5)
         ));
-        if grad_lod
-            || t.use_register_lod
-            || !(t.use_computed_lod && self.stage == ShaderStage::Pixel)
-        {
-            self.info.texture_explicit_lod |= 1 << n;
+        let mut coord = Self::fetch_coord(t, 3);
+        if t.unnormalized {
+            coord = format!("({coord}) / size");
         }
-        if t.lod_bias != 0 {
-            self.info.texture_lod_bias |= 1 << n;
+        if t.offset != [0; 3] {
+            let [x, y, z] = t.offset.map(|o| flit(o as f32 * 0.5));
+            coord = format!("{coord} + vec3<f32>({x}, {y}, {z}) / size");
         }
-        let sample = if grad_lod {
-            // Register gradients scaled by 2^lod (Xenia's gradient form of
-            // the bias), normalized when the coordinates are in texels.
-            let norm = if t.unnormalized { " / size" } else { "" };
-            format!(
-                "textureSampleGrad(tex{n}, samp{n}, uv, tf_grad_h.xy * exp2(lod){norm}, tf_grad_v.xy * exp2(lod){norm})"
-            )
-        } else if t.use_computed_lod && self.stage == ShaderStage::Pixel {
-            format!("textureSampleBias(tex{n}, samp{n}, uv, lod)")
-        } else {
-            // No derivatives in the vertex stage; without computed LOD the
-            // bias is the LOD.
-            format!("textureSampleLevel(tex{n}, samp{n}, uv, lod)")
+        self.line(&format!("let uvw = {coord};"));
+    }
+
+    /// Writes `tv`, the texels a 3D-or-stacked fetch samples with `sample`
+    /// (see [`Self::tfetch`]): from `tex3d<n>` when the fetch constant is
+    /// 3D, else from the slices of `tex<n>` that `xe_stacked_layers` picks.
+    fn volume_sample(
+        &mut self,
+        t: &TextureFetch,
+        sample: &dyn Fn(&str, &str, &str, &str) -> String,
+    ) {
+        let n = t.slot;
+        // shortcut: the slices blend by the magnification volume filter,
+        // also when minifying (WGSL cannot query the LOD that picks one);
+        // pick by an estimated LOD if a title sets the two apart.
+        let linear = match t.vol_mag_filter {
+            FILTER_FROM_FETCH_CONSTANT => {
+                format!("extractBits({}, 0u, 1u) == 1u", fetch_dword(n * 6 + 4))
+            }
+            f => (f == FILTER_LINEAR).to_string(),
+        };
+        self.line("var tv: vec4<f32>;");
+        self.line(&format!(
+            "if (xe_tfetch_is_3d({})) {{",
+            fetch_dword(n * 6 + 5)
+        ));
+        let solid = sample(&format!("tex3d{n}"), "uvw", "", "size");
+        self.line(&format!("tv = {solid};"));
+        self.line("} else {");
+        self.line(&format!(
+            "let layers = xe_stacked_layers(uvw.z, size.z, {linear});"
+        ));
+        let slice = |layer: char| {
+            let coords = format!("uvw.xy, i32(layers.{layer})");
+            sample(&format!("tex{n}"), &coords, ".xy", "size.xy")
         };
         self.line(&format!(
-            "let v = xe_tfetch_sign_bias({sample}, {}, {});",
-            fetch_dword(n * 6),
-            fetch_dword(n * 6 + 3)
+            "tv = mix({}, {}, layers.z);",
+            slice('x'),
+            slice('y')
         ));
-        self.fetch_store(t.dest, t.dest_relative, t.dest_swizzle);
         self.line("}");
-        Ok(())
     }
 
     fn finish(&self, cf_count: u32, max_steps: u32) -> String {
@@ -1778,14 +1951,30 @@ fn cnst(i: i32) -> vec4<f32> {
         if self.info.textures_used != 0 {
             s.push_str(TFETCH_PRELUDE);
         }
+        if self.info.textures_3d_or_stacked != 0 {
+            s.push_str(VOLUME_TFETCH_PRELUDE);
+        }
         for n in 0..32 {
             if self.info.textures_used & (1 << n) != 0 {
+                let volume = self.info.textures_3d_or_stacked & (1 << n) != 0;
+                let kind = if volume {
+                    "texture_2d_array"
+                } else {
+                    "texture_2d"
+                };
                 let _ = write!(
                     s,
-                    "\n@group(1) @binding({}) var tex{n}: texture_2d<f32>;\n@group(1) @binding({}) var samp{n}: sampler;\n",
+                    "\n@group(1) @binding({}) var tex{n}: {kind}<f32>;\n@group(1) @binding({}) var samp{n}: sampler;\n",
                     2 * n,
                     2 * n + 1
                 );
+                if volume {
+                    let binding = TEXTURE_3D_BINDING + n;
+                    let _ = writeln!(
+                        s,
+                        "@group(1) @binding({binding}) var tex3d{n}: texture_3d<f32>;"
+                    );
+                }
             }
         }
         s.push('\n');

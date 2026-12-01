@@ -411,6 +411,106 @@ fn textured_quad_samples_tiled_texture() {
     }
 }
 
+/// A 3D-or-stacked fetch over a 32x32 quad at depth u (the coordinates are
+/// (u, v, u)) of a two-slice texture, slice 0 red and slice 1 green: a
+/// stacked texture samples the slice u * 2 falls in with a point volume
+/// filter and blends the two with a linear one; a 3D texture does the same
+/// through its nearest-filtered depth. Both decode every slice.
+#[test]
+fn stacked_and_3d_textures_sample_their_slices() {
+    use xenon_shader::asm::*;
+    use xenon_shader::ucode::*;
+    let Some(mut d) = drawer() else { return };
+    let mut mem = memory();
+    let n = 32u32;
+    let (red, green) = ([255, 0, 0, 255], [0, 255, 0, 255]);
+    let slice_color = |z: u32| if z == 0 { red } else { green };
+    // Two tiled slices, a 4 KB page each.
+    for z in 0..2 {
+        let linear: Vec<u8> = (0..n * n).flat_map(|_| slice_color(z)).collect();
+        let tiled = tile::tile_2d(&linear, n, n, n, 4).unwrap();
+        mem.data[(TEXTURE + z * 0x1000) as usize..][..tiled.len()].copy_from_slice(&tiled);
+    }
+    let q = n as f32;
+    let verts: Vec<u32> = [(0.0, 0.0), (q, 0.0), (q, q), (0.0, q)]
+        .iter()
+        .flat_map(|&(x, y)| [f(x), f(y), f(0.0), f(x / q), f(y / q)])
+        .collect();
+    mem.write_words(VERTS, &verts);
+    let mut tf = TextureFetch::fetch_2d(1, 0, 1);
+    tf.dim = TextureDim::D3OrStacked;
+    tf.src_swizzle = 0b00_01_00; // u, v, u
+    let ps = assemble(
+        &[exec(0, 2, true)],
+        &[
+            Instr::Fetch(FetchInstr::Texture(tf)),
+            export(0, AluSrc::temp(1, SWZ_XYZW)),
+        ],
+    );
+    let swizzle_rgba = (1 << 3) | (2 << 6) | (3 << 9);
+    let clamp_xyz = (2 << 10) | (2 << 13) | (2 << 16);
+    let stacked = [
+        2 | clamp_xyz | ((n >> 5) << 22) | (1 << 31), // tiled
+        6 | (1 << 10) | TEXTURE,                      // 8_8_8_8, stacked
+        (n - 1) | ((n - 1) << 13) | (1 << 26),        // two slices
+        swizzle_rgba << 1,                            // point filters
+        0,                                            // point volume filters
+        1 << 9,                                       // 2D or stacked
+    ];
+    let draw = |d: &mut TestDrawer, mem: &mut xenon_gpu::SliceMemory, fetch: &[u32; 6]| {
+        let mut s = Stream::default();
+        s.setup()
+            .resolve(mem, W, H, false, Some((rgba(CLEAR), 0)))
+            .shader(false, &vs_uv())
+            .shader(true, &ps)
+            .vertex_fetch(0, VERTS, 20)
+            .regs(SHADER_CONSTANT_FETCH + 6, fetch)
+            .draw_auto(PRIM_QUAD_LIST, 4);
+        let report = run(d, &s, mem);
+        assert_eq!(report.draws, 1, "{report:?}");
+        assert!(report.unsupported.is_empty(), "{report:?}");
+        d.read_render_target(COLOR_KEY, 0, 0, W, H).unwrap()
+    };
+    // Point volume filter: slice floor(u * 2).
+    let img = draw(&mut d, &mut mem, &stacked);
+    for x in 0..n {
+        let want = slice_color(u32::from(x >= n / 2));
+        assert_eq!(px(&img, W, x, 7), want, "column {x}");
+    }
+
+    // Linear volume filter: the slices either side of u * 2 - 0.5, clamped
+    // to the stack; column 15 (u = 15.5 / 32) is 0.46875 green.
+    let mut linear = stacked;
+    linear[4] = 1;
+    let img = draw(&mut d, &mut mem, &linear);
+    assert_eq!(px(&img, W, 2, 7), red);
+    assert_eq!(px(&img, W, 30, 7), green);
+    let mid = px(&img, W, 15, 7);
+    assert!(near(mid, [135, 120, 0, 255], 1), "{mid:?}");
+
+    // The same slices as a tiled 3D texture.
+    let extent = tile::tiled_extent_3d(n, n, 2, n, n, 4).unwrap() as usize;
+    let mut volume = vec![0u8; extent];
+    for z in 0..2 {
+        for y in 0..n {
+            for x in 0..n {
+                let at = tile::tiled_offset_3d(x, y, z, n, n, 2) as usize;
+                volume[at..at + 4].copy_from_slice(&slice_color(z));
+            }
+        }
+    }
+    mem.data[TEXTURE as usize..][..extent].copy_from_slice(&volume);
+    let mut solid = stacked;
+    solid[1] = 6 | TEXTURE;
+    solid[2] = (n - 1) | ((n - 1) << 11) | (1 << 22);
+    solid[5] = 2 << 9;
+    let img = draw(&mut d, &mut mem, &solid);
+    for x in 0..n {
+        let want = slice_color(u32::from(x >= n / 2));
+        assert_eq!(px(&img, W, x, 7), want, "column {x}");
+    }
+}
+
 /// A tiled 8_8_8_8 texture with a mip page: a 32x32 red base and a 16x16
 /// green level 1. Drawn texel for texel it samples the base; drawn at 8x8
 /// (LOD 2, clamped to the last level) it samples level 1. Both levels are
