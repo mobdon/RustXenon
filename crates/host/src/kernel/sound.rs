@@ -337,14 +337,22 @@ pub fn finish() {
 /// written and samples dropped at either cap; with a speaker, the ms of
 /// silence it played (underflow) and of sound it dropped (overflow); then
 /// the title's decoder kicks and locks, the times it moved a context's
-/// read position, and frames FFmpeg rejected, all since the start.
+/// read position, and frames FFmpeg rejected, all since the start. A lock
+/// that stays taken makes it say which one is busy (see [`lock_briefly`]).
 pub fn line() -> String {
-    let (n, q, d) = CTXS.lock().unwrap().as_ref().map_or((0, 0, 0), |m| {
+    let Some(ctxs) = lock_briefly(&CTXS) else {
+        return "audio decoder contexts busy".into();
+    };
+    let (n, q, d) = ctxs.as_ref().map_or((0, 0, 0), |m| {
         m.values().fold((0, 0, 0), |(n, q, d), c| {
             (n + 1, q + c.stream.queued(), d + c.stream.dropped)
         })
     });
-    let (mq, md, secs, sp) = OUT.lock().unwrap().as_ref().map_or((0, 0, 0, None), |o| {
+    drop(ctxs);
+    let Some(out) = lock_briefly(&OUT) else {
+        return "audio output busy".into();
+    };
+    let (mq, md, secs, sp) = out.as_ref().map_or((0, 0, 0, None), |o| {
         (
             o.mixer.queued_total() * 4,
             o.mixer.dropped,
@@ -352,6 +360,7 @@ pub fn line() -> String {
             o.speaker.as_ref().and_then(Speaker::counts_ms),
         )
     });
+    drop(out);
     let sp = sp.map_or(String::new(), |(u, o)| {
         format!(", speaker underflow {u} ms overflow {o} ms")
     });
@@ -365,4 +374,26 @@ pub fn line() -> String {
         RESTARTS.load(Ordering::Relaxed),
         ERRORS.load(Ordering::Relaxed),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    /// With the output lock held (as by a thread stopped in the mixer), the
+    /// line says so instead of waiting for it.
+    #[test]
+    fn line_names_a_held_lock_instead_of_waiting() {
+        let held = super::OUT.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(super::line()));
+        let line = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the line waited for the held lock");
+        assert_eq!(line, "audio output busy");
+        drop(held);
+        let line = super::line();
+        assert!(
+            line.starts_with("audio ") && !line.contains("busy"),
+            "{line}"
+        );
+    }
 }

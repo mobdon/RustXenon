@@ -2512,3 +2512,23 @@ fn hardware_info_has_six_processors_and_no_flags() {
     assert_ne!(device, 0);
     assert_eq!(rt.mem.read_u32(device), 0);
 }
+
+/// With a heap's lock held (as by a thread stopped while allocating), the
+/// memory line names that heap busy instead of waiting for it.
+#[test]
+fn usage_line_names_a_held_heap_instead_of_waiting() {
+    let _e = env();
+    let held = kernel::k().virt.lock().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(kernel::k().usage_line()));
+    let line = rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the line waited for the held lock");
+    assert!(line.starts_with("virtual busy, physical "), "{line}");
+    drop(held);
+    let line = kernel::k().usage_line();
+    assert!(
+        line.starts_with("virtual ") && !line.contains("busy"),
+        "{line}"
+    );
+}

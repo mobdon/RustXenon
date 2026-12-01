@@ -205,21 +205,50 @@ impl Kernel {
         a
     }
 
+    /// Use of the three heaps, for the run log. A heap whose lock stays
+    /// taken reads "busy" (see [`lock_briefly`]).
     pub fn usage_line(&self) -> String {
-        let mb = |h: &Mutex<Heap>| {
-            let (u, p, t) = h.lock().unwrap().usage();
-            format!(
-                "{} {}/{} MB (peak {})",
-                h.lock().unwrap().name,
-                u >> 20,
-                t >> 20,
-                p >> 20
-            )
+        // Named here, not from the heap, so a busy one is named too.
+        let used = |name: &str, h: &Mutex<Heap>, shift: u32, unit: &str| match lock_briefly(h) {
+            Some(h) => {
+                let (u, p, t) = h.usage();
+                format!(
+                    "{name} {}/{} {unit} (peak {})",
+                    u >> shift,
+                    t >> shift,
+                    p >> shift
+                )
+            }
+            None => format!("{name} busy"),
         };
         // The pool is small and leaks there are small, so it is in KB.
-        let (u, p, t) = self.pool.lock().unwrap().usage();
-        let pool = format!("pool {}/{} KB (peak {})", u >> 10, t >> 10, p >> 10);
-        format!("{}, {}, {pool}", mb(&self.virt), mb(&self.phys))
+        format!(
+            "{}, {}, {}",
+            used("virtual", &self.virt, 20, "MB"),
+            used("physical", &self.phys, 20, "MB"),
+            used("pool", &self.pool, 10, "KB")
+        )
+    }
+}
+
+/// How long a report line waits for a lock before it calls it busy. The
+/// kernel and the mixer hold these locks for well under a millisecond.
+const REPORT_LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// `m` locked, or `None` when it stays taken for [`REPORT_LOCK_WAIT`]. For
+/// report lines: a thread that stops runs the stop report from the panic
+/// hook, before unwinding frees its locks, so a plain `lock` of one it holds
+/// would never return. A poisoned lock is still read.
+pub fn lock_briefly<T>(m: &Mutex<T>) -> Option<std::sync::MutexGuard<'_, T>> {
+    use std::sync::TryLockError;
+    let until = std::time::Instant::now() + REPORT_LOCK_WAIT;
+    loop {
+        match m.try_lock() {
+            Ok(g) => return Some(g),
+            Err(TryLockError::Poisoned(e)) => return Some(e.into_inner()),
+            Err(TryLockError::WouldBlock) if std::time::Instant::now() >= until => return None,
+            Err(TryLockError::WouldBlock) => std::thread::sleep(REPORT_LOCK_WAIT / 20),
+        }
     }
 }
 
@@ -511,4 +540,31 @@ pub fn call_report() -> Vec<(String, u64)> {
         .collect();
     v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A held lock is given up after the wait; a poisoned one is still read.
+    #[test]
+    fn lock_briefly_gives_up_on_a_held_lock_and_reads_a_poisoned_one() {
+        let m = std::sync::Arc::new(Mutex::new(5));
+        let held = m.lock().unwrap();
+        let t = std::time::Instant::now();
+        assert!(lock_briefly(&m).is_none());
+        assert!(t.elapsed() >= REPORT_LOCK_WAIT);
+        drop(held);
+        assert_eq!(lock_briefly(&m).map(|g| *g), Some(5));
+        let m2 = m.clone();
+        // resume_unwind skips the panic hook, whose backtrace (with
+        // RUST_BACKTRACE set) would upset the Rust heap test running beside.
+        let _ = std::thread::spawn(move || {
+            let _g = m2.lock().unwrap();
+            std::panic::resume_unwind(Box::new("poisons the lock"));
+        })
+        .join();
+        assert!(m.is_poisoned());
+        assert_eq!(lock_briefly(&m).map(|g| *g), Some(5));
+    }
 }

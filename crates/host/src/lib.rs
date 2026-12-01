@@ -1003,14 +1003,36 @@ fn stop(why: &str) -> ! {
     lines.push("The full report follows in rustxenon-play.log.".into());
     // The kernel is installed before RT is set; without it there is
     // nothing to report.
-    if RT.get().is_some() {
-        report();
+    if RT.get().is_some() && !finishes_within(STOP_REPORT_WAIT, report) {
+        log(&format!(
+            "the report stopped after {} s, likely on a lock the stopped thread holds \
+             (its last line above shows where); stopping anyway",
+            STOP_REPORT_WAIT.as_secs()
+        ));
     }
     show(101, lines)
 }
 
+/// Longest a stop waits for its report. The report reads state behind many
+/// locks, and the panic hook runs before unwinding frees the ones the
+/// stopping thread holds: waiting on one of those would keep the stop
+/// screen and the exit away for good.
+const STOP_REPORT_WAIT: Duration = Duration::from_secs(5);
+
+/// Runs `f` on a thread of its own and waits for it at most `limit`:
+/// whether it finished. A thread that did not is left behind.
+fn finishes_within(limit: Duration, f: impl FnOnce() + Send + 'static) -> bool {
+    let (done, wait) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("stop-report".into())
+        .spawn(move || {
+            f();
+            let _ = done.send(());
+        });
+    spawned.is_ok() && wait.recv_timeout(limit).is_ok()
+}
+
 fn report() {
-    kernel::audio::finish_wav();
     let kx = kernel::k();
     log(&format!(
         "frames presented: {}",
@@ -1041,6 +1063,9 @@ fn report() {
     for (n, c) in calls.iter().take(40) {
         log(&format!("  {c:>10} {n}"));
     }
+    // Last: it waits for the mixer's lock, which a stopped thread may hold,
+    // so everything above is in the log first.
+    kernel::audio::finish_wav();
 }
 
 /// `XENON_MEMWATCH=<hex addr>:<hex len>`: polls a guest range every
@@ -1219,6 +1244,21 @@ mod tests {
             super::MINE.with(|m| m.wait.load(super::Ordering::Relaxed)),
             0
         );
+    }
+
+    /// A stop report stuck on a lock is left behind after the wait, so the
+    /// stop still reaches its screen and exit.
+    #[test]
+    fn a_report_stuck_on_a_held_lock_is_left_behind() {
+        use std::time::{Duration, Instant};
+        static HELD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let held = HELD.lock().unwrap();
+        let wait = Duration::from_millis(100);
+        let t = Instant::now();
+        assert!(!super::finishes_within(wait, || drop(HELD.lock())));
+        assert!(t.elapsed() >= wait && t.elapsed() < 20 * wait);
+        drop(held);
+        assert!(super::finishes_within(Duration::from_secs(10), || {}));
     }
 
     #[test]
