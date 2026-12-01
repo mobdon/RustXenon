@@ -936,7 +936,9 @@ pub mod capture {
     impl Notes {
         /// The line to log for `s`: none for a text seen before or for a
         /// reason past [`NOTES_PER_REASON`] texts; the last text logged
-        /// for a reason says that the rest are held back.
+        /// for a reason says that the rest are held back. The drawer's
+        /// texture log has no reason cap: it is opt-in and lists each
+        /// texture on purpose.
         pub(super) fn admit(&mut self, s: &str) -> Option<String> {
             if self.texts.contains(s) {
                 return None;
@@ -945,6 +947,9 @@ pub mod capture {
                 *self = Notes::default();
             }
             self.texts.insert(s.to_string());
+            if s.starts_with(xenon_draw::TEXTURE_LOG_PREFIX) {
+                return Some(s.to_string());
+            }
             let seen = self.reasons.entry(reason_of(s)).or_default();
             *seen += 1;
             match *seen {
@@ -958,7 +963,10 @@ pub mod capture {
     /// `s` with each number (a word that starts with a digit: decimal, or
     /// hex such as `0x1F00`) replaced by `#`, so texts that differ only in
     /// an address or a size share one reason. Names with digits in them
-    /// (`D24S8`, `k_8_8_8_8`) are kept: they tell reasons apart.
+    /// (`D24S8`, `k_8_8_8_8`) are kept: they tell reasons apart. So is bare
+    /// hex that starts with a letter (`abcd1234`), which would split one
+    /// reason by its first digit: notes write addresses as `0x...`, and
+    /// the texture log, which prints bare hex, has no reason cap.
     pub(super) fn reason_of(s: &str) -> String {
         let mut out = String::with_capacity(s.len());
         let (mut in_word, mut in_number) = (false, false);
@@ -1661,6 +1669,20 @@ mod tests {
             n.admit(&format!("filler {i}"));
         }
         assert_eq!(n.admit(&at(0)), Some(at(0)));
+    }
+
+    /// The drawer's opt-in texture log lists every texture: lines that
+    /// differ only in numbers all log, past the per-reason cap.
+    #[test]
+    fn texture_log_lines_have_no_reason_cap() {
+        let mut n = capture::Notes::default();
+        for i in 0..=capture::NOTES_PER_REASON {
+            // Another shader and texture address each time; slot, format
+            // and swizzle stay, so the lines share one reason.
+            let fetch = [0, i << 12, 0, 0, 0, 0];
+            let line = xenon_draw::texture_log_line(u64::from(i), 0, fetch, false, false);
+            assert_eq!(n.admit(&line).as_ref(), Some(&line), "line {i}");
+        }
     }
 
     #[test]

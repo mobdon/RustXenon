@@ -11113,6 +11113,10 @@ fn gpu_plan(
     Some((host, levels))
 }
 
+/// What every [`texture_log_line`] starts with: tells the opt-in texture
+/// log apart from the drawer's other warnings.
+pub const TEXTURE_LOG_PREFIX: &str = "texture log: ";
+
 /// The [`Drawer::texture_log`] line of fetch constant `c` in slot `n` of a
 /// draw with pixel shader `ps`: the fields that change sampled values
 /// (format, size, swizzle as source per output channel, X Y Z W signs
@@ -11134,7 +11138,7 @@ pub fn texture_log_line(
         .collect();
     let sign: String = f.sign.iter().map(|s| char::from(b'0' + s)).collect();
     format!(
-        "texture log: ps {ps:016x} t{n} type {} {:?} {}x{} at {:08x} swizzle {swizzle} sign {sign} exp_adjust {} endian {:?} num_format {} mips {}-{}{} at {:08x} lod_bias {} instr_bias {} {} lod | {:08x} {:08x} {:08x} {:08x} {:08x} {:08x}",
+        "{TEXTURE_LOG_PREFIX}ps {ps:016x} t{n} type {} {:?} {}x{} at {:08x} swizzle {swizzle} sign {sign} exp_adjust {} endian {:?} num_format {} mips {}-{}{} at {:08x} lod_bias {} instr_bias {} {} lod | {:08x} {:08x} {:08x} {:08x} {:08x} {:08x}",
         f.fetch_type,
         f.format,
         f.width(),
