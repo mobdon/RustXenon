@@ -2696,9 +2696,6 @@ pub struct Drawer {
     /// every command is one load while there is none.
     uncaptured_any: Arc<std::sync::atomic::AtomicBool>,
     max_dim: u32,
-    /// Host limits on a 3D texture's sides and a 2D array's layers.
-    max_3d: u32,
-    max_layers: u32,
     max_storage: u64,
     /// Host pixels per guest pixel on each axis of every render target
     /// (see [`Drawer::set_scale`]).
@@ -4278,8 +4275,6 @@ impl Drawer {
             uncaptured,
             uncaptured_any,
             max_dim: limits.max_texture_dimension_2d,
-            max_3d: limits.max_texture_dimension_3d,
-            max_layers: limits.max_texture_array_layers,
             max_storage: limits.max_storage_buffer_binding_size,
             scale: 1,
         };
@@ -8525,14 +8520,6 @@ impl Drawer {
     ) -> Result<wgpu::Texture, String> {
         if layers > 1 && levels.len() > 1 {
             return Err(format!("{layers}-layer texture with mip levels"));
-        }
-        let (w, h) = (levels[0].0, levels[0].1);
-        let too_big = match dimension {
-            wgpu::TextureDimension::D3 => w.max(h).max(layers) > self.max_3d,
-            _ => layers > self.max_layers,
-        };
-        if too_big {
-            return Err(format!("texture {w}x{h}x{layers} past the host's limits"));
         }
         let tex = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("guest texture"),
