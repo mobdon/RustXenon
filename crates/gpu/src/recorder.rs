@@ -77,9 +77,11 @@ pub enum Warning {
     BadIndexSource { initiator: u32 },
 }
 
-/// One line per kind of problem. Addresses and buffer sizes are left out:
-/// they differ from packet to packet, and a log keyed on the text then
-/// shows each kind once rather than once per packet.
+/// One line per kind of problem. Addresses and the dwords left in a
+/// buffer are left out: they differ from packet to packet, and a log keyed
+/// on the text then shows each kind once rather than once per packet. The
+/// packet's own header (opcode or register base) and dword count stay, as
+/// they tell a short packet from a garbage header.
 impl fmt::Display for Warning {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
