@@ -501,9 +501,31 @@ pub fn xam_task_should_exit(_: &Runtime, c: &mut Context) {
 
 // ---- messages and notifications ----------------------------------------------
 
-/// Notification queues by listener handle: (area mask, queued (id, value)).
-/// One notification listener: handle, area mask, queued (id, value).
-type Listener = (u32, u64, std::collections::VecDeque<(u32, u32)>);
+/// One notification listener. Its handle is a manual-reset event that is
+/// set while notifications are queued: titles wait on it (alone or with
+/// their own events) before calling `XNotifyGetNext`.
+struct Listener {
+    handle: u32,
+    /// Areas wanted, one bit each.
+    mask: u64,
+    /// Queued (id, value).
+    queue: std::collections::VecDeque<(u32, u32)>,
+    signal: std::sync::Arc<super::objects::KObj>,
+}
+
+impl Listener {
+    /// Sets the listener's event while anything is queued, else resets it.
+    fn sync(&self) {
+        if let super::objects::KObj::Event(e) = &*self.signal {
+            if self.queue.is_empty() {
+                e.reset();
+            } else {
+                e.set();
+            }
+        }
+    }
+}
+
 static LISTENERS: Mutex<Vec<Listener>> = Mutex::new(Vec::new());
 
 /// Queues a notification for every listener of its area (the id's top
@@ -514,23 +536,23 @@ pub fn broadcast(id: u32, value: u32) {
         .lock()
         .unwrap()
         .iter_mut()
-        .filter(|l| l.1 & area != 0)
+        .filter(|l| l.mask & area != 0)
     {
-        l.2.push_back((id, value));
+        l.queue.push_back((id, value));
+        l.sync();
     }
 }
 
 /// (mask, highest version). The first system listener gets what a console
 /// sends at start: system interface on and off, sign-in changed, input
 /// devices changed, input configuration changed (each twice).
-pub fn xam_notify_create_listener(_: &Runtime, c: &mut Context) {
+pub fn xam_notify_create_listener(rt: &Runtime, c: &mut Context) {
     let mask = c.r[3];
-    let h = k().add_handle(Handle::Other(1));
     let mut ls = LISTENERS.lock().unwrap();
-    let first = ls.iter().all(|l| l.1 & 1 == 0);
-    let mut q = std::collections::VecDeque::new();
+    let first = ls.iter().all(|l| l.mask & 1 == 0);
+    let mut queue = std::collections::VecDeque::new();
     if first && mask & 1 != 0 {
-        q.extend([
+        queue.extend([
             (9, 1),
             (9, 0),
             (0xA, 1),
@@ -541,17 +563,31 @@ pub fn xam_notify_create_listener(_: &Runtime, c: &mut Context) {
             (0x13, 0),
         ]);
     }
-    ls.push((h, mask, q));
-    ret(c, h);
+    // A notification (manual-reset) event, set below while anything is queued.
+    let handle = super::objects::create(rt, 0, 0, 0, 0);
+    let Some(Handle::Object(a)) = k().handle(handle) else {
+        unreachable!("a new object has an object handle")
+    };
+    let l = Listener {
+        handle,
+        mask,
+        queue,
+        signal: super::objects::get(rt, a),
+    };
+    l.sync();
+    ls.push(l);
+    ret(c, handle);
 }
 
 /// (listener, wanted id or 0, id out, value out): 1 when one was taken.
 pub fn x_notify_get_next(rt: &Runtime, c: &mut Context) {
     let (h, want, id_p, val_p) = (arg(rt, c, 0), arg(rt, c, 1), arg(rt, c, 2), arg(rt, c, 3));
     let mut ls = LISTENERS.lock().unwrap();
-    let got = ls.iter_mut().find(|l| l.0 == h).and_then(|l| {
-        let i = l.2.iter().position(|x| want == 0 || x.0 == want)?;
-        l.2.remove(i)
+    let got = ls.iter_mut().find(|l| l.handle == h).and_then(|l| {
+        let i = l.queue.iter().position(|x| want == 0 || x.0 == want)?;
+        let got = l.queue.remove(i);
+        l.sync();
+        got
     });
     let (id, val) = got.unwrap_or((0, 0));
     if id_p != 0 {

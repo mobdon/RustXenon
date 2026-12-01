@@ -333,8 +333,28 @@ pub fn net_listen(rt: &Runtime, c: &mut Context) {
 pub fn net_accept(rt: &Runtime, c: &mut Context) {
     fail_as(rt, c, INVALID_SOCKET)
 }
+/// Longest a `select` waits before saying nothing is ready.
+const SELECT_NAP: Duration = Duration::from_millis(100);
+
+/// (caller, count, read set, write set, error set, timeout): no socket is
+/// ever ready, so wait out the timeout (at most [`SELECT_NAP`]; none means
+/// forever) and report none. Failing at once made a title's network thread
+/// spin on it, a whole core.
 pub fn net_select(rt: &Runtime, c: &mut Context) {
-    fail(rt, c)
+    for set in [arg(rt, c, 2), arg(rt, c, 3), arg(rt, c, 4)] {
+        if set != 0 && xenon_rt::guard::readable(set, 4) {
+            rt.mem.write_u32(set, 0); // fd_count
+        }
+    }
+    let t = arg(rt, c, 5);
+    let wait = if t != 0 && xenon_rt::guard::readable(t, 8) {
+        Duration::from_secs(rt.mem.read_u32(t).into())
+            + Duration::from_micros(rt.mem.read_u32(t + 4).into())
+    } else {
+        SELECT_NAP
+    };
+    std::thread::sleep(wait.min(SELECT_NAP));
+    ret(c, 0);
 }
 pub fn net_recv(rt: &Runtime, c: &mut Context) {
     fail(rt, c)
@@ -519,6 +539,21 @@ mod tests {
             assert_ne!(a.connect, CONNECT_CONNECTED, "{mode:?}");
         }
         assert_ne!(a.xnaddr, XNADDR_PENDING, "{mode:?}");
+    }
+
+    /// No socket is ready: the sets come back empty, after the timeout.
+    #[test]
+    fn select_waits_out_its_timeout_and_reports_none() {
+        let rt = Runtime::new(xenon_rt::GuestMemory::new(1 << 16));
+        let (read, timeout) = (0x100, 0x200);
+        rt.mem.write_u32(read, 3);
+        rt.mem.write_u32(timeout + 4, 5_000); // 5 ms
+        let mut c = Context::new();
+        (c.r[5], c.r[8]) = (read.into(), timeout.into());
+        let t = std::time::Instant::now();
+        net_select(&rt, &mut c);
+        assert!(t.elapsed() >= Duration::from_millis(5));
+        assert_eq!((c.r[3], rt.mem.read_u32(read)), (0, 0));
     }
 
     #[test]
