@@ -75,7 +75,11 @@ struct SetJmp {
 /// frames. So assigning a clone over a live context drops the records of
 /// its frames, and a longjmp to them then stops the thread.
 #[derive(Debug, Default)]
-pub(crate) struct Jumps(Vec<SetJmp>);
+pub(crate) struct Jumps {
+    records: Vec<SetJmp>,
+    /// Where the innermost live frame's own records begin.
+    start: usize,
+}
 
 impl Clone for Jumps {
     fn clone(&self) -> Self {
@@ -84,10 +88,17 @@ impl Clone for Jumps {
 }
 
 impl Jumps {
+    /// A frame leaves: its records go, and the frame around it is the
+    /// innermost again.
+    fn leave(&mut self, mark: usize, outer: usize) {
+        self.records.truncate(mark);
+        self.start = outer;
+    }
+
     /// The innermost record for `buf` from index `from` on. A list shorter
     /// than `from` has none.
     fn innermost(&self, from: usize, buf: u32) -> Option<SetJmp> {
-        let live = self.0.get(from..).unwrap_or_default();
+        let live = self.records.get(from..).unwrap_or_default();
         live.iter().rev().find(|r| r.buf == buf).copied()
     }
 }
@@ -124,17 +135,20 @@ pub fn setjmp(rt: &Runtime, c: &mut Context, target: u32) {
         me.buf,
         (me.sp, me.resume)
     );
-    // One record per buffer and frame (r1): the buffer holds only the
-    // latest call into it, from this site again (a loop) or another one.
+    // One record per buffer and r1 in this frame: the buffer holds only
+    // the latest call into it, from this site again (a loop) or another
+    // one. Only this frame's own records are searched: a frame reached by
+    // a tail call can sit at the same r1 as the outer frame whose stack
+    // frame it replaced, and must not take over that frame's record.
     // Replacing in place keeps the indexes the frames' marks count.
-    match c
-        .jumps
-        .0
+    let j = &mut c.jumps;
+    let own = j.start.min(j.records.len());
+    match j.records[own..]
         .iter()
         .rposition(|r| (r.buf, r.sp) == (me.buf, me.sp))
     {
-        Some(i) => c.jumps.0[i] = me,
-        None => c.jumps.0.push(me),
+        Some(i) => j.records[own + i] = me,
+        None => j.records.push(me),
     }
 }
 
@@ -145,13 +159,16 @@ pub fn setjmp(rt: &Runtime, c: &mut Context, target: u32) {
 /// other unwind passes on. The function's records go when it returns or
 /// unwinds.
 pub fn frame(rt: &Runtime, c: &mut Context, start: u32, body: fn(&Runtime, &mut Context, u32)) {
-    let mark = c.jumps.0.len();
+    let mark = c.jumps.records.len();
+    // Inner frames put this back as they leave, so it holds again each
+    // time the body runs.
+    let outer = std::mem::replace(&mut c.jumps.start, mark);
     let mut entry = start;
     loop {
         // Unwind safe: the only state left half done is the guest
         // registers, and the restore sets the ones a longjmp defines.
         let Err(p) = catch_unwind(AssertUnwindSafe(|| body(rt, c, entry))) else {
-            c.jumps.0.truncate(mark);
+            c.jumps.leave(mark, outer);
             return;
         };
         let p: Box<dyn Any + Send> = match p.downcast::<LongJmp>() {
@@ -163,7 +180,7 @@ pub fn frame(rt: &Runtime, c: &mut Context, start: u32, body: fn(&Runtime, &mut 
             Ok(j) => j,
             Err(p) => p,
         };
-        c.jumps.0.truncate(mark);
+        c.jumps.leave(mark, outer);
         resume_unwind(p);
     }
 }
@@ -359,14 +376,14 @@ mod tests {
     #[test]
     fn longjmp_resumes_after_the_latest_setjmp_and_keeps_one_record() {
         let rt = runtime(|rt, c| {
-            assert_eq!(c.jumps.0.len(), 1);
+            assert_eq!(c.jumps.records.len(), 1);
             throw(rt, c, 0);
         });
         let mut c = context();
         hand(&rt, &mut c);
         assert_eq!(rt.mem.read_u32(RESUMED), 1);
         assert_eq!(c.lr, RESUME as u64);
-        assert!(c.jumps.0.is_empty());
+        assert!(c.jumps.records.is_empty());
     }
 
     /// Each way a longjmp can have no live record stops with a message
@@ -386,7 +403,7 @@ mod tests {
         // through the frame, which drops its record.
         let rt = runtime(|rt, c| throw(rt, &mut c.clone(), 1));
         assert!(stop_message(&rt, &mut c).contains("no frame"));
-        assert!(c.jumps.0.is_empty());
+        assert!(c.jumps.records.is_empty());
     }
 
     #[test]
@@ -427,12 +444,45 @@ mod tests {
         assert!(stop_message(&rt, &mut context()).contains("r1 and LR are not at"));
     }
 
+    /// A frame reached by a tail call can sit at the outer frame's r1.
+    /// Its setjmp into the same buffer gets its own record, so its
+    /// longjmp resumes it, not the outer frame.
+    #[test]
+    fn a_frame_at_the_outer_frames_r1_keeps_its_own_record() {
+        const INNER_START: u32 = 0x8200_4000;
+        const INNER_RESUME: u32 = INNER_START + 4;
+        const INNER_RESUMED: u32 = 0x104;
+        fn inner_at(rt: &Runtime, c: &mut Context, entry: u32) {
+            if entry == INNER_START {
+                c.r[3] = BUF as u64;
+                c.lr = INNER_RESUME as u64;
+                setjmp(rt, c, SETJMP);
+                assert_eq!(c.jumps.records.len(), 2, "the outer record is kept");
+                throw(rt, c, 5);
+                return;
+            }
+            assert_eq!(entry, INNER_RESUME);
+            rt.mem.write_u32(INNER_RESUMED, c.r[3] as u32);
+        }
+        let rt = runtime(|rt, c| frame(rt, c, INNER_START, inner_at));
+        let mut c = context();
+        hand(&rt, &mut c);
+        assert_eq!(rt.mem.read_u32(INNER_RESUMED), 5);
+        assert_eq!(
+            rt.mem.read_u32(RESUMED),
+            0,
+            "the outer frame did not resume"
+        );
+        assert!(c.jumps.records.is_empty());
+        assert_eq!(c.jumps.start, 0);
+    }
+
     /// Another panic passes through a frame unchanged.
     #[test]
     fn a_panic_passes_through_a_frame() {
         let rt = runtime(|_, _| panic!("not a longjmp"));
         let mut c = context();
         assert_eq!(stop_message(&rt, &mut c), "not a longjmp");
-        assert!(c.jumps.0.is_empty());
+        assert!(c.jumps.records.is_empty());
     }
 }
