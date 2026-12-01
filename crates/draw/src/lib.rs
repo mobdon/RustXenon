@@ -7624,10 +7624,11 @@ impl Drawer {
             return Ok((view, sampler));
         }
         let addr = u64::from(fetch.base_address & PHYSICAL_MASK);
-        // Where a tiny texture (an exposure or average-luminance value the
-        // final pass reads) came from, once per source and 100 replays: a frame
-        // whose brightness value came from stale guest bytes or zeros
-        // instead of the GPU's resolve is drawn blown out or black.
+        // A tiny texture (an exposure or average-luminance value the final
+        // pass reads) that does not come from a kept resolve, once per
+        // source and 100 replays: a frame whose brightness value came from
+        // stale guest bytes or zeros instead of the GPU's resolve is drawn
+        // blown out or black.
         let tiny = (fetch.width() <= 4 && fetch.height() <= 4).then(|| {
             format!(
                 "tiny texture {}x{} {:?} at {addr:08x} (replays {}00)",
@@ -7645,7 +7646,6 @@ impl Drawer {
         if let Ok(len) = xenon_texture::bytes_needed(&fetch) {
             let end = addr + len as u64;
             if let Some((view, lo, hi)) = self.kept_texture(&fetch, constant, addr, end, mem)? {
-                source(report, "a kept resolve");
                 self.timings.textures_kept += 1;
                 self.timings.kept_bytes += hi - lo;
                 let m = TextureMemo::new(view.clone(), vec![(lo, hi)], None, vec![], self.replays);
