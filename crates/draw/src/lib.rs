@@ -11231,6 +11231,18 @@ fn gpu_level(
     Some((host, entry, params))
 }
 
+/// The first decode_float mode of the 16-bit fixed-point formats; the
+/// `FIXED16_*` bits added to it pick the variant. resolve.wgsl defines the
+/// same constants with the same values: change both together.
+const FIXED16_MODE: u32 = 10;
+/// Fixed-point mode bit: every field read as snorm, not unorm.
+const FIXED16_SNORM: u32 = 1;
+/// Fixed-point mode bit: k_16_16 (two fields, read as XYYY), not
+/// k_16_16_16_16.
+const FIXED16_TWO_FIELDS: u32 = 2;
+/// Fixed-point mode bit: to `Rgba16Float`, not `Rgba32Float`.
+const FIXED16_TO_HALF: u32 = 4;
+
 /// How resolve.wgsl decodes a texel of `fetch` to `host` (its
 /// [`host_texture_format`]) as the CPU path does: the mode of the entry
 /// `host` picks (decode_8888 or kept_8888 for `Rgba8Unorm`, else
@@ -11250,7 +11262,7 @@ fn texel_decode(
     // CPU; give the snorm modes a sign mask if one shows up.
     let snorm = fetch.sign == [1; 4];
     let fixed = snorm || !fetch.sign.contains(&1);
-    let fixed16 = |first: u32| first + u32::from(snorm);
+    let fixed16 = |variant: u32| FIXED16_MODE + variant + if snorm { FIXED16_SNORM } else { 0 };
     Some(match (fetch.format.data_format(), host) {
         (F::K8_8_8_8, H::Rgba8Unorm) => (0, 4, 4),
         (F::K2_10_10_10, H::Rgba8Unorm) => (1, 4, 4),
@@ -11264,10 +11276,12 @@ fn texel_decode(
         (F::K24_8, H::Rgba16Float) => (4, 4, 8),
         (F::K24_8Float, H::Rgba32Float) => (5, 4, 16),
         (F::K24_8Float, H::Rgba16Float) => (6, 4, 8),
-        (F::K16_16_16_16, H::Rgba32Float) if fixed => (fixed16(10), 8, 16),
-        (F::K16_16, H::Rgba32Float) if fixed => (fixed16(12), 4, 16),
-        (F::K16_16_16_16, H::Rgba16Float) if fixed => (fixed16(14), 8, 8),
-        (F::K16_16, H::Rgba16Float) if fixed => (fixed16(16), 4, 8),
+        (F::K16_16_16_16, H::Rgba32Float) if fixed => (fixed16(0), 8, 16),
+        (F::K16_16, H::Rgba32Float) if fixed => (fixed16(FIXED16_TWO_FIELDS), 4, 16),
+        (F::K16_16_16_16, H::Rgba16Float) if fixed => (fixed16(FIXED16_TO_HALF), 8, 8),
+        (F::K16_16, H::Rgba16Float) if fixed => {
+            (fixed16(FIXED16_TWO_FIELDS | FIXED16_TO_HALF), 4, 8)
+        }
         _ => return None,
     })
 }
@@ -12795,7 +12809,7 @@ mod tests {
             gpu_level(&f, 0, 32768, false, true, u64::MAX).map(|p| p.2[8])
         };
         assert_eq!(mode(36, [0, 1, 0, 0]), Some(0));
-        assert_eq!(mode(26, [1; 4]), Some(11));
+        assert_eq!(mode(26, [1; 4]), Some(FIXED16_MODE + FIXED16_SNORM));
         assert_eq!(mode(26, [0, 1, 0, 0]), None);
     }
 
