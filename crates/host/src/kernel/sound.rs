@@ -287,41 +287,47 @@ pub fn submit(rt: &Runtime, driver: u32, samples: u32) {
 
 /// One audio tick (5.33 ms): mixes a frame and writes it.
 pub fn tick() {
-    let mut o = OUT.lock().unwrap();
-    let Some(o) = o.as_mut() else {
-        return;
-    };
-    let mix = o.mixer.mix_frame();
-    if let Some(w) = o.wav.as_mut() {
-        if let Err(e) = w.write(&mix) {
-            crate::log(&format!("audio: wav stopped: {e}"));
-            if let Some(w) = o.wav.take() {
-                let _ = w.finish();
+    if let Some(o) = OUT.lock().unwrap().as_mut() {
+        o.tick();
+    }
+}
+
+impl Out {
+    /// [`tick`] on the locked output.
+    fn tick(&mut self) {
+        let mix = self.mixer.mix_frame();
+        if let Some(w) = self.wav.as_mut() {
+            if let Err(e) = w.write(&mix) {
+                crate::log(&format!("audio: wav stopped: {e}"));
+                if let Some(w) = self.wav.take() {
+                    let _ = w.finish();
+                }
             }
         }
-    }
-    if let Some(s) = o.speaker.as_mut() {
-        if let Some(line) = s.poll() {
-            crate::log(&format!("audio: {line}"));
+        if let Some(s) = self.speaker.as_mut() {
+            if let Some(line) = s.poll() {
+                crate::log(&format!("audio: {line}"));
+            }
+            // Never fails: with no device open the mix is dropped.
+            let _ = s.write(&mix);
         }
-        // Never fails: with no device open the mix is dropped.
-        let _ = s.write(&mix);
+        self.frames += 1;
     }
-    o.frames += 1;
 }
 
 /// Mixes what is still queued, then finishes the .wav so its header holds
-/// the right length.
+/// the right length. It runs in a stop's report, maybe while the stopped
+/// thread holds the output (stopped in the mixer or in [`submit`]): then
+/// it says so instead of waiting, and the wav stays unfinished.
 pub fn finish() {
-    while OUT
-        .lock()
-        .unwrap()
-        .as_ref()
-        .is_some_and(|o| o.wav.is_some() && o.mixer.queued_total() > 0)
-    {
-        tick();
-    }
-    if let Some(o) = OUT.lock().unwrap().as_mut() {
+    let Some(mut out) = lock_briefly(&OUT) else {
+        crate::log("audio: output busy, so a wav being written is left unfinished");
+        return;
+    };
+    if let Some(o) = out.as_mut() {
+        while o.wav.is_some() && o.mixer.queued_total() > 0 {
+            o.tick();
+        }
         if let Some(w) = o.wav.take() {
             let secs = o.frames as f64 * 256.0 / SAMPLE_RATE as f64;
             match w.finish() {
@@ -378,22 +384,47 @@ pub fn line() -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Mutex, MutexGuard};
+    use std::time::Duration;
+
+    /// One test at a time: each holds a lock the others read.
+    fn turn() -> MutexGuard<'static, ()> {
+        static TURN: Mutex<()> = Mutex::new(());
+        TURN.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// `f`'s result, run as a stop's report runs it; fails the test if `f`
+    /// waits for a held lock instead.
+    fn without_waiting<T: Send + 'static>(f: fn() -> T) -> T {
+        crate::run_within(Duration::from_secs(10), f)
+            .unwrap()
+            .expect("waited for a held lock")
+    }
+
     /// With the output lock held (as by a thread stopped in the mixer), the
     /// line says so instead of waiting for it.
     #[test]
     fn line_names_a_held_lock_instead_of_waiting() {
+        let _turn = turn();
         let held = super::OUT.lock().unwrap();
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || tx.send(super::line()));
-        let line = rx
-            .recv_timeout(std::time::Duration::from_secs(10))
-            .expect("the line waited for the held lock");
-        assert_eq!(line, "audio output busy");
+        assert_eq!(without_waiting(super::line), "audio output busy");
         drop(held);
         let line = super::line();
         assert!(
             line.starts_with("audio ") && !line.contains("busy"),
             "{line}"
         );
+    }
+
+    /// With the output lock held (as by a thread stopped in the mixer),
+    /// finishing the wav gives up instead of waiting, so the stop's report
+    /// ends on its own.
+    #[test]
+    fn finish_gives_up_on_a_held_output() {
+        let _turn = turn();
+        let held = super::OUT.lock().unwrap();
+        without_waiting(super::finish);
+        drop(held);
+        without_waiting(super::finish);
     }
 }

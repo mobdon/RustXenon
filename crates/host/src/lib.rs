@@ -1255,8 +1255,8 @@ fn report() {
     for (n, c) in &calls {
         log(&format!("  {c:>10} {n}"));
     }
-    // Last: it waits for the mixer's lock, which a stopped thread may hold,
-    // so everything above is in the log first.
+    // Last: it may still mix what is queued, and everything above matters
+    // more to a stop.
     kernel::audio::finish_wav();
 }
 
