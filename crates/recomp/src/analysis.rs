@@ -591,23 +591,27 @@ fn entry_size(kind: TableKind) -> u32 {
 }
 
 /// Case count of an absolute table stored right after its `bctr` with no
-/// bounds check: entries run while they are code addresses and the table has
-/// not reached the first case.
+/// bounds check in front of it (the check may sit at a branch into the
+/// dispatch): entries run while they are code addresses, and the table ends
+/// at the first case after it. Cases may also lie before the dispatch; a
+/// table with no case after it has no end to read up to.
 fn inline_count(img: &Image, bctr: u32) -> Option<usize> {
     let sec = img.section_at(bctr)?;
     let mut first = u32::MAX;
     let mut a = bctr + 4;
     while a < first {
         match img.u32(a) {
-            Some(t) if t & 3 == 0 && t > bctr && (sec.start..sec.end()).contains(&t) => {
-                first = first.min(t)
+            Some(t) if t & 3 == 0 && (sec.start..sec.end()).contains(&t) => {
+                if t > bctr {
+                    first = first.min(t);
+                }
             }
             _ => break,
         }
         a += 4;
     }
     let n = ((a - bctr - 4) / 4) as usize;
-    (n > 0).then_some(n)
+    (n > 0 && first != u32::MAX).then_some(n)
 }
 
 fn read_table(img: &Image, d: &Dispatch, count: usize) -> Option<Vec<u32>> {
@@ -1387,6 +1391,33 @@ mod tests {
         assert_eq!(
             starts(&a),
             vec![(at(0), code.len() as u32 * 4, Source::Entry)]
+        );
+        assert!(a.problems.is_empty(), "{:?}", a.problems);
+    }
+
+    /// Cases before the dispatch (its bounds check sits at a branch into the
+    /// dispatch block) still count; the table ends at the first case after it.
+    #[test]
+    fn inline_table_with_a_case_before_the_dispatch() {
+        // Entry branches over case 0, which sits before the dispatch.
+        let mut code = vec![b(0, 3, false), NOP, BLR];
+        let table = code.len() + 6;
+        code.extend([
+            lis(12, at(table)),
+            addi(12, at(table)),
+            rlwinm(0, 11, 2),
+            x(23, 0, 12, 0),
+            MTCTR_R0,
+            BCTR,
+        ]);
+        let bctr = code.len() - 1;
+        let after = [table + 3, table + 5];
+        code.extend([at(1), at(after[0]), at(after[1])]);
+        code.extend([NOP, BLR, NOP, BLR]);
+        let a = analyze(&image(&code, &[]), &Hooks::default());
+        assert_eq!(
+            a.jump_tables[&at(bctr)].targets,
+            vec![at(1), at(after[0]), at(after[1])]
         );
         assert!(a.problems.is_empty(), "{:?}", a.problems);
     }
