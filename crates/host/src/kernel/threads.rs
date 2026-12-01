@@ -281,8 +281,9 @@ pub fn ke_get_current_process_type(_: &Runtime, c: &mut Context) {
 /// Ignored, so [`ke_get_current_process_type`] keeps answering a title.
 pub fn ke_set_current_process_type(_: &Runtime, _: &mut Context) {}
 
+/// A zero delay: yields with the same backoff as [`ke_delay_execution_thread`].
 pub fn nt_yield_execution(_: &Runtime, c: &mut Context) {
-    std::thread::yield_now();
+    yield_thread();
     ret(c, STATUS_SUCCESS);
 }
 
@@ -366,30 +367,36 @@ fn zero_delay_sleep(run: u32) -> Option<std::time::Duration> {
     (run >= 64).then(|| std::time::Duration::from_micros(200))
 }
 
-pub fn ke_delay_execution_thread(rt: &Runtime, c: &mut Context) {
-    thread_local! {
-        static RUN: std::cell::Cell<(u32, Option<std::time::Instant>)> =
-            const { std::cell::Cell::new((0, None)) };
+thread_local! {
+    /// This thread's back-to-back zero delays and when the last one was.
+    static RUN: std::cell::Cell<(u32, Option<std::time::Instant>)> =
+        const { std::cell::Cell::new((0, None)) };
+}
+
+/// A zero delay: counts it into [`RUN`] and yields or sleeps by
+/// [`zero_delay_sleep`].
+fn yield_thread() {
+    let now = std::time::Instant::now();
+    let (run, last) = RUN.get();
+    // A gap means the thread did real work in between: start over.
+    let run = match last {
+        Some(t) if now - t < std::time::Duration::from_millis(2) => run.saturating_add(1),
+        _ => 0,
+    };
+    RUN.set((run, Some(now)));
+    match zero_delay_sleep(run) {
+        Some(d) => std::thread::sleep(d),
+        None => std::thread::yield_now(),
     }
+}
+
+pub fn ke_delay_execution_thread(rt: &Runtime, c: &mut Context) {
     match timeout(rt, arg(rt, c, 2)) {
         Some(d) if !d.is_zero() => {
             RUN.set((0, None));
             std::thread::sleep(d)
         }
-        _ => {
-            let now = std::time::Instant::now();
-            let (run, last) = RUN.get();
-            // A gap means the thread did real work in between: start over.
-            let run = match last {
-                Some(t) if now - t < std::time::Duration::from_millis(2) => run.saturating_add(1),
-                _ => 0,
-            };
-            RUN.set((run, Some(now)));
-            match zero_delay_sleep(run) {
-                Some(d) => std::thread::sleep(d),
-                None => std::thread::yield_now(),
-            }
-        }
+        _ => yield_thread(),
     }
     ret(c, STATUS_SUCCESS);
 }

@@ -1540,6 +1540,26 @@ fn process_type_and_priority_stay_fixed() {
     assert_eq!(call(rt, &mut c, threads::nt_yield_execution, &[]), 0);
 }
 
+/// NtYieldExecution shares the zero-delay backoff: once a thread has yielded
+/// 64 times back to back, each further yield sleeps 200 us, so a guest
+/// spin-wait does not burn a whole host core.
+#[test]
+fn polled_yield_backs_off() {
+    const YIELDS_BEFORE_SLEEP: u32 = 64;
+    const SLEEP: std::time::Duration = std::time::Duration::from_micros(200);
+    // Ten sleeps take 2 ms, the gap that restarts the count, so a host stall
+    // that restarts it still makes the loop at least that long.
+    const SLEEPS: u32 = 10;
+    let e = env();
+    let rt = &e.rt;
+    let mut c = ctx(0x5_8000);
+    let start = std::time::Instant::now();
+    for _ in 0..YIELDS_BEFORE_SLEEP + SLEEPS {
+        assert_eq!(call(rt, &mut c, threads::nt_yield_execution, &[]), 0);
+    }
+    assert!(start.elapsed() >= SLEEP * SLEEPS, "{:?}", start.elapsed());
+}
+
 /// Guest routine used by the DPC test: records its four arguments, its
 /// control region (r13) and the word its first system argument points at.
 const DPC_ENTRY: u32 = 0x8200_0200;
