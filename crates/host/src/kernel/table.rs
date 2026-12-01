@@ -539,6 +539,21 @@ pub const XAM: &[(u16, &str, GuestFn)] = &[
     (417, "XamResetInactivity", xam::xam_reset_inactivity),
     (420, "XamLoaderLaunchTitle", xam::xam_loader_launch_title),
     (
+        422,
+        "XamLoaderSetLaunchData",
+        xam::xam_loader_set_launch_data,
+    ),
+    (
+        423,
+        "XamLoaderGetLaunchDataSize",
+        xam::xam_loader_get_launch_data_size,
+    ),
+    (
+        424,
+        "XamLoaderGetLaunchData",
+        xam::xam_loader_get_launch_data,
+    ),
+    (
         425,
         "XamLoaderTerminateTitle",
         xam::xam_loader_terminate_title,
@@ -546,6 +561,12 @@ pub const XAM: &[(u16, &str, GuestFn)] = &[
     (431, "XamTaskSchedule", xam::xam_task_schedule),
     (433, "XamTaskCloseHandle", xam::xam_task_close_handle),
     (435, "XamTaskShouldExit", xam::xam_task_should_exit),
+    (463, "XamGetCurrentTitleId", xam::xam_get_current_title_id),
+    (
+        473,
+        "XCustomGetLastActionPress",
+        xam::x_custom_get_last_action_press,
+    ),
     (490, "XamAlloc", xam::xam_alloc),
     (492, "XamFree", xam::xam_free),
     (
@@ -710,4 +731,11 @@ pub const XAM: &[(u16, &str, GuestFn)] = &[
     (972, "XGetGameRegion", xam::x_get_game_region),
     (973, "XGetLanguage", xam::x_get_language),
     (977, "XGetVideoMode", xam::x_get_video_mode),
+    (978, "XamGetLanguage", xam::x_get_language),
+    (
+        1175,
+        "XamVoiceIsActiveProcess",
+        xam::xam_voice_is_active_process,
+    ),
+    (1311, "XamLrcSetTitlePort", xam::xam_lrc_set_title_port),
 ];

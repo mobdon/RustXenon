@@ -8,6 +8,8 @@ use xenon_recomp::xex::Image;
 use xenon_rt::{Context, GuestMemory, Runtime};
 
 const STATUS_TIMEOUT: u64 = 0x102;
+/// The test executable's title id: made up, no real title's.
+const TITLE_ID: u32 = 0x1234_5678;
 
 /// A minimal executable header: magic, sizes, one optional header (the
 /// default stack size).
@@ -79,7 +81,7 @@ fn shared_env() -> &'static Env {
         let image = Image {
             base: 0x8200_0000,
             entry: THREAD_ENTRY,
-            title_id: None,
+            title_id: Some(TITLE_ID),
             version: None,
             data: vec![0; 0x1000],
             sections: vec![],
@@ -1649,4 +1651,62 @@ fn only_the_hard_disk_is_connected() {
         (rt.mem.read_u32(0x4_0000), rt.mem.read_u32(0x4_0018)),
         (1167, 0x8007_048F)
     );
+}
+
+#[test]
+fn title_id_language_and_no_launch_data() {
+    use xenon_host::kernel::{table, xam};
+    let e = env();
+    let rt = &e.rt;
+    let mut c = ctx(0x4_F000);
+    assert_eq!(
+        call(rt, &mut c, xam::xam_get_current_title_id, &[]),
+        TITLE_ID as u64
+    );
+    // Both language exports and the language setting (3.9) agree.
+    let xam_fn = |ord: u16| table::XAM.iter().find(|x| x.0 == ord).unwrap().2;
+    assert_eq!(call(rt, &mut c, xam_fn(973), &[]), xam::LANGUAGE as u64);
+    assert_eq!(call(rt, &mut c, xam_fn(978), &[]), xam::LANGUAGE as u64);
+    let r = call(
+        rt,
+        &mut c,
+        rtl::ex_get_x_config_setting,
+        &[3, 9, 0x4_0000, 4, 0],
+    );
+    assert_eq!((r, rt.mem.read_u32(0x4_0000)), (0, xam::LANGUAGE));
+    // Launch data is dropped; there is none to read.
+    rt.mem.write_bytes(0x4_0100, b"data");
+    assert_eq!(
+        call(rt, &mut c, xam::xam_loader_set_launch_data, &[0x4_0100, 4]),
+        0
+    );
+    rt.mem.write_u32(0x4_0200, 7);
+    assert_eq!(
+        call(
+            rt,
+            &mut c,
+            xam::xam_loader_get_launch_data_size,
+            &[0x4_0200]
+        ),
+        1168
+    );
+    assert_eq!(rt.mem.read_u32(0x4_0200), 0);
+    assert_eq!(
+        call(rt, &mut c, xam::xam_loader_get_launch_data_size, &[0]),
+        87
+    );
+    fill_bytes(rt, 0x4_0300, 4);
+    assert_eq!(
+        call(rt, &mut c, xam::xam_loader_get_launch_data, &[0x4_0300, 4]),
+        1168
+    );
+    assert_eq!(rt.mem.read_u32(0x4_0300), 0xCCCC_CCCC);
+    // No custom action was pressed: false, and nothing written.
+    fill_bytes(rt, 0x4_0400, 16);
+    let args = [0x4_0400, 0x4_0404, 0x4_0408];
+    assert_eq!(
+        call(rt, &mut c, xam::x_custom_get_last_action_press, &args),
+        0
+    );
+    assert_eq!(rt.mem.read_u64(0x4_0408), 0xCCCC_CCCC_CCCC_CCCC);
 }

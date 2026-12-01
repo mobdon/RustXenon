@@ -406,6 +406,11 @@ pub fn xam_get_system_version(_: &Runtime, c: &mut Context) {
     ret(c, 0x2000_4497);
 }
 
+/// The running title's id, from its executable header.
+pub fn xam_get_current_title_id(_: &Runtime, c: &mut Context) {
+    ret(c, k().title_id);
+}
+
 pub fn xam_alloc(rt: &Runtime, c: &mut Context) {
     let (size, out) = (arg(rt, c, 1), arg(rt, c, 2));
     let a = k().pool_alloc(rt, size);
@@ -427,8 +432,12 @@ pub fn x_get_av_pack(_: &Runtime, c: &mut Context) {
 pub fn x_get_game_region(_: &Runtime, c: &mut Context) {
     ret(c, 0x00FF);
 }
+/// The system language every language query answers: English.
+pub const LANGUAGE: u32 = 1;
+
+/// `XGetLanguage` and `XamGetLanguage`: [`LANGUAGE`].
 pub fn x_get_language(_: &Runtime, c: &mut Context) {
-    ret(c, 1); // English
+    ret(c, LANGUAGE);
 }
 pub fn x_get_video_mode(rt: &Runtime, c: &mut Context) {
     super::video::vd_query_video_mode(rt, c);
@@ -442,6 +451,38 @@ pub fn xam_loader_launch_title(rt: &Runtime, c: &mut Context) {
 }
 pub fn xam_loader_terminate_title(_: &Runtime, _: &mut Context) {
     panic!("guest asked to end the title");
+}
+
+/// (data, size): launch data for the next title. Dropped: launching a title
+/// stops the run ([`xam_loader_launch_title`]), so nothing could read it.
+pub fn xam_loader_set_launch_data(rt: &Runtime, c: &mut Context) {
+    crate::log(&format!(
+        "[xam] launch data of {} bytes dropped: no title is launched after this one",
+        arg(rt, c, 1)
+    ));
+    ret(c, ERROR_SUCCESS);
+}
+
+/// (size out): this title was not launched with data, so "not found" and
+/// a size of 0, as on a console.
+pub fn xam_loader_get_launch_data_size(rt: &Runtime, c: &mut Context) {
+    let out = arg(rt, c, 0);
+    if out == 0 {
+        return ret(c, ERROR_INVALID_PARAMETER);
+    }
+    rt.mem.write_u32(out, 0);
+    ret(c, ERROR_NOT_FOUND);
+}
+
+/// (buffer, size): no launch data, so "not found" and nothing written.
+pub fn xam_loader_get_launch_data(_: &Runtime, c: &mut Context) {
+    ret(c, ERROR_NOT_FOUND);
+}
+
+/// (user out, action out, user id out): false, no custom action was
+/// pressed: the system guide that offers them is never shown.
+pub fn x_custom_get_last_action_press(_: &Runtime, c: &mut Context) {
+    ret(c, 0);
 }
 
 /// Runs the task callback on a new thread with the message as argument.
@@ -628,6 +669,15 @@ pub fn xam_voice_submit_packet(_: &Runtime, c: &mut Context) {
 }
 pub fn xam_voice_close(_: &Runtime, c: &mut Context) {
     ret(c, 0);
+}
+/// False: no headset, so voice never runs in this process.
+pub fn xam_voice_is_active_process(_: &Runtime, c: &mut Context) {
+    ret(c, 0);
+}
+/// (port): accepted and ignored. The port is where a companion device
+/// would reach the title over the network, and there is no network.
+pub fn xam_lrc_set_title_port(_: &Runtime, c: &mut Context) {
+    ret(c, ERROR_SUCCESS);
 }
 pub fn xam_session_create_handle(rt: &Runtime, c: &mut Context) {
     let h = k().add_handle(Handle::Other(2));

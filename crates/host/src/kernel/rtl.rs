@@ -637,7 +637,7 @@ pub fn ex_get_x_config_setting(rt: &Runtime, c: &mut Context) {
     let v: Option<Vec<u8>> = match (cat, set) {
         // user settings: language English, video flags, audio flags,
         // retail flags, time zone, region
-        (3, 9) => Some(1u32.to_be_bytes().to_vec()),
+        (3, 9) => Some(super::xam::LANGUAGE.to_be_bytes().to_vec()),
         (3, 10) => Some(0x0004_0000u32.to_be_bytes().to_vec()),
         (3, 11) => Some(0x0001_0001u32.to_be_bytes().to_vec()),
         (3, 1) => Some(0x40u32.to_be_bytes().to_vec()),

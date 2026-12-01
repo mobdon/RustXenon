@@ -114,6 +114,8 @@ pub struct Kernel {
     pub xex_header: u32,
     /// Guest module record (`XexExecutableModuleHandle` points at it).
     pub module: u32,
+    /// The title's id from the executable header (0 if it has none).
+    pub title_id: u32,
     /// Thread-local storage layout from the executable header.
     pub tls_slots: u32,
     pub tls_data: (u32, u32, u32),
@@ -410,6 +412,7 @@ pub fn install(rt: &mut Runtime, s: &Setup) {
         next_handle: AtomicU32::new(0x1000),
         xex_header,
         module,
+        title_id: s.image.title_id.unwrap_or(0),
         tls_slots: tls.0.max(64),
         tls_data: tls.1,
         default_stack,
