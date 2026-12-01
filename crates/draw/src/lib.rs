@@ -2489,6 +2489,9 @@ pub struct Drawer {
     spare_scaled: Spares<u64, wgpu::Buffer>,
     /// Buffers made for [`Scaled`] copies so far, spares aside.
     scaled_buffers: u64,
+    /// Times [`MIRROR_LIMIT`] dropped every kept resolve, and the kept
+    /// resolves dropped so, for the run log.
+    limit_drops: [u64; 2],
     /// Swaps under [`Drawer::sharp_front`] at a scale above 1: from a
     /// scaled copy, and at guest size because no kept resolve held the
     /// front buffer, because the CPU wrote it since, or because no scaled
@@ -4053,6 +4056,7 @@ impl Drawer {
             scaled_clock: 0,
             spare_scaled: Spares::new(SPARE_SCALED, SPARE_SCALED_BYTES),
             scaled_buffers: 0,
+            limit_drops: [0; 2],
             sharp_frames: [0; 4],
             decode_in_batch: std::env::var("XENON_DECODE_IN_BATCH").as_deref() != Ok("0"),
             late: None,
@@ -4666,11 +4670,27 @@ impl Drawer {
             .map(|c| c.buf.size())
             .collect();
         let [hit, not_kept, written, no_copy] = self.sharp_frames;
+        // Kept-resolve textures the memo still hands out after their kept
+        // resolve went: they hold GPU memory outside every list above.
+        // A few dozen views, every 30 s: a list will do.
+        let live: Vec<&wgpu::TextureView> = (self.mirrors.iter())
+            .flat_map(|m| m.views.values())
+            .map(|k| &k.view)
+            .collect();
+        let memo_kept: Vec<&TextureMemo> = (self.texture_memo.values())
+            .filter(|m| m.key.is_none())
+            .collect();
+        let orphans = memo_kept
+            .iter()
+            .filter(|m| !live.contains(&&m.view))
+            .count();
+        let [limits, limit_dropped] = self.limit_drops;
         format!(
-            ", scaled resolves {} MB in {} ({} buffers made), frames {hit} scaled, at guest size {not_kept} not kept, {written} written by the CPU, {no_copy} no scaled copy",
+            ", scaled resolves {} MB in {} ({} buffers made), frames {hit} scaled, at guest size {not_kept} not kept, {written} written by the CPU, {no_copy} no scaled copy, kept textures in the memo {} ({orphans} of a dropped kept resolve), kept resolves dropped at the limit {limit_dropped} in {limits} times",
             copies.iter().sum::<u64>() >> 20,
             copies.len(),
             self.scaled_buffers,
+            memo_kept.len(),
         )
     }
 
@@ -5494,6 +5514,10 @@ impl Drawer {
         // dropped, not the least recently used; track use if a capture
         // keeps more than 256 MB of resolve destinations.
         let all = total + (b - a) > MIRROR_LIMIT;
+        if all {
+            self.limit_drops[0] += 1;
+            self.limit_drops[1] += self.mirrors.len() as u64;
+        }
         // With write-back, the blocks the resolve covers are hashed when
         // it writes them back.
         let skip = self.skip_resolve_writeback;
@@ -5528,13 +5552,21 @@ impl Drawer {
             }
         }
         let mut scaled = Vec::new();
+        let mut dropped = Vec::new();
         self.mirrors.retain_mut(|m| {
             let keep = !all && (m.hi < sa || sb < m.lo);
-            if !keep && !all {
-                scaled.extend(m.scaled.drain(..).filter(|c| a <= c.lo && c.hi <= b));
+            if !keep {
+                dropped.push((m.lo, m.hi));
+                if !all {
+                    scaled.extend(m.scaled.drain(..).filter(|c| a <= c.lo && c.hi <= b));
+                }
             }
             keep
         });
+        // The memo would go on handing out their textures: stale once a
+        // resolve writes the new buffer, and held (at the drawing scale,
+        // tens of MB each) until the memo is trimmed.
+        self.forget_guest_in(&merge_ranges(dropped));
         let Some(bytes) = mem.read_bytes(a as u32, (b - a) as usize) else {
             return Ok(None);
         };
