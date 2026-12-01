@@ -686,6 +686,8 @@ const RT_16_16_FLOAT: u32 = 6;
 const FETCH_16_16_FLOAT: u32 = 31;
 const FETCH_16_16_16_16_FLOAT: u32 = 32;
 const FETCH_32_FLOAT: u32 = 36;
+const RT_32_32_FLOAT: u32 = 15;
+const FETCH_32_32_FLOAT: u32 = 37;
 
 /// A float resolve and the texture fetched from it: source target, its
 /// resolve destination format, the fetch format, and the target (and its
@@ -751,6 +753,23 @@ const FLOAT32: FloatCase = FloatCase {
 const FLOAT32_AS_HALF: FloatCase = FloatCase {
     float32: false,
     ..FLOAT32
+};
+
+/// A k_32_32_FLOAT target resolved to and fetched as k_32_32_FLOAT (XYYY),
+/// as a game's particle states are.
+const FLOAT32X2: FloatCase = FloatCase {
+    rt: RT_32_32_FLOAT,
+    dest_format: FETCH_32_32_FLOAT,
+    fetch_format: FETCH_32_32_FLOAT,
+    out_rt: RT_32_32_FLOAT,
+    out: TargetFormat::Rg32Float,
+    ..FLOAT32
+};
+
+/// [`FLOAT32X2`] uploaded as `Rgba16Float`.
+const FLOAT32X2_AS_HALF: FloatCase = FloatCase {
+    float32: false,
+    ..FLOAT32X2
 };
 
 impl FloatCase {
@@ -835,7 +854,8 @@ impl FloatCase {
 }
 
 /// 7e3 and half NaNs, infinities and negatives resolved to
-/// k_16_16_16_16_FLOAT and k_32_FLOAT resolved to k_32_FLOAT (uploaded as
+/// k_16_16_16_16_FLOAT, k_32_FLOAT resolved to k_32_FLOAT and k_32_32_FLOAT
+/// to k_32_32_FLOAT (uploaded as
 /// `Rgba32Float` or `Rgba16Float`), fetched in the same replay at several
 /// endians (8in64 for 64bpp) and swizzles: decoded on the GPU, nothing read
 /// back or uploaded, and bit for bit the floats the guest path samples.
@@ -852,6 +872,10 @@ fn float_resolves_are_kept_and_match_the_guest_path() {
         (&FLOAT32, 3, BGR1, 4),
         (&FLOAT32_AS_HALF, 2, IDENTITY, 4),
         (&FLOAT32_AS_HALF, 3, BGR1, 4),
+        (&FLOAT32X2, 2, IDENTITY, 8),
+        (&FLOAT32X2, 4, BGR1, 8),
+        (&FLOAT32X2, 0, IDENTITY, 8),
+        (&FLOAT32X2_AS_HALF, 2, IDENTITY, 8),
     ] {
         kept_matches_guest_path(case, endian, swizzle, bytes);
     }

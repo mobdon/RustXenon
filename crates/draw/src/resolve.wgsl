@@ -417,7 +417,8 @@ struct DecodeParams {
     // decode_float only: 0 k_32_FLOAT to Rgba32Float, 1 k_32_FLOAT to
     // Rgba16Float, 2 k_16_16_16_16_FLOAT to Rgba16Float, 3 k_24_8 and 5
     // k_24_8_FLOAT to Rgba32Float, 4 k_24_8 and 6 k_24_8_FLOAT to
-    // Rgba16Float, 7 k_16_16_FLOAT to Rgba16Float.
+    // Rgba16Float, 7 k_16_16_FLOAT to Rgba16Float, 8 k_32_32_FLOAT to
+    // Rgba32Float, 9 k_32_32_FLOAT to Rgba16Float.
     mode: u32,
     // Texels out per texel read on each axis (0 as 1): a guest texture
     // drawn at a scale above 1 where no scaled copy holds its rows.
@@ -497,12 +498,12 @@ fn from_20e4(f24: u32) -> f32 {
     return bitcast<f32>(((e + 112u) << 23u) | (m << 3u));
 }
 
-// A tiled k_32_FLOAT, k_16_16_16_16_FLOAT, k_24_8 or k_24_8_FLOAT texture
-// decoded from guest bytes kept on the GPU, as
+// A tiled k_32_FLOAT, k_32_32_FLOAT, k_16_16_16_16_FLOAT, k_24_8 or
+// k_24_8_FLOAT texture decoded from guest bytes kept on the GPU, as
 // xenon_texture::decode_base_level_f32 and the host conversion in
 // Drawer::guest_texture do on the CPU: the fetch endian, the tiling, the
 // texel as RRRR (k_32_FLOAT; the depth of k_24_8 and k_24_8_FLOAT, bits
-// 8..31, as unorm24 or 20e4) or four halves, the fetch swizzle, then f32
+// 8..31, as unorm24 or 20e4), XYYY (k_32_32_FLOAT) or four halves, the fetch swizzle, then f32
 // bits or halves (formats::f32_to_half) per host texel.
 @compute @workgroup_size(8, 8)
 fn decode_float(@builtin(global_invocation_id) id: vec3<u32>) {
@@ -522,7 +523,7 @@ fn decode_float(@builtin(global_invocation_id) id: vec3<u32>) {
 
 // The decode_float modes that make Rgba32Float texels.
 fn is_f32_mode() -> bool {
-    return dp.mode == 0u || dp.mode == 3u || dp.mode == 5u;
+    return dp.mode == 0u || dp.mode == 3u || dp.mode == 5u || dp.mode == 8u;
 }
 
 @compute @workgroup_size(8, 8)
@@ -572,6 +573,12 @@ fn texel_float(id: vec2<u32>) -> vec4<u32> {
             }
         }
         one = 0x3C00u;
+    } else if dp.mode >= 8u {
+        // k_32_32_FLOAT reads as XYYY (xenon_texture convert::texel).
+        let o = dp.offset + (tiled_b(x, y, dp.pitch, 3u) >> 2u);
+        let lo = swap_endian(guest[o], dp.endian);
+        let hi = swap_endian(guest[o + 1u], dp.endian);
+        v = array<u32, 4>(lo, hi, hi, hi);
     } else {
         var w = swap_endian(guest[dp.offset + (tiled(x, y, dp.pitch) >> 2u)], dp.endian);
         if dp.mode == 3u || dp.mode == 4u {
