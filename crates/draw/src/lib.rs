@@ -1643,7 +1643,9 @@ fn transferable(a: TargetFormat, b: TargetFormat) -> bool {
     // 2_10_10_10 and its 7e3 float form: one 10:10:10:2 word, which games
     // reinterpret in place (draw 7e3, resolve the raw bits as 2_10_10_10).
     // shortcut: only between the two formats, not 7e3 to 7e3 at another
-    // pitch or sample count; widen when a capture needs that resample.
+    // pitch or sample count (which changed a captured frame once); widen
+    // when a capture needs that resample: `a == b` takes the same-format
+    // copy the fixed-point formats below use.
     let ten = |f: TargetFormat| matches!(f, TargetFormat::Rgb10a2 | TargetFormat::Float7e3);
     // A fixed-point target cleared through a 4x MSAA view at half its
     // pitch (one clear rectangle for most of a light buffer) must see the
@@ -7031,12 +7033,14 @@ impl Drawer {
             ("transfer_20e4", if float20e4 { 1.0 } else { 0.0 }),
             ("transfer_bit", f64::from(bit)),
         ];
-        // transfer.wgsl's word layouts; Rgba16Float only hosts 7e3 here,
-        // and snorm16 only goes to its own format (`transferable`).
+        // transfer.wgsl's word layouts; Rgba16Float only hosts 7e3 here
+        // (`transferable`). A target to one of its own host format needs
+        // no word: the texel is copied as it is (SAME_FORMAT).
+        const SAME_FORMAT: f64 = 3.0;
         let word = |f: wgpu::TextureFormat| match f {
+            _ if src == dst => SAME_FORMAT,
             wgpu::TextureFormat::Rgb10a2Unorm => 1.0,
             wgpu::TextureFormat::Rgba16Float => 2.0,
-            wgpu::TextureFormat::Rg16Snorm | wgpu::TextureFormat::Rgba16Snorm => 3.0,
             _ => 0.0,
         };
         let color_constants = [("src_word", word(src)), ("dst_word", word(dst))];
