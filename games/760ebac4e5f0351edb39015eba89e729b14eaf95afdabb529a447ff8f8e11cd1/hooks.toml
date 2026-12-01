@@ -148,8 +148,28 @@ addon_pack = 0x82b39504
 explosive_bullets = 0x82bf9a97
 
 # The final composite blends in a blur by depth; its c211 sets the ramp
-# from near to far. All zero leaves far scenery sharp.
+# from near to far. All zero leaves far scenery sharp. The game has four
+# versions of this composite (same vertex shader, same c211 ramp); the game
+# sets c211.x to 0 itself, so zeroing the whole constant changes only the ramp.
 [[draw.no_distance_blur]]
 ps = "63b68fa3e0c8c045"
+c = 211
+value = [0.0, 0.0, 0.0, 0.0]
+
+# Seven-texture version, drawn in play.
+[[draw.no_distance_blur]]
+ps = "763e25c410c712a9"
+c = 211
+value = [0.0, 0.0, 0.0, 0.0]
+
+# Five-texture version, seen in the opening sequence.
+[[draw.no_distance_blur]]
+ps = "70d97d8c6ae03557"
+c = 211
+value = [0.0, 0.0, 0.0, 0.0]
+
+# Seven-texture version, seen once in the shader manifest.
+[[draw.no_distance_blur]]
+ps = "911e57bd0dee64fa"
 c = 211
 value = [0.0, 0.0, 0.0, 0.0]
