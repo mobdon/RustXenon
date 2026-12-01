@@ -380,8 +380,8 @@ fn import_entry(library: &str, ordinal: u16) -> (String, Option<GuestFn>) {
     }
 }
 
-/// Imports the host only stands in for, logged once at start-up: a run
-/// that trips over one then names its cause in the first log.
+/// Imports the host only stands in for, for the start-up log: a run that
+/// trips over one then names its cause in the first log.
 #[derive(Default)]
 struct StandIns {
     /// Functions with no host function: they stop when called.
@@ -419,7 +419,10 @@ impl StandIns {
 
 /// Writes the kernel's guest structures and puts host functions on every
 /// import. Call before [`Runtime::share`].
-pub fn install(rt: &mut Runtime, s: &Setup) {
+///
+/// Returns the run-log lines that name the imports the host only stands in
+/// for (none when it covers them all), for the caller to log once.
+pub fn install(rt: &mut Runtime, s: &Setup) -> Vec<String> {
     let h = xenon_recomp::xex::Header::parse(s.file).expect("executable header");
     // Fixed ranges outside the heaps (no-ops without guarded memory).
     xenon_rt::guard::commit(s.image.base, s.image.data.len() as u32);
@@ -523,9 +526,6 @@ pub fn install(rt: &mut Runtime, s: &Setup) {
         };
         rt.mem.write_u32(slot, a);
     }
-    for line in stand_ins.lines() {
-        crate::log(&line);
-    }
     rtl::install_game_log(rt, s.image);
     let thunks: Vec<u32> = calls.keys().copied().collect();
     crate::set_thunk_range(
@@ -563,6 +563,7 @@ pub fn install(rt: &mut Runtime, s: &Setup) {
     });
     assert!(ok.is_ok(), "kernel installed twice");
     audio::install(rt);
+    stand_ins.lines()
 }
 
 pub fn import_name(addr: u32) -> Option<String> {

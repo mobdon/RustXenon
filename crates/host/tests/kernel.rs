@@ -17,6 +17,14 @@ const TITLE_ID: u32 = 0x1234_5678;
 /// VdGlobalXamDevice (447): slots in the tests' scratch memory.
 const HARDWARE_INFO_SLOT: u32 = 0x5_0F00;
 const XAM_DEVICE_SLOT: u32 = 0x5_0F04;
+/// A variable of a library other than the kernel, which the host leaves
+/// as the loader wrote it.
+const OTHER_LIBRARY: &str = "other.xex";
+const OTHER_VARIABLE_SLOT: u32 = 0x5_0F08;
+/// A kernel function thunk the host has no function for. No test calls
+/// it: it would stop the process.
+const MISSING_THUNK: u32 = 0x8200_0400;
+const MISSING_ORDINAL: u16 = u16::MAX;
 
 /// A kernel variable import of the test image.
 fn variable(ordinal: u16, address: u32) -> Import {
@@ -62,6 +70,8 @@ fn thread_entry(rt: &Runtime, c: &mut Context) {
 struct Env {
     rt: Arc<Runtime>,
     game: std::path::PathBuf,
+    /// The lines [`kernel::install`] gave for the start-up log.
+    stand_ins: Vec<String>,
 }
 
 /// The shared kernel, held by one test at a time: tests count and free
@@ -105,6 +115,18 @@ fn shared_env() -> &'static Env {
             imports: vec![
                 variable(342, HARDWARE_INFO_SLOT),
                 variable(447, XAM_DEVICE_SLOT),
+                Import {
+                    library: OTHER_LIBRARY.into(),
+                    ordinal: 1,
+                    address: OTHER_VARIABLE_SLOT,
+                    thunk: false,
+                },
+                Import {
+                    library: "xboxkrnl.exe".into(),
+                    ordinal: MISSING_ORDINAL,
+                    address: MISSING_THUNK,
+                    thunk: true,
+                },
             ],
             exception_table: vec![],
         };
@@ -128,7 +150,7 @@ fn shared_env() -> &'static Env {
         rt.set_override(QUICK_ENTRY, quick_entry);
         rt.set_override(DPC_ENTRY, dpc_entry);
         rt.set_override(NAMING_ENTRY, naming_entry);
-        kernel::install(
+        let stand_ins = kernel::install(
             &mut rt,
             &Setup {
                 file: &file,
@@ -141,7 +163,11 @@ fn shared_env() -> &'static Env {
         );
         let rt = rt.share();
         xenon_host::set_runtime(rt.clone());
-        Env { rt, game }
+        Env {
+            rt,
+            game,
+            stand_ins,
+        }
     })
 }
 
@@ -2545,6 +2571,24 @@ fn hardware_info_has_six_processors_and_no_flags() {
     let device = rt.mem.read_u32(XAM_DEVICE_SLOT);
     assert_ne!(device, 0);
     assert_eq!(rt.mem.read_u32(device), 0);
+}
+
+/// Each import the host only stands in for is named in the line of its
+/// kind: a function it has none for, a kernel variable it does not know,
+/// a variable of another library. Known imports are in none.
+#[test]
+fn install_names_each_stand_in_by_kind() {
+    let e = env();
+    assert_eq!(
+        e.stand_ins,
+        [
+            format!(
+                "[kernel] imports with no host function (each stops the run when called): xboxkrnl#{MISSING_ORDINAL}"
+            ),
+            "[kernel] kernel variables given a zeroed block: xboxkrnl#447".to_string(),
+            format!("[kernel] variables of other libraries left unwritten: {OTHER_LIBRARY}#1"),
+        ]
+    );
 }
 
 /// With a heap's lock held (as by a thread stopped while allocating), the

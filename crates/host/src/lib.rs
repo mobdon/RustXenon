@@ -873,7 +873,7 @@ pub fn run(sha256: &str, regs: &[fn(&mut Runtime)]) -> ExitCode {
     for r in regs {
         r(&mut rt);
     }
-    kernel::install(
+    let stand_ins = kernel::install(
         &mut rt,
         &kernel::Setup {
             file: &file,
@@ -884,6 +884,9 @@ pub fn run(sha256: &str, regs: &[fn(&mut Runtime)]) -> ExitCode {
             net,
         },
     );
+    for line in stand_ins {
+        log(&line);
+    }
     // After the kernel: the hook needs the thunk range.
     install_trace(&mut rt);
     vehicle::install(&mut rt, sha256);
