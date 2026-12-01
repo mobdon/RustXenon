@@ -224,9 +224,9 @@ impl Kernel {
         // The pool is small and leaks there are small, so it is in KB.
         format!(
             "{}, {}, {}",
-            used("virtual", &self.virt, 20, "MB"),
-            used("physical", &self.phys, 20, "MB"),
-            used("pool", &self.pool, 10, "KB")
+            used(VIRT_NAME, &self.virt, 20, "MB"),
+            used(PHYS_NAME, &self.phys, 20, "MB"),
+            used(POOL_NAME, &self.pool, 10, "KB")
         )
     }
 }
@@ -341,6 +341,10 @@ const PAGE: u32 = 0x1000;
 const POOL: (u32, u32) = (0x0010_0000, 0x3F00_0000);
 const VIRT: (u32, u32) = (0x4000_0000, 0x7F00_0000);
 const PHYS: (u32, u32) = (0xA000_0000, 0xC000_0000);
+/// The heaps' names, for the run log.
+const POOL_NAME: &str = "pool";
+const VIRT_NAME: &str = "virtual";
+const PHYS_NAME: &str = "physical";
 
 /// XboxHardwareInfo: 32-bit flags at +0, the processor count (a byte) at
 /// +4, then reserved and boot loader fields.
@@ -366,7 +370,7 @@ pub fn install(rt: &mut Runtime, s: &Setup) {
     // Audio decoder (XMA) registers, which the title reads directly
     // (first seen in a --guard-memory run); plain memory, as unguarded.
     xenon_rt::guard::commit(audio::REGISTERS, audio::REGISTER_BYTES);
-    let mut pool = Heap::new("pool", POOL.0, POOL.1, 0x10);
+    let mut pool = Heap::new(POOL_NAME, POOL.0, POOL.1, 0x10);
     let mut alloc = |size: u32| pool.alloc(size, 16).unwrap().0;
 
     // The header, as the loader leaves it in memory.
@@ -470,8 +474,8 @@ pub fn install(rt: &mut Runtime, s: &Setup) {
         game_dir: s.game_dir.clone(),
         data_dir: s.data_dir.clone(),
         pool: Mutex::new(pool),
-        virt: Mutex::new(Heap::new("virtual", VIRT.0, VIRT.1, 0x1_0000)),
-        phys: Mutex::new(Heap::new("physical", PHYS.0, PHYS.1, 0x1000)),
+        virt: Mutex::new(Heap::new(VIRT_NAME, VIRT.0, VIRT.1, 0x1_0000)),
+        phys: Mutex::new(Heap::new(PHYS_NAME, PHYS.0, PHYS.1, 0x1000)),
         handles: Mutex::new(HashMap::new()),
         next_handle: AtomicU32::new(0x1000),
         xex_header,
