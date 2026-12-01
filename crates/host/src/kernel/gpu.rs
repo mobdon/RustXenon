@@ -909,7 +909,10 @@ pub mod capture {
     pub fn note(tag: &str, s: &str) {
         static NOTES: std::sync::LazyLock<Mutex<Notes>> =
             std::sync::LazyLock::new(Default::default);
-        let line = NOTES.lock().unwrap().admit(s);
+        // Taken even if poisoned, as crate::say does: this runs on the
+        // vblank and GPU threads too, and a lost note is worse than a
+        // half-updated record.
+        let line = NOTES.lock().unwrap_or_else(|e| e.into_inner()).admit(s);
         if let Some(line) = line {
             crate::log(&format!("[{tag}] {line}"));
         }
@@ -954,7 +957,9 @@ pub mod capture {
             *seen += 1;
             match *seen {
                 n if n < NOTES_PER_REASON => Some(s.to_string()),
-                NOTES_PER_REASON => Some(format!("{s} (more lines like this are not logged)")),
+                NOTES_PER_REASON => Some(format!(
+                    "{s} (further lines like this are held back for a while)"
+                )),
                 _ => None,
             }
         }
@@ -1500,7 +1505,10 @@ mod tests {
         rt
     }
 
-    /// Whether the log's newest lines hold `text`.
+    /// Whether the log's newest lines hold `text`. The tail is shared with
+    /// tests logging in parallel; this assumes fewer than its 40 lines
+    /// land between a note and the check, which the checks right after
+    /// the note keep likely.
     fn logged(text: &str) -> bool {
         crate::tail().iter().any(|l| l.contains(text))
     }
@@ -1659,7 +1667,7 @@ mod tests {
         }
         let last = n.admit(&at(0x99)).unwrap();
         assert!(
-            last.starts_with(&at(0x99)) && last.ends_with("are not logged)"),
+            last.starts_with(&at(0x99)) && last.ends_with("held back for a while)"),
             "{last}"
         );
         assert_eq!(n.admit(&at(0x100)), None);

@@ -96,8 +96,11 @@ fn ring_words(log2: u32) -> u32 {
         .map_or(1, |bytes| (bytes / 4).max(1))
 }
 
-/// Graphics interrupt sources, as the title's callback gets them in r3.
+/// Graphics interrupt source of a vertical blank, as the title's callback
+/// gets it in r3.
 const INTERRUPT_VBLANK: u32 = 0;
+/// Graphics interrupt source of a command processor interrupt packet, as
+/// the title's callback gets it in r3.
 const INTERRUPT_COMMAND: u32 = 1;
 
 /// GPU register file in guest memory, and the ring write pointer register.
@@ -264,7 +267,7 @@ fn raise(rt: &Runtime, irq: &Mutex<Context>, source: u32, cpu: u32) {
         // Expected for vertical blanks before the title sets its callback;
         // a command interrupt dropped this way can leave a fence unretired.
         let why = if source == INTERRUPT_VBLANK {
-            "vertical blank with no graphics interrupt callback set; not delivered"
+            "vertical blank with no graphics interrupt callback set; not delivered (normal before the title sets its callback)"
         } else {
             "command processor interrupt with no graphics interrupt callback set; not delivered"
         };
