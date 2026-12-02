@@ -1,6 +1,7 @@
 
 // EDRAM ownership transfers between k_8_8_8_8 colour, kD24S8 and kD24FS8
-// targets, between k_2_10_10_10 and its 7e3 form, and from a k_16_16 or
+// targets, from depth to k_2_10_10_10, its 7e3 form and k_16_16, between
+// k_2_10_10_10 and its 7e3 form, and from a k_16_16 or
 // k_16_16_16_16 target to its own format at another pitch or sample count,
 // on the same EDRAM tiles (Xenia render_target_cache.cc, transfer
 // shaders of d3d12/vulkan_render_target_cache.cc): the other target's
@@ -56,7 +57,8 @@ fn src_at(pos: vec4<f32>, swap: bool) -> vec2<u32> {
 // Colour word layout of the source and the destination: 0 k_8_8_8_8,
 // 1 k_2_10_10_10 (Rgb10a2Unorm), 2 k_2_10_10_10_FLOAT (7e3, hosted as half),
 // 3 a target to one of its own host format, which `color_to_color` copies
-// texel for texel (a k_16_16_16_16 texel is no one 32-bit word).
+// texel for texel (a k_16_16_16_16 texel is no one 32-bit word), 4 k_16_16
+// (Rg16Snorm: its 16 bits are the guest's), only as a destination.
 override src_word: u32 = 0u;
 override dst_word: u32 = 0u;
 const SAME_FORMAT: u32 = 3u;
@@ -91,6 +93,9 @@ fn word_color(w: u32) -> vec4<f32> {
         }
         case 2u: {
             return vec4<f32>(from_7e3(w & 0x3FFu), from_7e3((w >> 10u) & 0x3FFu), from_7e3((w >> 20u) & 0x3FFu), a);
+        }
+        case 4u: {
+            return vec4<f32>(unpack2x16snorm(w), 0.0, 0.0);
         }
         default: {
             return unpack4x8unorm(w);
@@ -173,10 +178,10 @@ fn color_to_color(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 
 @fragment
 fn depth_to_color(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
-    return unpack4x8unorm(depth_word_at(pos, true));
+    return word_color(depth_word_at(pos, true));
 }
 
 @fragment
 fn depth_stencil_to_color(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
-    return unpack4x8unorm(depth_stencil_word(pos, true));
+    return word_color(depth_stencil_word(pos, true));
 }
