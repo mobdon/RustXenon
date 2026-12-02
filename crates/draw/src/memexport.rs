@@ -184,39 +184,21 @@ impl Drawer {
         let g1 = self.texture_group(tex_mask, textures, &g1_layout);
         let (g0, offsets, _) = self.group0_of(&parts.slices)?;
         let pipeline = self.export_pipeline(vs, tex_mask, &g1_layout)?;
-        let mx = self.memexport.as_ref().expect("made with its pipeline");
         let record_quad = (parts.record_slice.0 / u64::from(QUAD_BYTES)) as u32;
-        let header = [0, idx.len, record_quad, mx.capacity];
-        self.queue.write_buffer(&mx.log, 0, &to_bytes(&header));
-        let (log, read, group) = (mx.log.clone(), mx.read.clone(), mx.group.clone());
-        let dynamic: &[u32] = match self.group0_mode {
-            Group0::Record => &[],
-            Group0::Dynamic => &offsets,
+        // A log that fills up grows and the draw's exports run again, so
+        // none are lost (lost ones leave stale bytes later draws read).
+        let (writes, dropped) = loop {
+            let words =
+                self.run_exports(&pipeline, &g0, &g1, &offsets, groups, idx.len, record_quad)?;
+            let (writes, dropped) = log_writes(&words);
+            if dropped == 0 || !self.grow_export_log(words[0]) {
+                break (writes, dropped);
+            }
         };
-        let pass = self.compute_pass(PassEnd::Key);
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &g0, dynamic);
-        pass.set_bind_group(1, &g1, &[]);
-        pass.set_bind_group(2, &group, &[]);
-        pass.dispatch_workgroups(groups, 1, 1);
-        self.end_pass(PassEnd::Copy);
-        let batch = Batch::of(&mut self.batch, &self.device);
-        (batch.enc).copy_buffer_to_buffer(&log, 0, &read, 0, log.size());
-        // shortcut: one GPU wait per exporting draw; keep the log for the
-        // next guest read if titles export in many draws a frame.
-        self.flush()?;
-        let index = self.submitter.wait_for(self.submitter.sent());
-        let words = self.map_read(&read, index).map_err(Skip::Fatal)?;
-        let words: Vec<u32> = words
-            .chunks_exact(4)
-            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-            .collect();
-        let (writes, dropped) = log_writes(&words);
         if dropped > 0 {
             report.warn(format!(
                 "memory export log full: {dropped} dword writes of a draw dropped"
             ));
-            self.grow_export_log(words[0]);
         }
         if let (Some(lo), Some(hi)) = (
             writes.iter().map(|w| w.0).min(),
@@ -231,6 +213,47 @@ impl Drawer {
         }
         report.memory_exports += 1;
         Ok(())
+    }
+
+    /// Dispatches `groups` workgroups of export `pipeline` for `count`
+    /// indices into the export log and returns the log's words, read back.
+    #[allow(clippy::too_many_arguments)]
+    fn run_exports(
+        &mut self,
+        pipeline: &wgpu::ComputePipeline,
+        g0: &wgpu::BindGroup,
+        g1: &wgpu::BindGroup,
+        offsets: &[u32],
+        groups: u32,
+        count: u32,
+        record_quad: u32,
+    ) -> Result<Vec<u32>, Skip> {
+        let mx = self.memexport.as_ref().expect("made with its pipeline");
+        let header = [0, count, record_quad, mx.capacity];
+        self.queue.write_buffer(&mx.log, 0, &to_bytes(&header));
+        let (log, read, group) = (mx.log.clone(), mx.read.clone(), mx.group.clone());
+        let dynamic: &[u32] = match self.group0_mode {
+            Group0::Record => &[],
+            Group0::Dynamic => offsets,
+        };
+        let pass = self.compute_pass(PassEnd::Key);
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, g0, dynamic);
+        pass.set_bind_group(1, g1, &[]);
+        pass.set_bind_group(2, &group, &[]);
+        pass.dispatch_workgroups(groups, 1, 1);
+        self.end_pass(PassEnd::Copy);
+        let batch = Batch::of(&mut self.batch, &self.device);
+        (batch.enc).copy_buffer_to_buffer(&log, 0, &read, 0, log.size());
+        // shortcut: one GPU wait per exporting draw; keep the log for the
+        // next guest read if titles export in many draws a frame.
+        self.flush()?;
+        let index = self.submitter.wait_for(self.submitter.sent());
+        let words = self.map_read(&read, index).map_err(Skip::Fatal)?;
+        Ok(words
+            .chunks_exact(4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect())
     }
 
     /// A draw that rasterizes nothing (edram mode 0 or surface pitch 0):
@@ -300,16 +323,18 @@ impl Drawer {
     }
 
     /// Makes the export log big enough for `entries`, up to
-    /// [`MAX_CAPACITY`], for the next exporting draw.
-    fn grow_export_log(&mut self, entries: u32) {
+    /// [`MAX_CAPACITY`]; false when it cannot grow.
+    fn grow_export_log(&mut self, entries: u32) -> bool {
         let Some(mx) = self.memexport.as_mut() else {
-            return;
+            return false;
         };
         let capacity = entries.next_power_of_two().clamp(mx.capacity, MAX_CAPACITY);
         if capacity > mx.capacity {
             (mx.log, mx.read, mx.group) = MemExport::buffers(&self.device, &mx.layout, capacity);
             mx.capacity = capacity;
+            return true;
         }
+        false
     }
 }
 

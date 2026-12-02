@@ -23,6 +23,7 @@ const ENDIAN_8IN32: u32 = 2;
 const K_8_8_8_8: u32 = 6;
 const K_16_FLOAT: u32 = 30;
 const K_32_FLOAT: u32 = 36;
+const K_32_32_32_32_FLOAT: u32 = 38;
 
 /// A memory export stream constant (xenos.h xe_gpu_memexport_stream_t):
 /// `count` elements of `format` at `addr`, with `endian`, red/blue `swap`.
@@ -217,5 +218,28 @@ fn malformed_stream_exports_nothing() {
         let report = run_export(d, &mut mem, &vs, c, [0.0; 4], 0, 3);
         assert!(report.unsupported.is_empty(), "{report:?}");
         assert_eq!(words(&mem, 3), [SENTINEL; 3]);
+    });
+}
+
+/// A draw exporting more than the first export log holds (65536 dword
+/// entries) loses none of them: the log grows and the exports run again.
+#[test]
+fn export_past_the_first_log_drops_nothing() {
+    each_form(|d| {
+        // The stream runs past the usual 1 MiB.
+        let mut mem = SliceMemory {
+            base: 0,
+            data: vec![0; 2 * MEM_SIZE],
+        };
+        // Four dwords a point (a draw's count is 16 bits).
+        let n = 20_000;
+        let vs = vs_export(AluSrc::temp(0, swz("xxxx")));
+        let c = stream(STREAM, n, K_32_32_32_32_FLOAT, ENDIAN_8IN32, false);
+        let report = run_export(d, &mut mem, &vs, c, [0.0; 4], 0, n);
+        assert!(report.unsupported.is_empty(), "{report:?}");
+        assert!(report.warnings.is_empty(), "{report:?}");
+        let got = words(&mem, 4 * n);
+        assert_eq!(got[4], f(1.0));
+        assert_eq!(got[4 * n as usize - 1], f((n - 1) as f32));
     });
 }

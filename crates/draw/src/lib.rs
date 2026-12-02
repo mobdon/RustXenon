@@ -5411,7 +5411,8 @@ impl Drawer {
             // Per command, not per run: a MEM_WRITE's `sync` must not find a
             // kept copy an earlier write in the run made stale, and errors
             // stop the replay at the command they came after.
-            for (lo, hi) in tracked.written.drain(..) {
+            // Merged first: a memory export writes one range per dword.
+            for (lo, hi) in merge_ranges(std::mem::take(&mut tracked.written)) {
                 self.forget_guest(lo, hi);
                 // Any write but a resolve's makes a kept copy stale; the
                 // writer wrote it back first (see `sync`).
