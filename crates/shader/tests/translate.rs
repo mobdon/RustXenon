@@ -389,6 +389,58 @@ fn volume_texture_fetch_forms() {
     has(&t, "@group(1) @binding(8) var tex4: texture_2d<f32>;");
 }
 
+/// A cube fetch declares its slot as a `texture_cube` and samples the
+/// direction `xe_cube_dir` makes of the face coordinates (s and t in 1..2,
+/// the face index); register gradients become steps of that direction.
+#[test]
+fn cube_texture_fetch_forms() {
+    let mut tf = TextureFetch::fetch_2d(1, 0, 3);
+    tf.dim = TextureDim::Cube;
+    tf.src_swizzle = 0b11_01_00; // x, y, w
+    let words = assemble(&[exec(0, 2, true)], &[tfetch(tf), alu(export(0, r(1)))]);
+    let t = ok(&words, Pixel);
+    assert_eq!(t.info.textures_used, 1 << 3);
+    assert_eq!(t.info.textures_cube, 1 << 3);
+    assert_eq!(t.info.textures_3d_or_stacked, 0);
+    has(&t, "@group(1) @binding(6) var tex3: texture_cube<f32>;");
+    has(&t, "@group(1) @binding(7) var samp3: sampler;");
+    assert!(!t.wgsl.contains("tex3d3"), "{}", t.wgsl);
+    has(&t, "fn xe_cube_dir(");
+    has(&t, "let uvw = r[0].xyw;");
+    has(&t, "let dir = xe_cube_dir(uvw.xy * 2.0 - 3.0, uvw.z, 1.0);");
+    has(
+        &t,
+        "let v = xe_tfetch_sign_bias(textureSampleBias(tex3, samp3, dir, lod),",
+    );
+
+    // Vertex stage: explicit LOD.
+    let words = assemble(&[exec(0, 2, true)], &[tfetch(tf), alu(export(62, r(1)))]);
+    has(
+        &ok(&words, Vertex),
+        "textureSampleLevel(tex3, samp3, dir, lod)",
+    );
+
+    // Register gradients.
+    tf.use_register_gradients = true;
+    let words = assemble(&[exec(0, 2, true)], &[tfetch(tf), alu(export(0, r(1)))]);
+    has(
+        &ok(&words, Pixel),
+        "textureSampleGrad(tex3, samp3, dir, xe_cube_dir(2.0 * tf_grad_h.xy, uvw.z, 0.0) * exp2(lod), xe_cube_dir(2.0 * tf_grad_v.xy, uvw.z, 0.0) * exp2(lod))",
+    );
+
+    // A 2D fetch leaves the cube helper out.
+    let words = assemble(
+        &[exec(0, 2, true)],
+        &[
+            tfetch(TextureFetch::fetch_2d(1, 0, 3)),
+            alu(export(0, r(1))),
+        ],
+    );
+    let t = ok(&words, Pixel);
+    assert_eq!(t.info.textures_cube, 0);
+    assert!(!t.wgsl.contains("xe_cube_dir"), "{}", t.wgsl);
+}
+
 /// A texture instruction of `op` reading `src` with `swizzle`, writing
 /// `dest` (for the ones with a result).
 fn tex_op(op: TextureOp, dest: u32, src: u32, swizzle: u32) -> TextureFetch {
@@ -1053,12 +1105,10 @@ fn unsupported_features_are_errors() {
         Pixel,
     );
     assert!(m.contains("memory export"), "{m}");
-    // 1D and cube fetches and the texture ops still unsupported.
-    for dim in [TextureDim::D1, TextureDim::Cube] {
-        let mut tf = TextureFetch::fetch_2d(0, 0, 0);
-        tf.dim = dim;
-        unsupported(assemble(&[exec(0, 1, true)], &[tfetch(tf)]), Pixel);
-    }
+    // 1D fetches and the texture ops still unsupported.
+    let mut tf = TextureFetch::fetch_2d(0, 0, 0);
+    tf.dim = TextureDim::D1;
+    unsupported(assemble(&[exec(0, 1, true)], &[tfetch(tf)]), Pixel);
     // One slot fetched as 2D and as 3D or stacked would need two textures
     // at one binding.
     let mut volume = TextureFetch::fetch_2d(1, 0, 0);
@@ -1067,6 +1117,17 @@ fn unsupported_features_are_errors() {
         assemble(
             &[exec(0, 2, true)],
             &[tfetch(TextureFetch::fetch_2d(0, 0, 0)), tfetch(volume)],
+        ),
+        Pixel,
+    );
+    assert!(m.contains("slot 0"), "{m}");
+    // So would one fetched as 2D and as a cube.
+    let mut cube = TextureFetch::fetch_2d(1, 0, 0);
+    cube.dim = TextureDim::Cube;
+    let m = unsupported(
+        assemble(
+            &[exec(0, 2, true)],
+            &[tfetch(TextureFetch::fetch_2d(0, 0, 0)), tfetch(cube)],
         ),
         Pixel,
     );

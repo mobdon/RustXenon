@@ -60,7 +60,10 @@
 //!   as `texture_2d_array<f32>` (a stacked texture's slices) and also
 //!   `@binding(TEXTURE_3D_BINDING + n)` as `texture_3d<f32>`
 //!   ([`TEXTURE_3D_BINDING`]); the fetch constant's dimension picks which
-//!   one is sampled. 1D and cube fetches fail with [`Error::Unsupported`].
+//!   one is sampled. A slot fetched as a cube ([`ShaderInfo::textures_cube`])
+//!   binds `@binding(2n)` as `texture_cube<f32>`, the six faces in the
+//!   guest's order (+X, -X, +Y, -Y, +Z, -Z). 1D fetches fail with
+//!   [`Error::Unsupported`].
 //!   The drawer applies the
 //!   fetch constant's swizzle and converts signed components (sign 1) when
 //!   it uploads the texture, so the host filters signed values; the texture

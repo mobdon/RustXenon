@@ -377,11 +377,11 @@ tests run end to end on lavapipe (Mesa's software Vulkan) and check exact
 pixels.
 
 Not covered yet: texture mips of stacked and 3D textures, the packed mip
-tail, cube faces other than the first in the drawer,
+tail, mips of cube textures and the offsets and unnormalized coordinates of cube fetches,
 the fetch constant's border colour, signed block-compressed texels
 (converted from the unsigned palette decode, not interpolated as signed),
 and the
-border and mirror-once clamp modes; texture fetch filter overrides, 1D/cube
+border and mirror-once clamp modes; texture fetch filter overrides, 1D
 fetches, the volume filters of 3D fetches, the getCompTexLOD, getWeights and getBCF texture instructions;
 memory
 export (the oDepth export is clamped to [0, 1] but not rounded to 20e4 for

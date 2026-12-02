@@ -91,6 +91,10 @@ pub struct ShaderInfo {
     /// `texture_3d`; the fetch constant's dimension picks the one sampled,
     /// so the drawer binds zeros as the other.
     pub textures_3d_or_stacked: u32,
+    /// Bit n: slot n is fetched as a cube (a subset of
+    /// [`Self::textures_used`], none of [`Self::textures_3d_or_stacked`]).
+    /// Binding 2n is then a `texture_cube` of the six faces.
+    pub textures_cube: u32,
     /// Entry n: the mag, min, mip and aniso filter fields of slot n's
     /// fetches when they override the fetch constant's (3, 3, 3 and 7 keep
     /// its value); `None` when they all keep it. The drawer's sampler
@@ -997,6 +1001,33 @@ fn xe_stacked_layers(z: f32, depth: f32, linear: bool) -> vec3<f32> {
     let t = z * depth - 0.5;
     let l = floor(t);
     return vec3<f32>(clamp(l, 0.0, last), clamp(l + 1.0, 0.0, last), t - l);
+}
+";
+
+/// A texture fetch's sampling call (`Gen::tfetch`'s `sample`):
+/// texture, coordinates, horizontal and vertical register gradients, and
+/// the size texel coordinates divide by.
+type Sample<'a> = dyn Fn(&str, &str, (&str, &str), &str) -> String + 'a;
+
+/// The direction a cube fetch samples: the cube instruction undone, as
+/// Xenia's spirv_shader_translator_fetch.cc does. Face 0..5 is +X, -X, +Y,
+/// -Y, +Z, -Z, the host cube's layer order too.
+const CUBE_TFETCH_PRELUDE: &str = "
+// The direction to face `face` (floored, clamped to 0..5) at the cube
+// instruction's sc and tc (-1..1 across the face), with major axis
+// magnitude `major`: 1 for a direction, 0 for the step of sc and tc steps.
+fn xe_cube_dir(st: vec2<f32>, face: f32, major: f32) -> vec3<f32> {
+    let f = u32(clamp(floor(face), 0.0, 5.0));
+    let neg = (f & 1u) != 0u;
+    let ma = select(major, -major, neg);
+    let axis = f >> 1u;
+    if (axis == 0u) {
+        return vec3<f32>(ma, -st.y, select(-st.x, st.x, neg));
+    }
+    if (axis == 1u) {
+        return vec3<f32>(st.x, ma, select(st.y, -st.y, neg));
+    }
+    return vec3<f32>(select(st.x, -st.x, neg), -st.y, ma);
 }
 ";
 
@@ -2071,18 +2102,16 @@ impl Gen {
             TextureOp::GetWeights => return self.texture_weights(t),
             _ => return Self::unsupported(format!("texture instruction {:?}", t.op)),
         }
-        let volume = match t.dim {
-            TextureDim::D2 => false,
-            TextureDim::D3OrStacked => true,
-            // shortcut: 1D and cube fetches fail, so their draws are skipped;
-            // translate them when a title needs them (a cube turns the cube
-            // instruction's face coordinates back into a direction, and the
-            // drawer uploads all six faces as a cube view).
-            _ => {
-                return Self::unsupported(format!(
-                    "{:?} texture fetch (only 2D, 3D and stacked are handled)",
-                    t.dim
-                ))
+        let (volume, cube) = match t.dim {
+            TextureDim::D2 => (false, false),
+            TextureDim::D3OrStacked => (true, false),
+            TextureDim::Cube => (false, true),
+            // shortcut: 1D fetches fail, so their draws are skipped;
+            // translate them when a title needs them.
+            TextureDim::D1 => {
+                return Self::unsupported(
+                    "1D texture fetch (only 2D, 3D, stacked and cube are handled)",
+                )
             }
         };
         // As Xenia: register gradients only count with computed LOD; they
@@ -2091,10 +2120,11 @@ impl Gen {
         let n = t.slot;
         let slot_bit = 1 << n;
         if self.info.textures_used & slot_bit != 0
-            && (self.info.textures_3d_or_stacked & slot_bit != 0) != volume
+            && ((self.info.textures_3d_or_stacked & slot_bit != 0) != volume
+                || (self.info.textures_cube & slot_bit != 0) != cube)
         {
             return Self::unsupported(format!(
-                "texture slot {n} fetched both as 2D and as 3D or stacked"
+                "texture slot {n} fetched as more than one of 2D, 3D or stacked, and cube"
             ));
         }
         // shortcut: the volume filters reach only the blend between a stacked
@@ -2113,6 +2143,9 @@ impl Gen {
         if volume {
             self.info.textures_3d_or_stacked |= slot_bit;
         }
+        if cube {
+            self.info.textures_cube |= slot_bit;
+        }
         if let Some(v) = t.predicate {
             self.line(&format!("if (p0 == {v}) {{"));
         } else {
@@ -2120,6 +2153,8 @@ impl Gen {
         }
         if volume {
             self.volume_coord(t);
+        } else if cube {
+            self.cube_coord(t);
         } else {
             self.plane_coord(t);
         }
@@ -2143,10 +2178,9 @@ impl Gen {
             self.info.texture_lod_bias |= slot_bit;
         }
         let pixel = self.stage == ShaderStage::Pixel;
-        // The sampling call of `tex` at `coords`; register gradients take
-        // the components `grad` and, with coordinates in texels, are divided
-        // by `size`.
-        let sample = |tex: &str, coords: &str, grad: &str, size: &str| {
+        // The sampling call of `tex` at `coords`; register gradients are
+        // `grad` and, with coordinates in texels, are divided by `size`.
+        let sample = |tex: &str, coords: &str, (h, v): (&str, &str), size: &str| {
             if grad_lod {
                 // Register gradients scaled by 2^lod (Xenia's gradient form
                 // of the bias), normalized when the coordinates are in texels.
@@ -2156,7 +2190,7 @@ impl Gen {
                     String::new()
                 };
                 format!(
-                    "textureSampleGrad({tex}, samp{n}, {coords}, tf_grad_h{grad} * exp2(lod){norm}, tf_grad_v{grad} * exp2(lod){norm})"
+                    "textureSampleGrad({tex}, samp{n}, {coords}, {h} * exp2(lod){norm}, {v} * exp2(lod){norm})"
                 )
             } else if t.use_computed_lod && pixel {
                 format!("textureSampleBias({tex}, samp{n}, {coords}, lod)")
@@ -2169,8 +2203,19 @@ impl Gen {
         let sampled = if volume {
             self.volume_sample(t, &sample);
             "tv".to_string()
+        } else if cube {
+            // Register gradients in face coordinates (1..2 across a face)
+            // turned into steps of the direction, as `dir` is made.
+            let h = "xe_cube_dir(2.0 * tf_grad_h.xy, uvw.z, 0.0)";
+            let v = "xe_cube_dir(2.0 * tf_grad_v.xy, uvw.z, 0.0)";
+            sample(&format!("tex{n}"), "dir", (h, v), "")
         } else {
-            sample(&format!("tex{n}"), "uv", ".xy", "size")
+            sample(
+                &format!("tex{n}"),
+                "uv",
+                ("tf_grad_h.xy", "tf_grad_v.xy"),
+                "size",
+            )
         };
         self.line(&format!(
             "let v = xe_tfetch_sign_bias({sampled}, {}, {});",
@@ -2251,14 +2296,22 @@ impl Gen {
         self.line(&format!("let uvw = {coord};"));
     }
 
+    /// Writes `uvw`, a cube fetch's face coordinates (s and t, 1..2 across
+    /// the face, as the cube instruction's results scaled by the major axis
+    /// and offset by 1.5 give them) and face index, and `dir`, the direction
+    /// `texture_cube` samples ([`CUBE_TFETCH_PRELUDE`]).
+    // shortcut: unnormalized coordinates and offsets of a cube fetch are
+    // ignored, as no title is known to use them; Xenia scales them by the
+    // face size.
+    fn cube_coord(&mut self, t: &TextureFetch) {
+        self.line(&format!("let uvw = {};", Self::fetch_coord(t, 3)));
+        self.line("let dir = xe_cube_dir(uvw.xy * 2.0 - 3.0, uvw.z, 1.0);");
+    }
+
     /// Writes `tv`, the texels a 3D-or-stacked fetch samples with `sample`
     /// (see [`Self::tfetch`]): from `tex3d<n>` when the fetch constant is
     /// 3D, else from the slices of `tex<n>` that `xe_stacked_layers` picks.
-    fn volume_sample(
-        &mut self,
-        t: &TextureFetch,
-        sample: &dyn Fn(&str, &str, &str, &str) -> String,
-    ) {
+    fn volume_sample(&mut self, t: &TextureFetch, sample: &Sample) {
         let n = t.slot;
         // shortcut: the slices blend by the magnification volume filter,
         // also when minifying (WGSL cannot query the LOD that picks one);
@@ -2282,7 +2335,12 @@ impl Gen {
             "false" => format!("let uvw_3d = vec3<f32>(uvw.xy, {centre});"),
             l => format!("let uvw_3d = vec3<f32>(uvw.xy, select({centre}, uvw.z, {l}));"),
         });
-        let solid = sample(&format!("tex3d{n}"), "uvw_3d", "", "size");
+        let solid = sample(
+            &format!("tex3d{n}"),
+            "uvw_3d",
+            ("tf_grad_h", "tf_grad_v"),
+            "size",
+        );
         self.line(&format!("tv = {solid};"));
         self.line("} else {");
         self.line(&format!(
@@ -2290,7 +2348,8 @@ impl Gen {
         ));
         let slice = |layer: char| {
             let coords = format!("uvw.xy, i32(layers.{layer})");
-            sample(&format!("tex{n}"), &coords, ".xy", "size.xy")
+            let grad = ("tf_grad_h.xy", "tf_grad_v.xy");
+            sample(&format!("tex{n}"), &coords, grad, "size.xy")
         };
         // A point volume filter in the instruction reads one slice: the
         // second sample would only be mixed in at weight 0.
@@ -2397,11 +2456,16 @@ fn cnst(i: i32) -> vec4<f32> {
         if self.info.textures_3d_or_stacked != 0 || self.volume_prelude {
             s.push_str(VOLUME_TFETCH_PRELUDE);
         }
+        if self.info.textures_cube != 0 {
+            s.push_str(CUBE_TFETCH_PRELUDE);
+        }
         for n in 0..32 {
             if self.info.textures_used & (1 << n) != 0 {
                 let volume = self.info.textures_3d_or_stacked & (1 << n) != 0;
                 let kind = if volume {
                     "texture_2d_array"
+                } else if self.info.textures_cube & (1 << n) != 0 {
+                    "texture_cube"
                 } else {
                     "texture_2d"
                 };

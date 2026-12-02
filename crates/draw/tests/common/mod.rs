@@ -438,6 +438,37 @@ pub fn ps_volume(slot: u32) -> Vec<u32> {
     )
 }
 
+/// Pixel shader: oC0 = a cube fetch of texture slot `slot` at (s, t, face)
+/// = interpolator 0's x, y and z ([`vs_uvw`]).
+pub fn ps_cube(slot: u32) -> Vec<u32> {
+    let mut tf = TextureFetch::fetch_2d(1, 0, slot);
+    tf.dim = TextureDim::Cube;
+    tf.src_swizzle = 0b10_01_00;
+    assemble(
+        &[exec(0, 2, true)],
+        &[Instr::Fetch(FetchInstr::Texture(tf)), export(0, r(1))],
+    )
+}
+
+/// `vs_uv` with three texture coordinates: vertices are six floats,
+/// (x, y, z) then (u, v, w) to interpolator 0.
+pub fn vs_uvw() -> Vec<u32> {
+    let mut pos = VertexFetch::full(1, 0, 0, VertexFormat::F32_32_32_FLOAT, 6, 0);
+    pos.dest_swizzle = fetch_dest_swz("xyz1");
+    let mut uvw = VertexFetch::full(2, 0, 0, VertexFormat::F32_32_32_FLOAT, 6, 3);
+    uvw.mini = true;
+    uvw.dest_swizzle = fetch_dest_swz("xyz1");
+    assemble(
+        &[exec(0, 4, true)],
+        &[
+            Instr::Fetch(FetchInstr::Vertex(pos)),
+            Instr::Fetch(FetchInstr::Vertex(uvw)),
+            export(62, r(1)),
+            export(0, r(2)),
+        ],
+    )
+}
+
 /// `vs_uv` that also fetches texture slot `slot` as 2D at its texture
 /// coordinates, into a temporary nothing exports.
 pub fn vs_uv_fetching(slot: u32) -> Vec<u32> {

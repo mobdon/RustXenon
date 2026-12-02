@@ -34,7 +34,7 @@ pub(crate) struct MemExport {
     /// Entries `log` holds.
     capacity: u32,
     /// By vertex program hash and texture mask ([`key_bits`]).
-    pipelines: HashMap<(u64, u64), wgpu::ComputePipeline>,
+    pipelines: HashMap<(u64, u128), wgpu::ComputePipeline>,
 }
 
 impl MemExport {
@@ -179,7 +179,7 @@ impl Drawer {
         let mut textures = Vec::new();
         for n in (0..32).filter(|n| tex_mask & (1 << n) != 0) {
             let filters = vs_t.info.texture_filters[n as usize];
-            textures.push(self.texture(n, filters, volume_slot(tex_mask, n), mem, report)?);
+            textures.push(self.texture(n, filters, slot_kind(tex_mask, n), mem, report)?);
         }
         let g1 = self.texture_group(tex_mask, textures, &g1_layout);
         let (g0, offsets, _) = self.group0_of(&parts.slices)?;
@@ -265,7 +265,7 @@ impl Drawer {
     fn export_pipeline(
         &mut self,
         vs: &Program,
-        tex_mask: u64,
+        tex_mask: u128,
         g1_layout: &wgpu::BindGroupLayout,
     ) -> Result<wgpu::ComputePipeline, Skip> {
         let device = self.device.clone();
