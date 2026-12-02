@@ -178,6 +178,7 @@ pub mod formats;
 pub mod frame;
 pub mod indices;
 mod manifest;
+mod memexport;
 pub mod resolve;
 mod spans;
 pub mod state;
@@ -543,6 +544,9 @@ pub struct Report {
     pub draws: u32,
     /// Resolves performed (copy, clear or both).
     pub resolves: u32,
+    /// Draws whose vertex shader's memory exports were run and written to
+    /// guest memory.
+    pub memory_exports: u32,
     /// Why draws or resolves were skipped, each reason once.
     pub unsupported: Vec<String>,
     /// Things done approximately or ignored, each once.
@@ -1934,6 +1938,14 @@ fn key_bits(vs: &ShaderInfo, ps: &ShaderInfo) -> (u16, u128) {
     )
 }
 
+/// Whether `topology` is a strip (its indices may hold restart marks).
+fn is_strip(topology: wgpu::PrimitiveTopology) -> bool {
+    matches!(
+        topology,
+        wgpu::PrimitiveTopology::TriangleStrip | wgpu::PrimitiveTopology::LineStrip
+    )
+}
+
 /// How texture mask `mask` ([`key_bits`]) has slot `n` fetched.
 fn slot_kind(mask: u128, n: u32) -> Slot {
     if mask >> (CUBE_SLOTS_SHIFT + n) & 1 != 0 {
@@ -2120,10 +2132,7 @@ fn draw_pipeline(
     cache: Option<&wgpu::PipelineCache>,
 ) -> Result<wgpu::RenderPipeline, String> {
     let topology = k.topology;
-    let strip = matches!(
-        topology,
-        wgpu::PrimitiveTopology::TriangleStrip | wgpu::PrimitiveTopology::LineStrip
-    );
+    let strip = is_strip(topology);
     // Only a pixel shader with parameter generation declares xe_scale; at
     // scale 1 its default holds.
     let scale = [("xe_scale", f64::from(scale))];
@@ -2473,6 +2482,9 @@ pub struct Drawer {
     /// Group 0 over the whole arena in [`Group0::Record`], made once an
     /// arena.
     record_group: Option<wgpu::BindGroup>,
+    /// The memory export log and pipelines, made at the first exporting
+    /// draw.
+    memexport: Option<memexport::MemExport>,
     /// The clear bind group over `arena`, its value at a dynamic offset.
     /// Dropped when the arena is replaced.
     clear_group: Option<wgpu::BindGroup>,
@@ -3111,6 +3123,19 @@ fn offset_range(min_max: Option<(u32, u32)>, offset: u32) -> Option<(u32, u32)> 
 type IndexKey = (u32, u32, u8, u8, u32, Option<u32>, u8, bool);
 
 /// A draw's host indices, as staged, with their count and [`min_max`].
+/// A draw's parts as staged ([`Drawer::stage_parts`]).
+struct StagedParts {
+    /// The arena slices of group 0's bindings, in binding order.
+    slices: [(u64, u64); 6],
+    record_slice: (u64, u64),
+    index_slice: (u64, u64),
+    /// The guest ranges read into the window (none when one staged before
+    /// was bound again).
+    read: Vec<(u64, u64)>,
+    /// Submit time spent while staging (a full arena submits the batch).
+    flushed: Duration,
+}
+
 struct HostIndices {
     bytes: Vec<u8>,
     len: u32,
@@ -4033,7 +4058,10 @@ impl Drawer {
             ty,
             count: None,
         };
-        let vf = wgpu::ShaderStages::VERTEX_FRAGMENT;
+        // Compute too: memory export runs a vertex program as a compute
+        // shader with the draw's group 0.
+        let vf = wgpu::ShaderStages::VERTEX_FRAGMENT | wgpu::ShaderStages::COMPUTE;
+        let vc = wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::COMPUTE;
         // Arena slices are bound at dynamic offsets, so draws whose slices
         // have the same sizes share one bind group.
         let dynamic = |ty| wgpu::BindingType::Buffer {
@@ -4060,12 +4088,8 @@ impl Drawer {
             entry(0, vf, dyn_storage),
             entry(1, vf, dyn_uniform),
             entry(2, wgpu::ShaderStages::VERTEX, dyn_uniform),
-            entry(3, wgpu::ShaderStages::VERTEX, dyn_storage),
-            entry(
-                xenon_shader::VERTEX_FLOAT_CONSTS_BINDING,
-                wgpu::ShaderStages::VERTEX,
-                dyn_uniform,
-            ),
+            entry(3, vc, dyn_storage),
+            entry(xenon_shader::VERTEX_FLOAT_CONSTS_BINDING, vc, dyn_uniform),
             entry(
                 xenon_shader::PIXEL_FLOAT_CONSTS_BINDING,
                 wgpu::ShaderStages::FRAGMENT,
@@ -4235,6 +4259,7 @@ impl Drawer {
             arena_groups: HashMap::default(),
             group0_mode,
             record_group: None,
+            memexport: None,
             clear_group: None,
             target_views: HashMap::default(),
             staged: Vec::new(),
@@ -7553,7 +7578,8 @@ impl Drawer {
             .entry(mask)
             .or_insert_with(|| {
                 use wgpu::TextureViewDimension as V;
-                let vis = wgpu::ShaderStages::VERTEX_FRAGMENT;
+                // Compute too, for memory export (see `vf` at group 0).
+                let vis = wgpu::ShaderStages::VERTEX_FRAGMENT | wgpu::ShaderStages::COMPUTE;
                 let texture = |binding, view_dimension| wgpu::BindGroupLayoutEntry {
                     binding,
                     visibility: vis,
@@ -8864,386 +8890,29 @@ impl Drawer {
         })
     }
 
-    /// Draws `d`; Ok(false) when the state makes it draw nothing.
-    fn draw(&mut self, d: &Draw, mem: &mut Tracked, report: &mut Report) -> Result<bool, Skip> {
-        let mut t = Tick::now();
-        let color_on = match self.regs.get(regs::RB_MODECONTROL) & 7 {
-            4 => true,
-            5 => false,
-            0 => return Ok(false),
-            m => return unsupported(format!("draw with edram_mode {m}")),
-        };
-        // Xenia does not rasterize with surface pitch 0
-        // (IsRasterizationPotentiallyDone in draw_util.cc); Direct3D leaves
-        // RB_SURFACE_INFO at 0 until its first render target setup.
-        if self.regs.get(regs::RB_SURFACE_INFO) & 0x3FFF == 0 {
-            report.warn("draws with surface pitch 0 skipped (no rasterization, as Xenia)");
-            return Ok(false);
-        }
-        if self.regs.get(regs::VGT_OUTPUT_PATH_CNTL) & 3 != 0 {
-            return unsupported("tessellated draws");
-        }
-        let (topology, expand) = indices::topology(d.primitive).map_err(Skip::Unsupported)?;
-        let (Some(vs), Some(ps)) = (self.vs.clone(), self.ps.clone()) else {
-            return unsupported("draw without both shaders loaded");
-        };
-        let rect_list = expand == indices::Expand::Rects;
-        // Rectangle lists are not polygonal for Xenia (IsPrimitivePolygonal):
-        // no face culling.
-        let polygonal = !rect_list
-            && matches!(
-                topology,
-                wgpu::PrimitiveTopology::TriangleList | wgpu::PrimitiveTopology::TriangleStrip
-            );
-        let param_gen = self.param_gen(topology, polygonal);
-        let (vs_t, ps_t) = (
-            self.translate(&vs, ShaderStage::Vertex, None)?,
-            self.translate(&ps, ShaderStage::Pixel, param_gen)?,
-        );
-        let (Some(vs_t), Some(ps_t)) = (vs_t, ps_t) else {
-            self.timings.draws_waiting += 1;
-            return Ok(false);
-        };
-        // The shortcuts of `indices::topology` and the vertex translator,
-        // named when a title takes them, so a wrong picture says why.
-        if topology == wgpu::PrimitiveTopology::PointList {
-            report.warn("point lists drawn as 1-pixel points (PA_SU_POINT_SIZE ignored)");
-        }
-        if vs_t.info.point_size_export_ignored {
-            report.warn("vertex shader point size / edge flag / kill-vertex export dropped");
-        }
-        if !vs_t.info.writes_position {
-            report.warn("vertex shader without a position export: its draws stay at position 0 and show nothing");
-        }
-        let surface = self.regs.get(regs::RB_SURFACE_INFO);
-        // shortcut: MSAA targets are drawn with one sample per pixel (the
-        // resolve then copies that sample); add samples if edges matter.
-        if (surface >> 16) & 3 != 0 {
-            report.warn("MSAA surfaces drawn and resolved single-sampled");
-        }
-        // Render target i is drawn when the pixel shader writes oC<i> and
-        // RB_COLOR_MASK enables any of its channels (Xenia
-        // GetNormalizedColorMask).
-        let color_mask = self.regs.get(regs::RB_COLOR_MASK);
-        let mut color: [Option<RenderTargetKey>; 4] = [None; 4];
-        for rt in 0..4 {
-            let written = ps_t.info.colour_targets_written & (1 << rt) != 0;
-            if !color_on || !written || state::write_mask(color_mask, rt as u32).is_empty() {
-                continue;
-            }
-            let key = RenderTargetKey::color(&self.regs, rt).map_err(Skip::Unsupported)?;
-            if color
-                .iter()
-                .flatten()
-                .any(|k| k.base_tiles == key.base_tiles)
-            {
-                report.warn("two render targets of one draw at the same EDRAM base; the later one is not drawn");
-                continue;
-            }
-            color[rt] = Some(key);
-        }
-        let depth_control = self.regs.get(regs::RB_DEPTHCONTROL);
-        let depth = state::depth(depth_control);
-        let depth_key = depth.used().then(|| RenderTargetKey::depth(&self.regs));
-        if color.iter().all(Option::is_none) && depth_key.is_none() {
-            return Ok(false);
-        }
-        let cull = match state::cull(self.regs.get(regs::PA_SU_SC_MODE_CNTL)) {
-            Some(c) if polygonal => c,
-            Some(c) => (c.0, None),
-            None if polygonal => return Ok(false),
-            None => (wgpu::FrontFace::Ccw, None),
-        };
-        let mut stencil = state::stencil(
-            depth_control,
-            self.regs.get(regs::RB_STENCILREFMASK),
-            self.regs.get(regs::RB_STENCILREFMASK_BF),
-            polygonal,
-            cull.1 == Some(wgpu::Face::Front),
-        );
-        let depth_format = depth_key.map(|k| self.host_format(k.format));
-        if stencil.is_some() && !depth_format.is_some_and(|f| f.has_stencil_aspect()) {
-            // shortcut: no host float depth format with stencil; needs
-            // DEPTH32FLOAT_STENCIL8 or a separate stencil emulation.
-            report.warn("stencil test on a 20e4 depth target without host stencil ignored");
-            stencil = None;
-        }
-        let mut blends = [None; 4];
-        for rt in (0..4).filter(|&rt| color[rt].is_some()) {
-            blends[rt] = state::blend(self.regs.get(regs::RB_BLENDCONTROL_RT[rt]))
-                .map_err(Skip::Unsupported)?;
-            // shortcut: wgpu blends R32Float only with FLOAT32_BLENDABLE;
-            // request it if a game blends into a 32-bit float target.
-            if blends[rt].is_some()
-                && matches!(
-                    color[rt].map(|k| k.format),
-                    Some(TargetFormat::Float32 | TargetFormat::Rg32Float)
-                )
-            {
-                report.warn("blending into a 32-bit float render target drawn without blending");
-                blends[rt] = None;
-            }
-            // shortcut: no blending into snorm16 where the host cannot (e.g.
-            // lavapipe); emulate it in the shader if a game relies on it.
-            if blends[rt].is_some()
-                && !self.snorm16_blend
-                && color[rt].is_some_and(|k| k.format.is_snorm16())
-            {
-                report.warn("blending into a 16-bit snorm render target drawn without blending");
-                blends[rt] = None;
-            }
-            // shortcut: other blends whose factors read a texel (alpha
-            // blending, SrcAlpha / OneMinusSrcAlpha, as a captured shadow
-            // and blur chain draws) run on the value / 32 and take the
-            // factor 32 times too small; emulate the blend in the shader
-            // (Xenia's ROV path) if a game depends on it.
-            if color[rt].is_some_and(|k| {
-                k.format.is_snorm16()
-                    && formats::fixed16_output_scale(k.format, blends[rt]).is_none()
-            }) {
-                report.warn("16-bit fixed-point blend of texel factors drawn on values / 32");
-            }
-        }
-        let outputs: [Option<(u32, u32, i8, u32)>; 4] = std::array::from_fn(|rt| {
-            let k = color[rt]?;
-            // RB_COLOR_INFO bits 20..25: signed colour exponent bias.
-            let bias = ((self.regs.get(regs::RB_COLOR_INFO_RT[rt]) << 6) as i32 >> 26) as i8;
-            let clamp = formats::output_clamp(k.format, blends[rt]);
-            if bias == 0 && clamp.is_none() {
-                return None;
-            }
-            let (rgb, a, scale) = clamp.unwrap_or((f32::INFINITY, f32::INFINITY, 1.0));
-            Some((rgb.to_bits(), a.to_bits(), bias, scale.to_bits()))
-        });
-        let ps_variant = if outputs.iter().any(Option::is_some) {
-            Variant::Output(outputs)
-        } else {
-            Variant::Plain
-        };
-        let vs_variant = if rect_list {
-            Variant::RectList
-        } else {
-            Variant::Plain
-        };
-        // One blend constant for the pass: from the first blended target.
-        let blend_rt = (0..4).find(|&rt| blends[rt].is_some()).unwrap_or(0);
-        let (blend_rgba, exact) = state::blend_constant(
-            self.regs.get(regs::RB_BLENDCONTROL_RT[blend_rt]),
-            [
-                regs::RB_BLEND_RED,
-                regs::RB_BLEND_GREEN,
-                regs::RB_BLEND_BLUE,
-                regs::RB_BLEND_ALPHA,
-            ]
-            .map(|r| f32::from_bits(self.regs.get(r))),
-        );
-        if blends[blend_rt].is_some() && !exact {
-            report.warn("blend uses the constant colour and its alpha in the colour channel; drawn with the colour");
-        }
-
-        let sample = self.part_draws.is_multiple_of(PART_SAMPLE);
-        let stamp = || sample.then(Tick::now);
-        let slow0 = sample.then(|| self.slow_work());
-        let t_state = stamp();
-        let strip = matches!(
-            topology,
-            wgpu::PrimitiveTopology::TriangleStrip | wgpu::PrimitiveTopology::LineStrip
-        );
-        let reset_on = self.regs.get(regs::PA_SU_SC_MODE_CNTL) & (1 << 21) != 0;
-        let key = match d.source {
-            xenon_gpu::IndexSource::Dma {
-                address,
-                buffer_indices,
-                format,
-                endian,
-            } => Some((
-                address,
-                buffer_indices,
-                format as u8,
-                endian as u8,
-                d.index_count,
-                reset_on.then(|| self.regs.get(regs::VGT_MULTI_PRIM_IB_RESET_INDX)),
-                expand as u8,
-                strip,
-            )),
-            _ => None,
-        };
-        let memo = key
-            .and_then(|k| self.index_memo.get(&k))
-            .map(|e| e.2.clone());
-        let idx = match memo {
-            Some(idx) => idx,
-            None => {
-                let mut guest = (0, 0);
-                if let xenon_gpu::IndexSource::Dma {
-                    address, format, ..
-                } = &d.source
-                {
-                    let a = u64::from(*address & PHYSICAL_MASK);
-                    let len = u64::from(d.index_count) * format.bytes() as u64;
-                    self.sync(mem, a, a + len)?;
-                    guest = (a, a + len);
-                }
-                let mut idx = indices::guest_indices(&*mem, &d.source, d.index_count)
-                    .map_err(Skip::Unsupported)?;
-                if reset_on
-                    && matches!(d.source, xenon_gpu::IndexSource::Dma { .. })
-                    && indices::mark_resets(
-                        &mut idx,
-                        self.regs.get(regs::VGT_MULTI_PRIM_IB_RESET_INDX),
-                    )
-                    && !strip
-                {
-                    return unsupported("primitive reset outside strips");
-                }
-                let idx = indices::expand(idx, expand);
-                let host = Arc::new(HostIndices {
-                    bytes: to_bytes(&idx),
-                    len: idx.len() as u32,
-                    min_max: min_max(&idx),
-                    staged: Default::default(),
-                });
-                if let Some(k) = key {
-                    // Entries dropped by forget_guest still count until
-                    // this clears them all.
-                    self.index_memo_bytes += host.bytes.len();
-                    if self.index_memo.len() >= INDEX_MEMO_CAP
-                        || self.index_memo_bytes > INDEX_MEMO_BYTES
-                    {
-                        self.index_memo.clear();
-                        self.index_memo_bytes = host.bytes.len();
-                        self.index_memo_span = (u64::MAX, 0);
-                    }
-                    self.index_memo.insert(k, (guest.0, guest.1, host.clone()));
-                    // Indices in the packet (no guest range) meet no write.
-                    if guest.0 < guest.1 {
-                        let span = &mut self.index_memo_span;
-                        *span = (span.0.min(guest.0), span.1.max(guest.1));
-                    }
-                }
-                host
-            }
-        };
-        if idx.len == 0 {
-            return Ok(false);
-        }
-
-        // Every target of a draw has the surface pitch and the same height.
-        let t_indices = stamp();
-        let (w, h) = (surface & 0x3FFF, self.target_rows());
-        let (sx, sy, sw, sh) = state::scissor(&self.regs, w, h);
-        let rows = sy + sh;
-        let msaa = (surface >> 16) & 3;
-        // The open pass draws to these targets and they were written last:
-        // `target` would transfer and make nothing, and the pass needs no
-        // textures, so the lookups and handle copies are skipped (most draws
-        // follow one to the same targets).
-        let pass_key = (color, depth_key);
-        let open = self.open_render_key();
-        // Or the open pass holds them and more (see `covers`): the draw is
-        // recorded there once its widened pipeline is made, and until then
-        // gets its textures below and a pass of its own.
-        let current = open
-            .is_some_and(|o| o == pass_key || (self.superset_passes && covers(&o, &pass_key)))
-            && (color.iter().flatten().chain(&depth_key))
-                .all(|k| self.written.get(k).is_some_and(|w| w.stamp == self.clock));
-        let mut color_tex: [Option<wgpu::Texture>; 4] = Default::default();
-        let mut depth_tex = None;
-        if !current {
-            (color_tex, depth_tex) = self.targets_of(pass_key, rows, msaa, report)?;
-        }
-        if sw == 0 || sh == 0 {
-            return Ok(false);
-        }
-
-        let t_targets = stamp();
-        let vf_mask = vs_t.info.vertex_fetch_consts | ps_t.info.vertex_fetch_consts;
-        let (extra, tex_mask) = key_bits(&vs_t.info, &ps_t.info);
-        // Each slot has one sampler: the vertex stage's filters, else the
-        // pixel stage's.
-        let (vs_i, ps_i) = (&vs_t.info, &ps_t.info);
-        let filters =
-            |n: u32| vs_i.texture_filters[n as usize].or(ps_i.texture_filters[n as usize]);
-        let both = vs_i.textures_used & ps_i.textures_used;
-        if both & (vs_i.textures_3d_or_stacked ^ ps_i.textures_3d_or_stacked) != 0
-            || both & (vs_i.textures_cube ^ ps_i.textures_cube) != 0
-        {
-            return unsupported(
-                "texture slot fetched as 2D by one stage, 3D or stacked by the other, or as a cube by one",
-            );
-        }
-        let differ = (0..32)
-            .any(|n| both & (1 << n) != 0 && vs_i.texture_filters[n] != ps_i.texture_filters[n]);
-        if differ || (vs_i.texture_filter_conflicts | ps_i.texture_filter_conflicts) != 0 {
-            report.warn("texture fetches of one slot with different filters drawn with one");
-        }
-        let ps_extra = u16::from(ps_t.info.writes_depth && depth_format.is_none())
-            | alpha_extra(
-                self.regs.get(regs::RB_COLORCONTROL),
-                ps_t.info.colour_targets_written & 1 != 0,
-                color_on,
-            );
-
-        let key_stencil = stencil
-            .as_ref()
-            .and_then(|s| pipeline_stencil(s.0.clone(), cull.1));
-        // The winding only matters to culling, two-sided stencil and the
-        // facing flag of polygon parameter generation.
-        let facing = cull.1.is_some()
-            || key_stencil.as_ref().is_some_and(|s| s.front != s.back)
-            || param_gen.is_some_and(|p| p.primitive == ParamGenPrimitive::Polygon);
-        let key = PipelineKey {
-            vs: vs.hash,
-            vs_extra: extra,
-            vs_variant,
-            ps: ps.hash,
-            ps_extra,
-            ps_variant,
-            ps_param_gen: param_gen,
-            topology,
-            color: std::array::from_fn(|rt| {
-                color[rt].map(|k| {
-                    let mask = state::write_mask(color_mask, rt as u32);
-                    (k.format.wgpu(), pipeline_blend(blends[rt], mask), mask)
-                })
-            }),
-            depth: depth_format.map(|f| (f, depth.write, depth.compare, key_stencil)),
-            cull: (if facing { cull.0 } else { wgpu::FrontFace::Ccw }, cull.1),
-            textures: tex_mask,
-        };
-        self.pipeline_uses += 1;
-        // The key names the modules and the texture layout: a cached
-        // pipeline needs neither looked up.
-        let (pipeline, g1_layout) = match self.own_pipeline(&key) {
-            Cached::Made(p, g1) => (p, g1),
-            Cached::Failed(e) => return unsupported(e),
-            Cached::Missing if self.async_pipelines => {
-                // Drawn from a later replay on, once a worker made it.
-                self.note_pipeline(&key, &vs, &ps);
-                self.queue_pipeline(key, vs_t, ps_t);
-                self.timings.draws_waiting += 1;
-                return Ok(false);
-            }
-            Cached::Missing => {
-                self.note_pipeline(&key, &vs, &ps);
-                self.make_pipeline(key.clone(), &vs_t, &ps_t)?
-            }
-        };
-        let wide = self.superset_pass(&key, pass_key, &vs_t, &ps_t)?;
-        let t0 = t;
-        self.timings.shaders += lap(&mut t);
-        let slow = slow0.is_some_and(|s| s != self.slow_work());
-        if !slow {
-            self.part_draws = self.part_draws.wrapping_add(1);
-        }
-        if let (false, Some(a), Some(b), Some(c)) = (slow, t_state, t_indices, t_targets) {
-            add_sampled(&mut self.timings.setup_parts, &[t0, a, b, c, t]);
-        }
-
+    /// Stages the parts of a draw in the arena, or finds them staged: the
+    /// guest window the stages' vertex fetches read (`vf_mask`), the
+    /// constants, each stage's float constants (none for the pixel stage
+    /// without `ps`, its translation and program hash), the indices and the
+    /// draw record. Returns the slices in group 0 binding order.
+    #[allow(clippy::too_many_arguments)]
+    fn stage_parts(
+        &mut self,
+        vs_t: &Translated,
+        ps: Option<(&Translated, u64)>,
+        vf_mask: u128,
+        idx: &HostIndices,
+        rect_list: bool,
+        (w, h): (u32, u32),
+        mem: &mut Tracked,
+        report: &mut Report,
+    ) -> Result<StagedParts, Skip> {
         let reach = &mut self.window_scratch.reach;
         reach.clear();
         reach.extend(&vs_t.info.vertex_fetch_reach);
-        reach.extend(&ps_t.info.vertex_fetch_reach);
+        if let Some((ps_t, _)) = ps {
+            reach.extend(&ps_t.info.vertex_fetch_reach);
+        }
         let indices = offset_range(idx.min_max, self.regs.get(regs::VGT_INDX_OFFSET));
         let (mut read, window_base, rebase, staged) =
             self.guest_window(vf_mask, indices, mem, report)?;
@@ -9273,12 +8942,13 @@ impl Drawer {
             .map(|&(_, _, s)| s);
         // Each stage's float constants: those it reads, staged again only
         // when one of the stage's registers was written since.
-        let float_masks = [&vs_t.info, &ps_t.info].map(|info| info.float_consts_bound());
+        let float_masks = [Some(&vs_t.info), ps.map(|(ps_t, _)| &ps_t.info)]
+            .map(|info| info.and_then(ShaderInfo::float_consts_bound));
         let float_keys = [0, 1].map(|i| float_masks[i].map(|m| (self.float_gens[i], m)));
         // The player's pixel shader constants for this shader: staged anew
         // and never kept, as the registers no longer say what was staged.
         let ps_set: Vec<(u32, [u32; 4])> = (self.ps_constants.iter())
-            .filter(|p| p.0 == ps.hash)
+            .filter(|p| ps.is_some_and(|(_, hash)| p.0 == hash))
             .map(|p| (p.1, p.2.map(f32::to_bits)))
             .collect();
         let mut kept_floats = [0, 1].map(|i| {
@@ -9470,7 +9140,489 @@ impl Drawer {
             float_slices[0],
             float_slices[1],
         ];
-        let flushed = self.timings.submit - submit;
+        Ok(StagedParts {
+            slices,
+            record_slice,
+            index_slice,
+            read,
+            flushed: self.timings.submit - submit,
+        })
+    }
+
+    /// Group 0 of a draw whose parts are at `slices` ([`StagedParts`]), its
+    /// dynamic offsets (all 0 in [`Group0::Record`]) and the arena.
+    fn group0_of(
+        &mut self,
+        slices: &[(u64, u64); 6],
+    ) -> Result<(wgpu::BindGroup, [u32; 6], wgpu::Buffer), Skip> {
+        let arena = self.arena.clone().expect("staged");
+        let mut offsets = [0u32; 6];
+        for (o, &(offset, _)) in offsets.iter_mut().zip(slices) {
+            *o = u32::try_from(offset)
+                .map_err(|_| Skip::Unsupported("draw data past 4 GiB of the arena".into()))?;
+        }
+        let g0 = if self.group0_mode == Group0::Record {
+            // One group for every draw: their records say where their parts
+            // are.
+            offsets = [0; 6];
+            let (device, group0) = (&self.device, &self.group0);
+            (self.record_group.get_or_insert_with(|| {
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("draw group 0 (record)"),
+                    layout: group0,
+                    entries: &[0, 1].map(|binding| wgpu::BindGroupEntry {
+                        binding,
+                        resource: arena.as_entire_binding(),
+                    }),
+                })
+            }))
+            .clone()
+        } else {
+            let mut sizes = slices.map(|s| s.1);
+            // The float constant bindings at a power of two of at least their
+            // size (the shader declares its count; the words past it go
+            // unread), so draws of different shaders share a bind group: exact
+            // sizes made thousands, past the cap that drops them all.
+            for i in [4, 5] {
+                let up = sizes[i].max(16).next_power_of_two();
+                if slices[i].0 + up <= arena.size() {
+                    sizes[i] = up;
+                }
+            }
+            // Window sizes vary without end over a long run; start over past a
+            // cap rather than keep every one.
+            if self.arena_groups.len() >= ARENA_GROUP_CAP {
+                self.arena_groups.clear();
+            }
+            let (device, group0) = (&self.device, &self.group0);
+            self.arena_groups
+                .entry(sizes)
+                .or_insert_with(|| {
+                    device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("draw group 0"),
+                        layout: group0,
+                        entries: &[0, 1, 2, 3, 4, 5].map(|i| wgpu::BindGroupEntry {
+                            binding: i,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &arena,
+                                offset: 0,
+                                size: wgpu::BufferSize::new(sizes[i as usize]),
+                            }),
+                        }),
+                    })
+                })
+                .clone()
+        };
+        Ok((g0, offsets, arena))
+    }
+
+    /// The host indices of draw `d` (expanded by `expand`; `strip`: restart
+    /// marks are allowed), from the memo when its guest indices were
+    /// looked up before and not written since.
+    fn host_indices(
+        &mut self,
+        d: &Draw,
+        expand: indices::Expand,
+        strip: bool,
+        mem: &mut Tracked,
+    ) -> Result<Arc<HostIndices>, Skip> {
+        let reset_on = self.regs.get(regs::PA_SU_SC_MODE_CNTL) & (1 << 21) != 0;
+        let key = match d.source {
+            xenon_gpu::IndexSource::Dma {
+                address,
+                buffer_indices,
+                format,
+                endian,
+            } => Some((
+                address,
+                buffer_indices,
+                format as u8,
+                endian as u8,
+                d.index_count,
+                reset_on.then(|| self.regs.get(regs::VGT_MULTI_PRIM_IB_RESET_INDX)),
+                expand as u8,
+                strip,
+            )),
+            _ => None,
+        };
+        let memo = key
+            .and_then(|k| self.index_memo.get(&k))
+            .map(|e| e.2.clone());
+        let idx = match memo {
+            Some(idx) => idx,
+            None => {
+                let mut guest = (0, 0);
+                if let xenon_gpu::IndexSource::Dma {
+                    address, format, ..
+                } = &d.source
+                {
+                    let a = u64::from(*address & PHYSICAL_MASK);
+                    let len = u64::from(d.index_count) * format.bytes() as u64;
+                    self.sync(mem, a, a + len)?;
+                    guest = (a, a + len);
+                }
+                let mut idx = indices::guest_indices(&*mem, &d.source, d.index_count)
+                    .map_err(Skip::Unsupported)?;
+                if reset_on
+                    && matches!(d.source, xenon_gpu::IndexSource::Dma { .. })
+                    && indices::mark_resets(
+                        &mut idx,
+                        self.regs.get(regs::VGT_MULTI_PRIM_IB_RESET_INDX),
+                    )
+                    && !strip
+                {
+                    return unsupported("primitive reset outside strips");
+                }
+                let idx = indices::expand(idx, expand);
+                let host = Arc::new(HostIndices {
+                    bytes: to_bytes(&idx),
+                    len: idx.len() as u32,
+                    min_max: min_max(&idx),
+                    staged: Default::default(),
+                });
+                if let Some(k) = key {
+                    // Entries dropped by forget_guest still count until
+                    // this clears them all.
+                    self.index_memo_bytes += host.bytes.len();
+                    if self.index_memo.len() >= INDEX_MEMO_CAP
+                        || self.index_memo_bytes > INDEX_MEMO_BYTES
+                    {
+                        self.index_memo.clear();
+                        self.index_memo_bytes = host.bytes.len();
+                        self.index_memo_span = (u64::MAX, 0);
+                    }
+                    self.index_memo.insert(k, (guest.0, guest.1, host.clone()));
+                    // Indices in the packet (no guest range) meet no write.
+                    if guest.0 < guest.1 {
+                        let span = &mut self.index_memo_span;
+                        *span = (span.0.min(guest.0), span.1.max(guest.1));
+                    }
+                }
+                host
+            }
+        };
+        Ok(idx)
+    }
+
+    /// Draws `d`; Ok(false) when the state makes it draw nothing.
+    fn draw(&mut self, d: &Draw, mem: &mut Tracked, report: &mut Report) -> Result<bool, Skip> {
+        let mut t = Tick::now();
+        let color_on = match self.regs.get(regs::RB_MODECONTROL) & 7 {
+            4 => true,
+            5 => false,
+            0 => return self.export_only(d, mem, report),
+            m => return unsupported(format!("draw with edram_mode {m}")),
+        };
+        // Xenia does not rasterize with surface pitch 0
+        // (IsRasterizationPotentiallyDone in draw_util.cc); Direct3D leaves
+        // RB_SURFACE_INFO at 0 until its first render target setup.
+        if self.regs.get(regs::RB_SURFACE_INFO) & 0x3FFF == 0 {
+            report.warn("draws with surface pitch 0 skipped (no rasterization, as Xenia)");
+            return self.export_only(d, mem, report);
+        }
+        if self.regs.get(regs::VGT_OUTPUT_PATH_CNTL) & 3 != 0 {
+            return unsupported("tessellated draws");
+        }
+        let (topology, expand) = indices::topology(d.primitive).map_err(Skip::Unsupported)?;
+        let (Some(vs), Some(ps)) = (self.vs.clone(), self.ps.clone()) else {
+            return unsupported("draw without both shaders loaded");
+        };
+        let rect_list = expand == indices::Expand::Rects;
+        // Rectangle lists are not polygonal for Xenia (IsPrimitivePolygonal):
+        // no face culling.
+        let polygonal = !rect_list
+            && matches!(
+                topology,
+                wgpu::PrimitiveTopology::TriangleList | wgpu::PrimitiveTopology::TriangleStrip
+            );
+        let param_gen = self.param_gen(topology, polygonal);
+        let (vs_t, ps_t) = (
+            self.translate(&vs, ShaderStage::Vertex, None)?,
+            self.translate(&ps, ShaderStage::Pixel, param_gen)?,
+        );
+        // Before anything that skips the draw: exports run even when it
+        // draws nothing (see `memexport`).
+        if let Some(t) = vs_t.as_ref().filter(|t| t.info.memory_export) {
+            self.export_memory(d, &vs, t, expand, is_strip(topology), mem, report)?;
+        }
+        let (Some(vs_t), Some(ps_t)) = (vs_t, ps_t) else {
+            self.timings.draws_waiting += 1;
+            return Ok(false);
+        };
+        // The shortcuts of `indices::topology` and the vertex translator,
+        // named when a title takes them, so a wrong picture says why.
+        if topology == wgpu::PrimitiveTopology::PointList {
+            report.warn("point lists drawn as 1-pixel points (PA_SU_POINT_SIZE ignored)");
+        }
+        if vs_t.info.point_size_export_ignored {
+            report.warn("vertex shader point size / edge flag / kill-vertex export dropped");
+        }
+        if !vs_t.info.writes_position {
+            report.warn("vertex shader without a position export: its draws stay at position 0 and show nothing");
+        }
+        let surface = self.regs.get(regs::RB_SURFACE_INFO);
+        // shortcut: MSAA targets are drawn with one sample per pixel (the
+        // resolve then copies that sample); add samples if edges matter.
+        if (surface >> 16) & 3 != 0 {
+            report.warn("MSAA surfaces drawn and resolved single-sampled");
+        }
+        // Render target i is drawn when the pixel shader writes oC<i> and
+        // RB_COLOR_MASK enables any of its channels (Xenia
+        // GetNormalizedColorMask).
+        let color_mask = self.regs.get(regs::RB_COLOR_MASK);
+        let mut color: [Option<RenderTargetKey>; 4] = [None; 4];
+        for rt in 0..4 {
+            let written = ps_t.info.colour_targets_written & (1 << rt) != 0;
+            if !color_on || !written || state::write_mask(color_mask, rt as u32).is_empty() {
+                continue;
+            }
+            let key = RenderTargetKey::color(&self.regs, rt).map_err(Skip::Unsupported)?;
+            if color
+                .iter()
+                .flatten()
+                .any(|k| k.base_tiles == key.base_tiles)
+            {
+                report.warn("two render targets of one draw at the same EDRAM base; the later one is not drawn");
+                continue;
+            }
+            color[rt] = Some(key);
+        }
+        let depth_control = self.regs.get(regs::RB_DEPTHCONTROL);
+        let depth = state::depth(depth_control);
+        let depth_key = depth.used().then(|| RenderTargetKey::depth(&self.regs));
+        if color.iter().all(Option::is_none) && depth_key.is_none() {
+            return Ok(false);
+        }
+        let cull = match state::cull(self.regs.get(regs::PA_SU_SC_MODE_CNTL)) {
+            Some(c) if polygonal => c,
+            Some(c) => (c.0, None),
+            None if polygonal => return Ok(false),
+            None => (wgpu::FrontFace::Ccw, None),
+        };
+        let mut stencil = state::stencil(
+            depth_control,
+            self.regs.get(regs::RB_STENCILREFMASK),
+            self.regs.get(regs::RB_STENCILREFMASK_BF),
+            polygonal,
+            cull.1 == Some(wgpu::Face::Front),
+        );
+        let depth_format = depth_key.map(|k| self.host_format(k.format));
+        if stencil.is_some() && !depth_format.is_some_and(|f| f.has_stencil_aspect()) {
+            // shortcut: no host float depth format with stencil; needs
+            // DEPTH32FLOAT_STENCIL8 or a separate stencil emulation.
+            report.warn("stencil test on a 20e4 depth target without host stencil ignored");
+            stencil = None;
+        }
+        let mut blends = [None; 4];
+        for rt in (0..4).filter(|&rt| color[rt].is_some()) {
+            blends[rt] = state::blend(self.regs.get(regs::RB_BLENDCONTROL_RT[rt]))
+                .map_err(Skip::Unsupported)?;
+            // shortcut: wgpu blends R32Float only with FLOAT32_BLENDABLE;
+            // request it if a game blends into a 32-bit float target.
+            if blends[rt].is_some()
+                && matches!(
+                    color[rt].map(|k| k.format),
+                    Some(TargetFormat::Float32 | TargetFormat::Rg32Float)
+                )
+            {
+                report.warn("blending into a 32-bit float render target drawn without blending");
+                blends[rt] = None;
+            }
+            // shortcut: no blending into snorm16 where the host cannot (e.g.
+            // lavapipe); emulate it in the shader if a game relies on it.
+            if blends[rt].is_some()
+                && !self.snorm16_blend
+                && color[rt].is_some_and(|k| k.format.is_snorm16())
+            {
+                report.warn("blending into a 16-bit snorm render target drawn without blending");
+                blends[rt] = None;
+            }
+            // shortcut: other blends whose factors read a texel (alpha
+            // blending, SrcAlpha / OneMinusSrcAlpha, as a captured shadow
+            // and blur chain draws) run on the value / 32 and take the
+            // factor 32 times too small; emulate the blend in the shader
+            // (Xenia's ROV path) if a game depends on it.
+            if color[rt].is_some_and(|k| {
+                k.format.is_snorm16()
+                    && formats::fixed16_output_scale(k.format, blends[rt]).is_none()
+            }) {
+                report.warn("16-bit fixed-point blend of texel factors drawn on values / 32");
+            }
+        }
+        let outputs: [Option<(u32, u32, i8, u32)>; 4] = std::array::from_fn(|rt| {
+            let k = color[rt]?;
+            // RB_COLOR_INFO bits 20..25: signed colour exponent bias.
+            let bias = ((self.regs.get(regs::RB_COLOR_INFO_RT[rt]) << 6) as i32 >> 26) as i8;
+            let clamp = formats::output_clamp(k.format, blends[rt]);
+            if bias == 0 && clamp.is_none() {
+                return None;
+            }
+            let (rgb, a, scale) = clamp.unwrap_or((f32::INFINITY, f32::INFINITY, 1.0));
+            Some((rgb.to_bits(), a.to_bits(), bias, scale.to_bits()))
+        });
+        let ps_variant = if outputs.iter().any(Option::is_some) {
+            Variant::Output(outputs)
+        } else {
+            Variant::Plain
+        };
+        let vs_variant = if rect_list {
+            Variant::RectList
+        } else {
+            Variant::Plain
+        };
+        // One blend constant for the pass: from the first blended target.
+        let blend_rt = (0..4).find(|&rt| blends[rt].is_some()).unwrap_or(0);
+        let (blend_rgba, exact) = state::blend_constant(
+            self.regs.get(regs::RB_BLENDCONTROL_RT[blend_rt]),
+            [
+                regs::RB_BLEND_RED,
+                regs::RB_BLEND_GREEN,
+                regs::RB_BLEND_BLUE,
+                regs::RB_BLEND_ALPHA,
+            ]
+            .map(|r| f32::from_bits(self.regs.get(r))),
+        );
+        if blends[blend_rt].is_some() && !exact {
+            report.warn("blend uses the constant colour and its alpha in the colour channel; drawn with the colour");
+        }
+
+        let sample = self.part_draws.is_multiple_of(PART_SAMPLE);
+        let stamp = || sample.then(Tick::now);
+        let slow0 = sample.then(|| self.slow_work());
+        let t_state = stamp();
+        let idx = self.host_indices(d, expand, is_strip(topology), mem)?;
+        if idx.len == 0 {
+            return Ok(false);
+        }
+
+        // Every target of a draw has the surface pitch and the same height.
+        let t_indices = stamp();
+        let (w, h) = (surface & 0x3FFF, self.target_rows());
+        let (sx, sy, sw, sh) = state::scissor(&self.regs, w, h);
+        let rows = sy + sh;
+        let msaa = (surface >> 16) & 3;
+        // The open pass draws to these targets and they were written last:
+        // `target` would transfer and make nothing, and the pass needs no
+        // textures, so the lookups and handle copies are skipped (most draws
+        // follow one to the same targets).
+        let pass_key = (color, depth_key);
+        let open = self.open_render_key();
+        // Or the open pass holds them and more (see `covers`): the draw is
+        // recorded there once its widened pipeline is made, and until then
+        // gets its textures below and a pass of its own.
+        let current = open
+            .is_some_and(|o| o == pass_key || (self.superset_passes && covers(&o, &pass_key)))
+            && (color.iter().flatten().chain(&depth_key))
+                .all(|k| self.written.get(k).is_some_and(|w| w.stamp == self.clock));
+        let mut color_tex: [Option<wgpu::Texture>; 4] = Default::default();
+        let mut depth_tex = None;
+        if !current {
+            (color_tex, depth_tex) = self.targets_of(pass_key, rows, msaa, report)?;
+        }
+        if sw == 0 || sh == 0 {
+            return Ok(false);
+        }
+
+        let t_targets = stamp();
+        let vf_mask = vs_t.info.vertex_fetch_consts | ps_t.info.vertex_fetch_consts;
+        let (extra, tex_mask) = key_bits(&vs_t.info, &ps_t.info);
+        // Each slot has one sampler: the vertex stage's filters, else the
+        // pixel stage's.
+        let (vs_i, ps_i) = (&vs_t.info, &ps_t.info);
+        let filters =
+            |n: u32| vs_i.texture_filters[n as usize].or(ps_i.texture_filters[n as usize]);
+        let both = vs_i.textures_used & ps_i.textures_used;
+        if both & (vs_i.textures_3d_or_stacked ^ ps_i.textures_3d_or_stacked) != 0
+            || both & (vs_i.textures_cube ^ ps_i.textures_cube) != 0
+        {
+            return unsupported(
+                "texture slot fetched as 2D by one stage, 3D or stacked by the other, or as a cube by one",
+            );
+        }
+        let differ = (0..32)
+            .any(|n| both & (1 << n) != 0 && vs_i.texture_filters[n] != ps_i.texture_filters[n]);
+        if differ || (vs_i.texture_filter_conflicts | ps_i.texture_filter_conflicts) != 0 {
+            report.warn("texture fetches of one slot with different filters drawn with one");
+        }
+        let ps_extra = u16::from(ps_t.info.writes_depth && depth_format.is_none())
+            | alpha_extra(
+                self.regs.get(regs::RB_COLORCONTROL),
+                ps_t.info.colour_targets_written & 1 != 0,
+                color_on,
+            );
+
+        let key_stencil = stencil
+            .as_ref()
+            .and_then(|s| pipeline_stencil(s.0.clone(), cull.1));
+        // The winding only matters to culling, two-sided stencil and the
+        // facing flag of polygon parameter generation.
+        let facing = cull.1.is_some()
+            || key_stencil.as_ref().is_some_and(|s| s.front != s.back)
+            || param_gen.is_some_and(|p| p.primitive == ParamGenPrimitive::Polygon);
+        let key = PipelineKey {
+            vs: vs.hash,
+            vs_extra: extra,
+            vs_variant,
+            ps: ps.hash,
+            ps_extra,
+            ps_variant,
+            ps_param_gen: param_gen,
+            topology,
+            color: std::array::from_fn(|rt| {
+                color[rt].map(|k| {
+                    let mask = state::write_mask(color_mask, rt as u32);
+                    (k.format.wgpu(), pipeline_blend(blends[rt], mask), mask)
+                })
+            }),
+            depth: depth_format.map(|f| (f, depth.write, depth.compare, key_stencil)),
+            cull: (if facing { cull.0 } else { wgpu::FrontFace::Ccw }, cull.1),
+            textures: tex_mask,
+        };
+        self.pipeline_uses += 1;
+        // The key names the modules and the texture layout: a cached
+        // pipeline needs neither looked up.
+        let (pipeline, g1_layout) = match self.own_pipeline(&key) {
+            Cached::Made(p, g1) => (p, g1),
+            Cached::Failed(e) => return unsupported(e),
+            Cached::Missing if self.async_pipelines => {
+                // Drawn from a later replay on, once a worker made it.
+                self.note_pipeline(&key, &vs, &ps);
+                self.queue_pipeline(key, vs_t, ps_t);
+                self.timings.draws_waiting += 1;
+                return Ok(false);
+            }
+            Cached::Missing => {
+                self.note_pipeline(&key, &vs, &ps);
+                self.make_pipeline(key.clone(), &vs_t, &ps_t)?
+            }
+        };
+        let wide = self.superset_pass(&key, pass_key, &vs_t, &ps_t)?;
+        let t0 = t;
+        self.timings.shaders += lap(&mut t);
+        let slow = slow0.is_some_and(|s| s != self.slow_work());
+        if !slow {
+            self.part_draws = self.part_draws.wrapping_add(1);
+        }
+        if let (false, Some(a), Some(b), Some(c)) = (slow, t_state, t_indices, t_targets) {
+            add_sampled(&mut self.timings.setup_parts, &[t0, a, b, c, t]);
+        }
+
+        let StagedParts {
+            slices,
+            record_slice,
+            index_slice,
+            read,
+            flushed,
+        } = self.stage_parts(
+            &vs_t,
+            Some((&ps_t, ps.hash)),
+            vf_mask,
+            &idx,
+            rect_list,
+            (w, h),
+            mem,
+            report,
+        )?;
         self.timings.guest_data += lap(&mut t).saturating_sub(flushed);
         if self
             .texture_log
@@ -9526,65 +9678,8 @@ impl Drawer {
             }
         }
         self.timings.textures += lap(&mut t);
-        let arena = self.arena.clone().expect("staged");
-        let mut offsets = [0u32; 6];
-        for (o, &(offset, _)) in offsets.iter_mut().zip(&slices) {
-            *o = u32::try_from(offset)
-                .map_err(|_| Skip::Unsupported("draw data past 4 GiB of the arena".into()))?;
-        }
+        let (g0, offsets, arena) = self.group0_of(&slices)?;
         let record_form = self.group0_mode == Group0::Record;
-        let g0 = if record_form {
-            // One group for every draw: their records say where their parts
-            // are.
-            offsets = [0; 6];
-            let (device, group0) = (&self.device, &self.group0);
-            (self.record_group.get_or_insert_with(|| {
-                device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("draw group 0 (record)"),
-                    layout: group0,
-                    entries: &[0, 1].map(|binding| wgpu::BindGroupEntry {
-                        binding,
-                        resource: arena.as_entire_binding(),
-                    }),
-                })
-            }))
-            .clone()
-        } else {
-            let mut sizes = slices.map(|s| s.1);
-            // The float constant bindings at a power of two of at least their
-            // size (the shader declares its count; the words past it go
-            // unread), so draws of different shaders share a bind group: exact
-            // sizes made thousands, past the cap that drops them all.
-            for i in [4, 5] {
-                let up = sizes[i].max(16).next_power_of_two();
-                if slices[i].0 + up <= arena.size() {
-                    sizes[i] = up;
-                }
-            }
-            // Window sizes vary without end over a long run; start over past a
-            // cap rather than keep every one.
-            if self.arena_groups.len() >= ARENA_GROUP_CAP {
-                self.arena_groups.clear();
-            }
-            let (device, group0) = (&self.device, &self.group0);
-            self.arena_groups
-                .entry(sizes)
-                .or_insert_with(|| {
-                    device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("draw group 0"),
-                        layout: group0,
-                        entries: &[0, 1, 2, 3, 4, 5].map(|i| wgpu::BindGroupEntry {
-                            binding: i,
-                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                                buffer: &arena,
-                                offset: 0,
-                                size: wgpu::BufferSize::new(sizes[i as usize]),
-                            }),
-                        }),
-                    })
-                })
-                .clone()
-        };
         if self.texture_groups.len() >= TEXTURE_GROUP_CAP {
             self.texture_groups.clear();
         }
