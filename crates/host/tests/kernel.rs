@@ -921,6 +921,14 @@ fn free_of_unknown_block_is_counted_and_heap_stays_whole() {
 }
 
 #[test]
+fn render_callback_is_passed_the_address_of_its_argument() {
+    let e = env();
+    let cell = kernel::audio::callback_arg_cell(&e.rt, 0x4012_4780);
+    assert_ne!(cell, 0x4012_4780);
+    assert_eq!(e.rt.mem.read_u32(cell), 0x4012_4780);
+}
+
+#[test]
 fn submitted_frames_reach_the_wav_as_stereo() {
     let e = env();
     let rt = &e.rt;

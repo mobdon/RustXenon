@@ -9,7 +9,9 @@ use super::*;
 pub const AUDIO_THREAD_PREFIX: &str = "audio-";
 
 /// (callback record, driver out). The record holds the callback and its
-/// argument. The callback asks the title for the next 256-sample frame;
+/// argument. The callback is passed the address of a word holding that
+/// argument, not the argument itself (as Xenia's audio system does). The
+/// callback asks the title for the next 256-sample frame;
 /// it runs on a thread of its own at the console's rate (48 kHz / 256, one
 /// call every 5.33 ms). The first client with a callback also ticks the
 /// mixer.
@@ -22,6 +24,7 @@ pub fn x_audio_register_render_driver_client(rt: &Runtime, c: &mut Context) {
     }
     // Only the first client with a callback ticks the mixer.
     if f != 0 {
+        let arg_cell = callback_arg_cell(rt, user);
         let ticks = !TICKING.swap(true, Ordering::Relaxed);
         let rt = crate::runtime();
         std::thread::Builder::new()
@@ -36,7 +39,7 @@ pub fn x_audio_register_render_driver_client(rt: &Runtime, c: &mut Context) {
                     next += period;
                     std::thread::sleep(next.saturating_duration_since(std::time::Instant::now()));
                     let mut c = base.clone();
-                    c.r[3] = user as u64;
+                    c.r[3] = arg_cell as u64;
                     rt.call(&mut c, f);
                     if ticks {
                         super::sound::tick();
@@ -46,6 +49,14 @@ pub fn x_audio_register_render_driver_client(rt: &Runtime, c: &mut Context) {
             .expect("cannot start a host thread");
     }
     ret(c, STATUS_SUCCESS);
+}
+
+/// A guest word holding a render callback's argument: what the callback
+/// is passed.
+pub fn callback_arg_cell(rt: &Runtime, user: u32) -> u32 {
+    let cell = super::memory::physical(rt, 4, 4);
+    rt.mem.write_u32(cell, user);
+    cell
 }
 
 static CLIENTS: AtomicU32 = AtomicU32::new(0);
