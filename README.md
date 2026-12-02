@@ -394,8 +394,9 @@ snorm, blending into them on hosts that cannot blend it, and their blends
 whose factors read texels other than a source times the destination
 (drawn on the value / 32); blending into `32_FLOAT` and `32_32_FLOAT`; clamping a 7e3 target's blend result to its range; render
 targets 1 to 3; EDRAM aliasing between targets that overlap in EDRAM other
-than an `8_8_8_8` colour and a depth target at one base and pitch, or a
-`2_10_10_10` and a 7e3 colour target, or a `16_16` or `16_16_16_16`
+than an `8_8_8_8` colour and a depth target at one base and pitch, a
+depth target and a `2_10_10_10`, 7e3 or `16_16` colour target (depth to
+colour only), or a `2_10_10_10` and a 7e3 colour target, or a `16_16` or `16_16_16_16`
 target and its own format at another pitch or sample count (transferred
 like Xenia's ownership transfers; the rest is reported) and than a resolve's
 colour clear, which also clears colour targets of other formats on its words;

@@ -220,6 +220,71 @@ fn d24fs8_clear_reaches_colour() {
     assert_eq!(w, 0xD333_3300 | if float_stencil { 0x78 } else { 0 });
 }
 
+/// RB_COLOR_INFO formats of colour targets games clear through a depth
+/// target at their base.
+const RT_2_10_10_10: u32 = 2;
+const RT_7E3: u32 = 3;
+const RT_16_16: u32 = 4;
+
+/// A kD24S8 clear to `word` at tile 0, then a resolve of the colour target
+/// of RB_COLOR_INFO format `format` there (as a G-buffer clear through a
+/// depth-only draw, then the G-buffer's first use): the colour target's
+/// host texel at (5, 5), or None without an adapter, or for k_16_16 where
+/// the host cannot render snorm16.
+fn depth_clear_as(format: u32, target: TargetFormat, word: u32) -> Option<Vec<u8>> {
+    let mut d = drawer()?;
+    if target == TargetFormat::Rg16Fixed && !d.snorm16() {
+        return None;
+    }
+    let mut mem = memory();
+    let mut s = Stream::default();
+    s.setup().regs(RB_DEPTH_INFO, &[D24S8_AT_0]);
+    clear_depth(&mut s, &mut mem, word);
+    s.regs(RB_COLOR_INFO, &[format << 16]);
+    resolve_words(&mut s, &mut mem, false, DEST2);
+    let report = run(&mut d, &s, &mut mem);
+    assert_eq!(report.resolves, 2, "{report:?}");
+    assert!(report.warnings.is_empty(), "{report:?}");
+    let key = RenderTargetKey {
+        base_tiles: 0,
+        pitch: W,
+        format: target,
+    };
+    Some(d.read_render_target_raw(key, 5, 5, 1, 1).unwrap())
+}
+
+/// A G-buffer's k_16_16 target cleared through kD24S8 takes the word as
+/// its two 16-bit fields, red low: 0x4000 (16.0) and 0x9978 (negative).
+#[test]
+fn d24s8_clear_reaches_16_16() {
+    let Some(texel) = depth_clear_as(RT_16_16, TargetFormat::Rg16Fixed, 0x4000_9978) else {
+        return;
+    };
+    assert_eq!(texel, 0x4000_9978u32.to_le_bytes());
+}
+
+#[test]
+fn d24s8_clear_reaches_2_10_10_10() {
+    let Some(texel) = depth_clear_as(RT_2_10_10_10, TargetFormat::Rgb10a2, 0x4804_0180) else {
+        return;
+    };
+    assert_eq!(texel, 0x4804_0180u32.to_le_bytes());
+}
+
+/// The 7e3 fields of 0x48040180 are 1.0, 0.5 and 0.25, alpha 1 of 3; the
+/// target holds them as halves.
+#[test]
+fn d24s8_clear_reaches_7e3() {
+    let Some(texel) = depth_clear_as(RT_7E3, TargetFormat::Float7e3, 0x4804_0180) else {
+        return;
+    };
+    let halves: Vec<u16> = texel
+        .chunks(2)
+        .map(|h| u16::from_le_bytes([h[0], h[1]]))
+        .collect();
+    assert_eq!(halves, [0x3C00, 0x3800, 0x3400, 0x3555]);
+}
+
 /// Only a newer target is transferred: depth cleared to 0x12345678, then
 /// colour drawn on the left half (after taking the depth word everywhere).
 /// The colour resolve must not take the older depth again (left keeps the

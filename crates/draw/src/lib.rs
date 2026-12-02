@@ -60,7 +60,9 @@
 //! depth (Xenos stores depth tiles with their halves swapped). Between
 //! `k_2_10_10_10` and its 7e3 form the word is `r | g << 10 | b << 20 |
 //! a << 30`, 10-bit unorm or 7e3 per channel, so 7e3 colour resolved as
-//! raw 2_10_10_10 keeps its bits. Depth
+//! raw 2_10_10_10 keeps its bits. A depth target's word also reaches
+//! those two and `k_16_16` (red the low 16 bits, as snorm16), since games
+//! clear such colour targets with a depth-only draw at their base. Depth
 //! destinations take `frag_depth`, then, without
 //! shader stencil export, the stencil one bit per pass as Xenia does.
 //! A resolve's colour clear also clears the colour targets of other
@@ -1640,14 +1642,26 @@ fn edram_range(k: RenderTargetKey, rows: u32, msaa: u32) -> (u32, u32) {
 }
 
 /// Whether the EDRAM word of a target of format `a` can be transferred to
-/// one of format `b`: between k_8_8_8_8 colour, kD24S8 and kD24FS8,
-/// between k_2_10_10_10 and k_2_10_10_10_FLOAT, and from a k_16_16 or
+/// one of format `b`: between k_8_8_8_8 colour, kD24S8 and kD24FS8, from
+/// a depth target to k_2_10_10_10, its 7e3 form or k_16_16, between
+/// k_2_10_10_10 and k_2_10_10_10_FLOAT, and from a k_16_16 or
 /// k_16_16_16_16 target to its own format at another pitch or sample count.
 // shortcut: other colour formats (k_32_FLOAT, 16_16 to 16_16_16_16, ...)
 // are not transferred, only reported; add their word conversions to
 // transfer.wgsl when a capture aliases them.
 fn transferable(a: TargetFormat, b: TargetFormat) -> bool {
     let word = |f: TargetFormat| f == TargetFormat::Rgba8 || f.is_depth();
+    // Games clear colour targets (a G-buffer's 16_16 and 7e3 ones too)
+    // with a depth-only draw of a depth target at their base, the clear
+    // word as depth << 8 | stencil.
+    // shortcut: not back from those formats to depth: the clear draw
+    // overwrites the depth anyway, and each transfer to kD24S8 costs nine
+    // passes; add it if a capture restores depth through them.
+    let cleared_through_depth = a.is_depth()
+        && matches!(
+            b,
+            TargetFormat::Rgb10a2 | TargetFormat::Float7e3 | TargetFormat::Rg16Fixed
+        );
     // 2_10_10_10 and its 7e3 float form: one 10:10:10:2 word, which games
     // reinterpret in place (draw 7e3, resolve the raw bits as 2_10_10_10).
     // shortcut: only between the two formats, not 7e3 to 7e3 at another
@@ -1659,7 +1673,10 @@ fn transferable(a: TargetFormat, b: TargetFormat) -> bool {
     // pitch (one clear rectangle for most of a light buffer) must see the
     // clear: the texel copies as it is.
     let fixed16_resample = a == b && a.is_snorm16();
-    (word(a) && word(b)) || (ten(a) && ten(b) && a != b) || fixed16_resample
+    (word(a) && word(b))
+        || cleared_through_depth
+        || (ten(a) && ten(b) && a != b)
+        || fixed16_resample
 }
 
 /// Whether colour targets `a` and `b`, each with its msaa_samples, are one
@@ -7122,14 +7139,16 @@ impl Drawer {
             ("transfer_20e4", if float20e4 { 1.0 } else { 0.0 }),
             ("transfer_bit", f64::from(bit)),
         ];
-        // transfer.wgsl's word layouts; Rgba16Float only hosts 7e3 here
-        // (`transferable`). A target to one of its own host format needs
-        // no word: the texel is copied as it is (SAME_FORMAT).
+        // transfer.wgsl's word layouts; Rgba16Float only hosts 7e3 and
+        // Rg16Snorm only k_16_16 here (`transferable`). A target to one of
+        // its own host format needs no word: the texel is copied as it is
+        // (SAME_FORMAT).
         const SAME_FORMAT: f64 = 3.0;
         let word = |f: wgpu::TextureFormat| match f {
             _ if src == dst => SAME_FORMAT,
             wgpu::TextureFormat::Rgb10a2Unorm => 1.0,
             wgpu::TextureFormat::Rgba16Float => 2.0,
+            wgpu::TextureFormat::Rg16Snorm => 4.0,
             _ => 0.0,
         };
         let color_constants = [("src_word", word(src)), ("dst_word", word(dst))];
@@ -11680,6 +11699,25 @@ fn host_texture_format(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A depth-only clear reaches the 32-bit colour formats games clear
+    /// that way, not 64-bit ones, and those colour formats do not go back
+    /// to depth.
+    #[test]
+    fn depth_clears_transfer_to_32_bit_colour_only() {
+        use TargetFormat::*;
+        for depth in [D24S8, D24FS8] {
+            for colour in [Rgba8, Rgb10a2, Float7e3, Rg16Fixed] {
+                assert!(transferable(depth, colour), "{depth:?} to {colour:?}");
+            }
+            for colour in [Rgba16Float, Rgba16Fixed, Rg32Float, Float32, Rg16Float] {
+                assert!(!transferable(depth, colour), "{depth:?} to {colour:?}");
+            }
+            for colour in [Rgb10a2, Float7e3, Rg16Fixed] {
+                assert!(!transferable(colour, depth), "{colour:?} to {depth:?}");
+            }
+        }
+    }
 
     #[test]
     fn deep_3d_textures_past_the_host_limit_do_not_fit() {
