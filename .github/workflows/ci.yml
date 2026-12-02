@@ -24,13 +24,13 @@ jobs:
           XENON_REQUIRE_GPU: "1"
       # The drawer suites again with render targets at twice the guest
       # resolution: what the guest sees must not change.
-      - run: cargo test -p xenon-draw --test draw --test kept --test formats --test edram
+      - run: cargo test -p xenon-draw --test draw --test kept --test formats --test edram --test memexport --test tfetch_ops
         env:
           XENON_REQUIRE_GPU: "1"
           XENON_SCALE: "2"
       # Lavapipe draws with group 0 in the record form; run the drawer
       # suites again in the dynamic form that GL and smaller devices use.
-      - run: cargo test -p xenon-draw --test draw --test kept --test formats --test edram
+      - run: cargo test -p xenon-draw --test draw --test kept --test formats --test edram --test memexport --test tfetch_ops
         env:
           XENON_REQUIRE_GPU: "1"
           XENON_G0: "dynamic"
