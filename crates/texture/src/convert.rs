@@ -175,8 +175,8 @@ fn dxt_color(block: &[u8], four_color: bool) -> [[u8; 4]; 16] {
         four_color_palette(e0, e1)
     } else {
         let half = std::array::from_fn(|c| ((e0[c] + e1[c]) / 2) as u8);
-        let [p0, p1, ..] = four_color_palette(e0, e1);
-        [p0, p1, half, [0, 0, 0, 0]]
+        let endpoint = |e: [u32; 4]| e.map(|c| c as u8);
+        [endpoint(e0), endpoint(e1), half, [0, 0, 0, 0]]
     };
     indexed_texels(palette, codes)
 }
@@ -187,6 +187,9 @@ fn dxt_color(block: &[u8], four_color: bool) -> [[u8; 4]; 16] {
 /// as Xenia's texture_load_ctx1 reads it (the word is 0xXXYYxxyy for
 /// endpoints xy and XY). Z and W repeat Y, as for the other two-component
 /// formats (Xenia hosts it as R8G8 with an RGGG swizzle).
+// shortcut: the X-high endpoint order and the rounded-down thirds are
+// Xenia's, which inferred them from one title's use, not from hardware;
+// check them if a title's CTX1 normals come out with X and Y swapped.
 fn ctx1(block: &[u8]) -> [[u8; 4]; 16] {
     let endpoint = |x: u8, y: u8| [x, y, y, y].map(u32::from);
     let (e0, e1) = (endpoint(block[1], block[0]), endpoint(block[3], block[2]));
@@ -345,7 +348,7 @@ pub fn to_rgba_f32_signed(
             // shortcut: signed block formats reinterpret the byte after
             // unsigned palette interpolation, not interpolating signed
             // endpoints; exact for endpoint texels only. Upgrade if signed
-            // DXT/DXN content shows up.
+            // DXT/DXN/CTX1 content shows up.
             Texel::U8(t) => std::array::from_fn(|c| {
                 if signed[c] {
                     snorm(t[c] as u64, 8)
