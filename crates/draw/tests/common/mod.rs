@@ -426,6 +426,49 @@ pub fn ps_texture(slot: u32) -> Vec<u32> {
     )
 }
 
+/// Pixel shader: oC0 = a 3D-or-stacked fetch of texture slot `slot` at
+/// (u, v, u) of interpolator 0, so the depth follows u.
+pub fn ps_volume(slot: u32) -> Vec<u32> {
+    let mut tf = TextureFetch::fetch_2d(1, 0, slot);
+    tf.dim = TextureDim::D3OrStacked;
+    tf.src_swizzle = 0b00_01_00;
+    assemble(
+        &[exec(0, 2, true)],
+        &[Instr::Fetch(FetchInstr::Texture(tf)), export(0, r(1))],
+    )
+}
+
+/// `vs_uv` that also fetches texture slot `slot` as 2D at its texture
+/// coordinates, into a temporary nothing exports.
+pub fn vs_uv_fetching(slot: u32) -> Vec<u32> {
+    let mut pos = VertexFetch::full(1, 0, 0, VertexFormat::F32_32_32_FLOAT, 5, 0);
+    pos.dest_swizzle = fetch_dest_swz("xyz1");
+    let mut uv = VertexFetch::full(2, 0, 0, VertexFormat::F32_32_FLOAT, 5, 3);
+    uv.mini = true;
+    uv.dest_swizzle = fetch_dest_swz("xy01");
+    assemble(
+        &[exec(0, 5, true)],
+        &[
+            Instr::Fetch(FetchInstr::Vertex(pos)),
+            Instr::Fetch(FetchInstr::Vertex(uv)),
+            Instr::Fetch(FetchInstr::Texture(TextureFetch::fetch_2d(3, 2, slot))),
+            export(62, r(1)),
+            export(0, r(2)),
+        ],
+    )
+}
+
+/// Writes `vs_uv`'s vertices of an `n` x `n` quad at the target's corner,
+/// texture coordinates 0 to 1 across it, to `VERTS`.
+pub fn uv_quad(mem: &mut SliceMemory, n: u32) {
+    let q = n as f32;
+    let verts: Vec<u32> = [(0.0, 0.0), (q, 0.0), (q, q), (0.0, q)]
+        .iter()
+        .flat_map(|&(x, y)| [f(x), f(y), f(0.0), f(x / q), f(y / q)])
+        .collect();
+    mem.write_words(VERTS, &verts);
+}
+
 /// Vertex words for `vs_color`: (x, y, z, colour) per vertex.
 pub fn color_verts(v: &[(f32, f32, f32, [u8; 4])]) -> Vec<u32> {
     v.iter()

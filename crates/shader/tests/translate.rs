@@ -307,14 +307,20 @@ fn volume_texture_fetch_forms() {
     has(&t, "@group(1) @binding(8) var tex4: texture_2d_array<f32>;");
     has(&t, "@group(1) @binding(9) var samp4: sampler;");
     has(&t, "@group(1) @binding(68) var tex3d4: texture_3d<f32>;");
-    // Slot 4's dwords 2, 4 and 5 are fetch dwords 26, 28 and 29.
+    // Slot 4's dwords 1, 2, 4 and 5 are fetch dwords 25, 26, 28 and 29.
     has(
         &t,
-        "let size = xe_tfetch_size_3d(xe_fetch(6u)[2u], xe_fetch(7u)[1u]);",
+        "let size = xe_tfetch_size_3d(xe_fetch(6u)[1u], xe_fetch(6u)[2u], xe_fetch(7u)[1u]);",
     );
     has(&t, "let uvw = r[0].xyz;");
     has(&t, "if (xe_tfetch_is_3d(xe_fetch(7u)[1u])) {");
-    has(&t, "tv = textureSampleBias(tex3d4, samp4, uvw, lod);");
+    // The fetch constant's volume filter: a point one samples the slice
+    // centre, as the host sampler would blend slices.
+    has(
+        &t,
+        "let uvw_3d = vec3<f32>(uvw.xy, select((floor(uvw.z * size.z) + 0.5) / size.z, uvw.z, extractBits(xe_fetch(7u)[0u], 0u, 1u) == 1u));",
+    );
+    has(&t, "tv = textureSampleBias(tex3d4, samp4, uvw_3d, lod);");
     has(
         &t,
         "let layers = xe_stacked_layers(uvw.z, size.z, extractBits(xe_fetch(7u)[0u], 0u, 1u) == 1u);",
@@ -339,7 +345,8 @@ fn volume_texture_fetch_forms() {
         &t,
         "let uvw = (r[0].xyz) / size + vec3<f32>(0.5f, -1.0f, 1.5f) / size;",
     );
-    has(&t, "tv = textureSampleLevel(tex3d4, samp4, uvw, lod);");
+    has(&t, "let uvw_3d = uvw;");
+    has(&t, "tv = textureSampleLevel(tex3d4, samp4, uvw_3d, lod);");
     has(&t, "let layers = xe_stacked_layers(uvw.z, size.z, true);");
     has(
         &t,
@@ -347,20 +354,26 @@ fn volume_texture_fetch_forms() {
     );
 
     // Register gradients: all three for the 3D texture, two per slice, in
-    // texels divided by the guest size.
+    // texels divided by the guest size. The instruction's point volume
+    // filter samples one slice.
     tf.use_register_gradients = true;
     tf.vol_mag_filter = 0;
     let words = assemble(&[exec(0, 2, true)], &[tfetch(tf), alu(export(0, r(1)))]);
     let t = ok(&words, Pixel);
     has(
         &t,
-        "tv = textureSampleGrad(tex3d4, samp4, uvw, tf_grad_h * exp2(lod) / size, tf_grad_v * exp2(lod) / size);",
+        "tv = textureSampleGrad(tex3d4, samp4, uvw_3d, tf_grad_h * exp2(lod) / size, tf_grad_v * exp2(lod) / size);",
+    );
+    has(
+        &t,
+        "let uvw_3d = vec3<f32>(uvw.xy, (floor(uvw.z * size.z) + 0.5) / size.z);",
     );
     has(&t, "let layers = xe_stacked_layers(uvw.z, size.z, false);");
     has(
         &t,
-        "textureSampleGrad(tex4, samp4, uvw.xy, i32(layers.x), tf_grad_h.xy * exp2(lod) / size.xy, tf_grad_v.xy * exp2(lod) / size.xy)",
+        "tv = textureSampleGrad(tex4, samp4, uvw.xy, i32(layers.x), tf_grad_h.xy * exp2(lod) / size.xy, tf_grad_v.xy * exp2(lod) / size.xy);",
     );
+    assert!(!t.wgsl.contains("layers.y"), "{}", t.wgsl);
 
     // A 2D fetch leaves the volume helpers out.
     let words = assemble(

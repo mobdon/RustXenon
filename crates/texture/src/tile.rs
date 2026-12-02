@@ -118,9 +118,7 @@ pub fn tiled_extent_2d(
 /// Bytes a tiled 3D surface of `width` x `height` x `depth` blocks touches
 /// from its start, `height_aligned` rows (a multiple of 32) per depth
 /// slice: one past the furthest block of the 32x32x4 tile the last block
-/// is in, the furthest tile (as Xenia's `GetTiledAddressUpperBound3D`
-/// bounds it). Its blocks are checked one by one, as 3D addressing
-/// interleaves them. `pitch_blocks` is rounded up to 32.
+/// is in, the furthest tile. `pitch_blocks` is rounded up to 32.
 pub fn tiled_extent_3d(
     width: u32,
     height: u32,
@@ -143,14 +141,17 @@ pub fn tiled_extent_3d(
         last_tile(height, TILE_BLOCKS),
     );
     let z0 = last_tile(depth, TILE_DEPTH);
-    let mut end = 0;
-    for z in z0..z0 + TILE_DEPTH {
-        for y in y0..y0 + TILE_BLOCKS {
-            for x in x0..x0 + TILE_BLOCKS {
-                end = end.max(tiled_offset_3d(x, y, z, pitch, height_aligned, log2));
-            }
-        }
-    }
+    // Each field of a [`tiled_offset_3d`] address takes coordinate bits of
+    // its own, so the tile's furthest block sets every field at its
+    // highest: x bits 0..2, y bits 1..2 and z bits 0..1 (all of the inner
+    // index), y bit 0 (y_lsb), y bit 4 (the tile's second 16-row half, the
+    // higher outer index), y bit 3 that gives bank 1 against the tile's
+    // slice group, and x bits 3..4 that give pipe 3 against that bank.
+    let bank_row = 1 ^ ((z0 >> 2) & 1);
+    let x = x0 | 0b0_1111;
+    let y = y0 | 0b1_0111 | (bank_row << 3);
+    let z = z0 | (TILE_DEPTH - 1);
+    let end = tiled_offset_3d(x, y, z, pitch, height_aligned, log2);
     u32::try_from(end + u64::from(bytes_per_block))
         .map_err(|_| Error::BadLayout("tiled surface larger than 4 GiB"))
 }
@@ -399,6 +400,61 @@ mod tests {
         );
         assert_eq!(tiled_extent_2d(0, 5, 32, 4).unwrap(), 0);
         assert!(tiled_extent_2d(1, 1, 32, 12).is_err());
+    }
+
+    /// Hand-computed with the Tiled3D terms of `hand_computed_3d_offsets`
+    /// at the last tile's furthest block, then one block on:
+    ///   addr = (y&1)<<4 | pipe<<6 | bank<<11 | oib&15 | ((oib>>4)&1)<<5
+    ///          | ((oib>>5)&7)<<8 | (oib>>8)<<12
+    #[test]
+    fn extent_3d_bounds() {
+        // 32x32x4 of 4-byte blocks: block (15, 31, 3), outer 1<<7, inner
+        // 127, oib 255<<2 = 1020, bank 1, pipe 3: 16 + 192 + 2048 + 12 + 32
+        // + 1792 + 12288 = 16380, + 4. One whole tile, 4096 blocks.
+        assert_eq!(tiled_extent_3d(32, 32, 4, 32, 32, 4).unwrap(), 16384);
+        // One 1-byte block still ends its tile: oib 255, 4095 + 1.
+        assert_eq!(tiled_extent_3d(1, 1, 1, 32, 32, 1).unwrap(), 4096);
+        // A fifth slice is in slice group 1, so bank 1 needs y bit 3 clear:
+        // block (15, 23, 7), outer (2 + 1)<<7, oib 511<<2 = 2044 -> 32764, + 4.
+        assert_eq!(tiled_extent_3d(32, 32, 5, 32, 32, 4).unwrap(), 32768);
+        // Pitch 64 with only the first tile column used: outer (1 * 2)<<7,
+        // oib 383<<2 = 1532 -> 5<<12 + 1792 + 32 + 12 + 2048 + 192 + 16 =
+        // 24572, + 4: the end of the third 32x16x4 half tile.
+        assert_eq!(tiled_extent_3d(32, 32, 1, 64, 32, 4).unwrap(), 24576);
+        assert_eq!(tiled_extent_3d(0, 5, 5, 32, 32, 4).unwrap(), 0);
+        assert!(tiled_extent_3d(1, 1, 1, 32, 31, 4).is_err());
+    }
+
+    /// The furthest block that `tiled_extent_3d` picks is the furthest of
+    /// every block of the last tile, for each block size and tile position.
+    #[test]
+    fn extent_3d_is_the_last_tiles_furthest_block() {
+        for log2 in 0..=4u32 {
+            let bpb = 1u32 << log2;
+            for (w, h, d, pitch, rows) in [
+                (1, 1, 1, 32, 32),
+                (37, 5, 3, 64, 32),
+                (64, 33, 5, 64, 64),
+                (100, 70, 9, 128, 96),
+                (32, 32, 8, 32, 32),
+            ] {
+                let tile = |v: u32, size: u32| (v - 1) & !(size - 1);
+                let (x0, y0, z0) = (tile(w, 32), tile(h, 32), tile(d, 4));
+                let mut far = 0;
+                for z in z0..z0 + 4 {
+                    for y in y0..y0 + 32 {
+                        for x in x0..x0 + 32 {
+                            far = far.max(tiled_offset_3d(x, y, z, pitch, rows, log2));
+                        }
+                    }
+                }
+                assert_eq!(
+                    u64::from(tiled_extent_3d(w, h, d, pitch, rows, bpb).unwrap()),
+                    far + u64::from(bpb),
+                    "{w}x{h}x{d} pitch {pitch} rows {rows} bpb {bpb}"
+                );
+            }
+        }
     }
 
     fn pattern(len: usize) -> Vec<u8> {
