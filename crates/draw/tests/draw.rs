@@ -485,6 +485,100 @@ fn stacked_and_3d_textures_sample_their_slices() {
     assert!(near(mid, [135, 120, 0, 255], 1), "{mid:?}");
 }
 
+/// Texel (x, y) of face `face` of [`cube_8888`]'s cube.
+fn cube_texel(face: u32, x: u32, y: u32) -> [u8; 4] {
+    [(x * 8) as u8, (y * 8) as u8, (face * 40) as u8, 255]
+}
+
+/// Writes a tiled 32x32 8_8_8_8 cube, face after face a 4 KB page each,
+/// at `TEXTURE` and returns its fetch constant (point filters, clamped).
+fn cube_8888(mem: &mut xenon_gpu::SliceMemory) -> [u32; 6] {
+    let n = STACK_SIZE;
+    for face in 0..6 {
+        let linear: Vec<u8> = (0..n * n)
+            .flat_map(|i| cube_texel(face, i % n, i / n))
+            .collect();
+        let mut tiled = tile::tile_2d(&linear, n, n, n, 4).unwrap();
+        endian::swap_in_place(&mut tiled, xenon_texture::Endian::K8in32);
+        mem.data[(TEXTURE + face * 0x1000) as usize..][..tiled.len()].copy_from_slice(&tiled);
+    }
+    let swizzle_rgba = (1 << 3) | (2 << 6) | (3 << 9);
+    let clamp_xyz = (2 << 10) | (2 << 13) | (2 << 16);
+    [
+        2 | clamp_xyz | ((n >> 5) << 22) | (1 << 31), // tiled
+        6 | (2 << 6) | TEXTURE,                       // 8_8_8_8, k8in32
+        (n - 1) | ((n - 1) << 13),
+        swizzle_rgba << 1, // point filters
+        0,
+        3 << 9, // cube
+    ]
+}
+
+/// A cube fetch at (1 + u, 1 + v, face) over a 32x32 quad reads texel
+/// (x, y) of that face, for each of the six faces: the direction the
+/// shader makes of the face coordinates lands on the host cube's layer in
+/// the guest's face order and orientation. The six faces upload once.
+#[test]
+fn cube_fetch_samples_each_face() {
+    let Some(mut d) = drawer() else { return };
+    let mut mem = memory();
+    let n = STACK_SIZE;
+    let cube = cube_8888(&mut mem);
+    let draw = |d: &mut TestDrawer, mem: &mut xenon_gpu::SliceMemory, face: u32, fetch| {
+        let q = n as f32;
+        let verts: Vec<u32> = [(0.0, 0.0), (q, 0.0), (q, q), (0.0, q)]
+            .iter()
+            .flat_map(|&(x, y)| [x, y, 0.0, 1.0 + x / q, 1.0 + y / q, face as f32 + 0.5].map(f))
+            .collect();
+        mem.write_words(VERTS, &verts);
+        let mut s = Stream::default();
+        s.setup()
+            .resolve(mem, W, H, false, Some((rgba(CLEAR), 0)))
+            .shader(false, &vs_uvw())
+            .shader(true, &ps_cube(1))
+            .vertex_fetch(0, VERTS, 24)
+            .regs(SHADER_CONSTANT_FETCH + 6, fetch)
+            .draw_auto(PRIM_QUAD_LIST, 4);
+        let report = run(d, &s, mem);
+        assert_eq!(report.draws, 1, "{report:?}");
+        assert!(report.unsupported.is_empty(), "{report:?}");
+        let img = d.read_render_target(COLOR_KEY, 0, 0, W, H).unwrap();
+        (report, img)
+    };
+    for face in 0..6 {
+        let (report, img) = draw(&mut d, &mut mem, face, &cube);
+        let uploaded = u32::from(face == 0);
+        let six = (uploaded, u64::from(uploaded * 6 * n * n * 4));
+        let uploads = report.timings.uploads_by_format[0];
+        assert_eq!(uploads, six, "face {face}: {report:?}");
+        for (x, y) in (0..n).flat_map(|y| (0..n).map(move |x| (x, y))) {
+            let want = cube_texel(face, x, y);
+            assert_eq!(px(&img, W, x, y), want, "face {face} ({x}, {y})");
+        }
+    }
+
+    // A cube fetch of a 2D texture samples zeros, with a warning.
+    let mut flat = cube;
+    flat[5] = 1 << 9;
+    let (report, img) = draw(&mut d, &mut mem, 0, &flat);
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("not a square cube")),
+        "{report:?}"
+    );
+    assert_eq!(px(&img, W, 3, 5), [0, 0, 0, 0]);
+
+    // A 2D fetch of the cube reads face 0 alone, another texture.
+    uv_quad(&mut mem, n);
+    let (report, img) = draw_quad(&mut d, &mut mem, (&vs_uv(), &ps_texture(1)), &cube);
+    assert_eq!(report.draws, 1, "{report:?}");
+    let face = (1, u64::from(n * n * 4));
+    assert_eq!(report.timings.uploads_by_format[0], face, "{report:?}");
+    assert_eq!(px(&img, W, 3, 5), cube_texel(0, 3, 5));
+}
+
 /// Size of the stacked test textures' slices.
 const STACK_SIZE: u32 = 32;
 /// The colours of [`stacked_8888`]'s two slices.

@@ -1534,7 +1534,7 @@ struct PipelineKey {
     )>,
     cull: (wgpu::FrontFace, Option<wgpu::Face>),
     /// The texture slots, as [`key_bits`] gives them.
-    textures: u64,
+    textures: u128,
 }
 
 /// The [`Drawer::pipelines`] entry the last draw found, so the next draw
@@ -1766,11 +1766,11 @@ struct Manifest {
 
 /// A draw's texture slot mask and its slots' views and samplers, in slot
 /// order.
-type TextureGroupKey = (u64, Vec<(wgpu::TextureView, wgpu::Sampler)>);
+type TextureGroupKey = (u128, Vec<(wgpu::TextureView, wgpu::Sampler)>);
 
 /// A draw's texture slot mask, and the fetch constants of those slots with
 /// each slot's packed fetch filter overrides ([`pack_filters`]).
-type TextureSetKey = (u64, Vec<([u32; 6], u32)>);
+type TextureSetKey = (u128, Vec<([u32; 6], u32)>);
 
 /// The [`Drawer::texture_sets`] entry the last draw bound: the next draw
 /// with the same key binds it without a lookup while the entry is valid
@@ -1804,30 +1804,45 @@ type TextureSet = (
     u64,
 );
 
-/// The views group 1 binds for texture `view` in a slot whose fetches are
-/// 3D or stacked (`volume`) or 2D, as the shaders declare them (see
-/// [`ShaderInfo::textures_3d_or_stacked`]): a 2D slot's texture is a
-/// `texture_2d` already ([`host_shape`]); a 3D-or-stacked slot binds a
+/// The views group 1 binds for texture `view` in a slot of `kind`, as the
+/// shaders declare them (see [`ShaderInfo::textures_3d_or_stacked`] and
+/// [`ShaderInfo::textures_cube`]): a 2D slot's texture is a `texture_2d`
+/// already ([`host_shape`]); a 3D-or-stacked slot binds a
 /// `texture_2d_array` of every slice and a `texture_3d`, with `zeros` (a
-/// 1x1 2D and a 1x1x1 3D view) as the one the texture is not.
+/// 1x1 2D, a 1x1x1 3D and a 1x1 six-layer view) as the one the texture is
+/// not; a cube slot binds a cube view of the six layers, or of the zeros'
+/// when the texture is not six square layers ([`Drawer::texture`] gives it
+/// zeros then).
 fn slot_views(
     view: &wgpu::TextureView,
-    volume: bool,
-    (zero, zero_volume): (&wgpu::TextureView, &wgpu::TextureView),
+    kind: Slot,
+    (zero, zero_volume, zero_cube): (&wgpu::TextureView, &wgpu::TextureView, &wgpu::TextureView),
 ) -> (wgpu::TextureView, Option<wgpu::TextureView>) {
-    if !volume {
-        return (view.clone(), None);
-    }
-    let as_array = |t: &wgpu::Texture| {
+    let as_view = |t: &wgpu::Texture, dimension| {
         t.create_view(&wgpu::TextureViewDescriptor {
-            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            dimension: Some(dimension),
             ..Default::default()
         })
     };
     let texture = view.texture();
-    match texture.dimension() {
-        wgpu::TextureDimension::D3 => (as_array(zero.texture()), Some(view.clone())),
-        _ => (as_array(texture), Some(zero_volume.clone())),
+    match kind {
+        Slot::Plane => (view.clone(), None),
+        Slot::Cube => {
+            let s = texture.size();
+            let six = s.depth_or_array_layers == 6 && s.width == s.height;
+            let t = if six { texture } else { zero_cube.texture() };
+            (as_view(t, wgpu::TextureViewDimension::Cube), None)
+        }
+        Slot::Volume => match texture.dimension() {
+            wgpu::TextureDimension::D3 => (
+                as_view(zero.texture(), wgpu::TextureViewDimension::D2Array),
+                Some(view.clone()),
+            ),
+            _ => (
+                as_view(texture, wgpu::TextureViewDimension::D2Array),
+                Some(zero_volume.clone()),
+            ),
+        },
     }
 }
 
@@ -1888,22 +1903,46 @@ fn translate_words(
 /// bindings are a 2D array and a 3D texture. Bits 0..32 are the slots used.
 const VOLUME_SLOTS_SHIFT: u32 = 32;
 
+/// Bit `CUBE_SLOTS_SHIFT + n` of a draw's texture mask: slot n is fetched
+/// as a cube ([`ShaderInfo::textures_cube`]), so its binding 2n is a cube.
+const CUBE_SLOTS_SHIFT: u32 = 64;
+
+/// How a draw's shaders fetch a texture slot, which decides its host
+/// texture ([`host_shape`]) and group 1 bindings ([`slot_views`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Slot {
+    /// 2D.
+    Plane,
+    /// 3D or stacked.
+    Volume,
+    /// Cube.
+    Cube,
+}
+
 /// The pipeline key's fields that come from the two stages' translations:
 /// the interpolators the pixel stage reads and the vertex stage does not
 /// write, and the texture slots either fetches (with
-/// [`VOLUME_SLOTS_SHIFT`]'s bits).
-fn key_bits(vs: &ShaderInfo, ps: &ShaderInfo) -> (u16, u64) {
+/// [`VOLUME_SLOTS_SHIFT`]'s and [`CUBE_SLOTS_SHIFT`]'s bits).
+fn key_bits(vs: &ShaderInfo, ps: &ShaderInfo) -> (u16, u128) {
     let volume = vs.textures_3d_or_stacked | ps.textures_3d_or_stacked;
+    let cube = vs.textures_cube | ps.textures_cube;
     (
         ps.interpolators_read & !vs.interpolators_written,
-        u64::from(vs.textures_used | ps.textures_used) | u64::from(volume) << VOLUME_SLOTS_SHIFT,
+        u128::from(vs.textures_used | ps.textures_used)
+            | u128::from(volume) << VOLUME_SLOTS_SHIFT
+            | u128::from(cube) << CUBE_SLOTS_SHIFT,
     )
 }
 
-/// Whether texture mask `mask` ([`key_bits`]) has slot `n` fetched as 3D
-/// or stacked.
-fn volume_slot(mask: u64, n: u32) -> bool {
-    mask >> (VOLUME_SLOTS_SHIFT + n) & 1 != 0
+/// How texture mask `mask` ([`key_bits`]) has slot `n` fetched.
+fn slot_kind(mask: u128, n: u32) -> Slot {
+    if mask >> (CUBE_SLOTS_SHIFT + n) & 1 != 0 {
+        Slot::Cube
+    } else if mask >> (VOLUME_SLOTS_SHIFT + n) & 1 != 0 {
+        Slot::Volume
+    } else {
+        Slot::Plane
+    }
 }
 
 /// Whether a draw with these translations could ask for `key`: the key's
@@ -2328,7 +2367,7 @@ pub struct Drawer {
     pipeline_uses: u64,
     pipeline_cap: usize,
     pipeline_drops: u64,
-    texture_layouts: HashMap<u64, (wgpu::BindGroupLayout, wgpu::PipelineLayout)>,
+    texture_layouts: HashMap<u128, (wgpu::BindGroupLayout, wgpu::PipelineLayout)>,
     group0: wgpu::BindGroupLayout,
     clear_layout: wgpu::BindGroupLayout,
     clear_module: wgpu::ShaderModule,
@@ -2518,6 +2557,9 @@ pub struct Drawer {
     /// 1x1x1 3D texture of zeros, the 3D binding of a 3D-or-stacked slot
     /// whose texture is not 3D.
     zero_volume: wgpu::TextureView,
+    /// 1x1 six-layer texture of zeros, bound as a cube in a cube slot
+    /// without a usable cube texture ([`slot_views`]).
+    zero_cube: wgpu::TextureView,
     zero_sampler: wgpu::Sampler,
     /// Whether `Rgba32Float` textures can be sampled with filtering; without
     /// it wide formats are uploaded as `Rgba16Float`.
@@ -2968,16 +3010,22 @@ fn decode_key(c: [u32; 6]) -> [u32; 6] {
 /// the fetch type, which is 2 in every texture fetch constant.
 const VOLUME_MEMO_BIT: u32 = 1;
 
-/// The [`Drawer::texture_memo`] key of fetch constant `c` in a slot
-/// fetched as 3D or stacked (`volume`) or as 2D. The two decode different
-/// textures of one stacked constant ([`host_shape`]), so a 3D-or-stacked
-/// fetch's key sets [`VOLUME_MEMO_BIT`], which [`decode_key`] keeps for the
-/// texture cache. No 2D fetch's key has it: only texture fetch constants
-/// (type 2) are looked up.
-fn memo_key(c: [u32; 6], volume: bool) -> [u32; 6] {
+/// Bit of fetch constant dword 0 that [`memo_key`] clears: the high bit of
+/// the fetch type.
+const CUBE_MEMO_BIT: u32 = 2;
+
+/// The [`Drawer::texture_memo`] key of fetch constant `c` in a slot of
+/// `kind`. The kinds decode different textures of one stacked or cube
+/// constant ([`host_shape`]), so a 3D-or-stacked fetch's key sets
+/// [`VOLUME_MEMO_BIT`] and a cube fetch's clears [`CUBE_MEMO_BIT`], which
+/// [`decode_key`] keeps for the texture cache. No 2D fetch's key has either
+/// change: only texture fetch constants (type 2) are looked up.
+fn memo_key(c: [u32; 6], kind: Slot) -> [u32; 6] {
     let mut key = c;
-    if volume {
-        key[0] |= VOLUME_MEMO_BIT;
+    match kind {
+        Slot::Plane => {}
+        Slot::Volume => key[0] |= VOLUME_MEMO_BIT,
+        Slot::Cube => key[0] &= !CUBE_MEMO_BIT,
     }
     key
 }
@@ -4093,14 +4141,14 @@ impl Drawer {
         });
         let zero_sampler = device.create_sampler(&Default::default());
         // wgpu zero-initialises new textures, so nothing is written.
-        let zero = |dimension| {
+        let zero = |dimension, depth_or_array_layers| {
             device
                 .create_texture(&wgpu::TextureDescriptor {
                     label: Some("zero texture"),
                     size: wgpu::Extent3d {
                         width: 1,
                         height: 1,
-                        depth_or_array_layers: 1,
+                        depth_or_array_layers,
                     },
                     mip_level_count: 1,
                     sample_count: 1,
@@ -4111,8 +4159,9 @@ impl Drawer {
                 })
                 .create_view(&Default::default())
         };
-        let zero_texture = zero(wgpu::TextureDimension::D2);
-        let zero_volume = zero(wgpu::TextureDimension::D3);
+        let zero_texture = zero(wgpu::TextureDimension::D2, 1);
+        let zero_volume = zero(wgpu::TextureDimension::D3, 1);
+        let zero_cube = zero(wgpu::TextureDimension::D2, 6);
         let submitter = Submitter::new(device.clone(), queue.clone());
         let mut d = Drawer {
             gpu_adapter: adapter.clone(),
@@ -4217,6 +4266,7 @@ impl Drawer {
             max_buffer: limits.max_buffer_size,
             zero_texture,
             zero_volume,
+            zero_cube,
             zero_sampler,
             float32_filterable: required_features.contains(wgpu::Features::FLOAT32_FILTERABLE),
             clamp_to_border: required_features
@@ -4983,7 +5033,7 @@ impl Drawer {
             at += len;
         }
         let keep = std::mem::replace(&mut self.float32_filterable, float32);
-        let shape = host_shape(&fetch, false);
+        let shape = host_shape(&fetch, Slot::Plane);
         let decoded = self.decode_levels(&fetch, shape, bytes, base, base_len, &mips);
         self.float32_filterable = keep;
         let (host, levels, gpu) = decoded?;
@@ -7497,7 +7547,7 @@ impl Drawer {
 
     /// The texture bind group layout of draws with texture mask `mask`
     /// ([`key_bits`]), and their pipeline layout.
-    fn texture_layout(&mut self, mask: u64) -> (wgpu::BindGroupLayout, wgpu::PipelineLayout) {
+    fn texture_layout(&mut self, mask: u128) -> (wgpu::BindGroupLayout, wgpu::PipelineLayout) {
         let (device, group0) = (&self.device, &self.group0);
         self.texture_layouts
             .entry(mask)
@@ -7516,11 +7566,13 @@ impl Drawer {
                 };
                 let mut entries = Vec::new();
                 for n in (0..32).filter(|n| mask & (1 << n) != 0) {
-                    if volume_slot(mask, n) {
-                        entries.push(texture(2 * n, V::D2Array));
-                        entries.push(texture(xenon_shader::TEXTURE_3D_BINDING + n, V::D3));
-                    } else {
-                        entries.push(texture(2 * n, V::D2));
+                    match slot_kind(mask, n) {
+                        Slot::Plane => entries.push(texture(2 * n, V::D2)),
+                        Slot::Volume => {
+                            entries.push(texture(2 * n, V::D2Array));
+                            entries.push(texture(xenon_shader::TEXTURE_3D_BINDING + n, V::D3));
+                        }
+                        Slot::Cube => entries.push(texture(2 * n, V::Cube)),
                     }
                     entries.push(wgpu::BindGroupLayoutEntry {
                         binding: 2 * n + 1,
@@ -7747,7 +7799,7 @@ impl Drawer {
     /// [`Drawer::texture_groups`] or made and kept there.
     fn texture_group(
         &mut self,
-        tex_mask: u64,
+        tex_mask: u128,
         textures: Vec<(wgpu::TextureView, wgpu::Sampler)>,
         g1_layout: &wgpu::BindGroupLayout,
     ) -> wgpu::BindGroup {
@@ -7759,9 +7811,9 @@ impl Drawer {
             }
             Entry::Vacant(v) => {
                 let slots: Vec<u32> = (0..32).filter(|n| tex_mask & (1 << n) != 0).collect();
-                let zeros = (&self.zero_texture, &self.zero_volume);
+                let zeros = (&self.zero_texture, &self.zero_volume, &self.zero_cube);
                 let views: Vec<_> = (slots.iter().zip(&v.key().1))
-                    .map(|(&n, (view, _))| slot_views(view, volume_slot(tex_mask, n), zeros))
+                    .map(|(&n, (view, _))| slot_views(view, slot_kind(tex_mask, n), zeros))
                     .collect();
                 let mut entries = Vec::new();
                 for ((&n, (_, sampler)), (view, view_3d)) in
@@ -7843,13 +7895,13 @@ impl Drawer {
     /// texture fetch constant, or whose texture cannot be read or decoded,
     /// gets a 1x1 texture of zeros (as Xenia binds its null image) and a
     /// warning, so the draw still happens. `filters`: the fetch
-    /// instruction's filter overrides of the slot; `volume`: its fetches
-    /// are 3D or stacked, not 2D ([`host_shape`]).
+    /// instruction's filter overrides of the slot; `kind`: how they fetch
+    /// it ([`host_shape`]).
     fn texture(
         &mut self,
         n: u32,
         filters: Option<[u8; 4]>,
-        volume: bool,
+        kind: Slot,
         mem: &mut Tracked,
         report: &mut Report,
     ) -> Result<(wgpu::TextureView, wgpu::Sampler), Skip> {
@@ -7861,12 +7913,18 @@ impl Drawer {
         }
         let sampler = self.sampler(&fetch, filters, report);
         // Nothing of a 3D texture binds as 2D, so it is not decoded.
-        if fetch.dimension == xenon_texture::Dimension::D3 && !volume {
+        if fetch.dimension == xenon_texture::Dimension::D3 && kind == Slot::Plane {
             report.warn("3D texture fetched as 2D drawn with zeros");
             return Ok((self.zero_texture.clone(), sampler));
         }
-        let shape = host_shape(&fetch, volume);
-        let constant = memo_key(raw, volume);
+        // A cube view needs six square faces.
+        let cube = fetch.dimension == xenon_texture::Dimension::Cube;
+        if kind == Slot::Cube && !(cube && fetch.width() == fetch.height()) {
+            report.warn("texture that is not a square cube fetched as a cube drawn with zeros");
+            return Ok((self.zero_cube.clone(), sampler));
+        }
+        let shape = host_shape(&fetch, kind);
+        let constant = memo_key(raw, kind);
         let suspect = self.texture_suspect.remove(&constant);
         if let Some(m) = self.texture_memo.get_mut(&constant) {
             m.used = self.replays;
@@ -7910,8 +7968,16 @@ impl Drawer {
         };
         if let Ok(len) = xenon_texture::bytes_needed(&fetch) {
             let end = addr + len as u64;
-            // A kept view is one 2D layer whichever way it is fetched.
-            if let Some((view, lo, hi)) = self.kept_texture(&fetch, raw, addr, end, mem)? {
+            // A kept view is one 2D layer whichever way it is fetched; a
+            // cube's faces come from guest memory (synced below).
+            // shortcut: a cube whose faces were resolves the drawer keeps
+            // reads their written-back guest bytes, at guest resolution;
+            // copy the kept views into the faces if a title draws to one.
+            let kept = match kind {
+                Slot::Cube => None,
+                _ => self.kept_texture(&fetch, raw, addr, end, mem)?,
+            };
+            if let Some((view, lo, hi)) = kept {
                 self.timings.textures_kept += 1;
                 self.timings.kept_bytes += hi - lo;
                 let m = TextureMemo::new(view.clone(), vec![(lo, hi)], None, vec![], self.replays);
@@ -9099,9 +9165,11 @@ impl Drawer {
         let filters =
             |n: u32| vs_i.texture_filters[n as usize].or(ps_i.texture_filters[n as usize]);
         let both = vs_i.textures_used & ps_i.textures_used;
-        if both & (vs_i.textures_3d_or_stacked ^ ps_i.textures_3d_or_stacked) != 0 {
+        if both & (vs_i.textures_3d_or_stacked ^ ps_i.textures_3d_or_stacked) != 0
+            || both & (vs_i.textures_cube ^ ps_i.textures_cube) != 0
+        {
             return unsupported(
-                "texture slot fetched as 2D by one stage, 3D or stacked by the other",
+                "texture slot fetched as 2D by one stage, 3D or stacked by the other, or as a cube by one",
             );
         }
         let differ = (0..32)
@@ -9453,8 +9521,8 @@ impl Drawer {
         let mut textures = Vec::new();
         if set.is_none() {
             for n in (0..32).filter(|n| tex_mask & (1 << n) != 0) {
-                let volume = volume_slot(tex_mask, n);
-                textures.push(self.texture(n, filters(n), volume, mem, report)?);
+                let kind = slot_kind(tex_mask, n);
+                textures.push(self.texture(n, filters(n), kind, mem, report)?);
             }
         }
         self.timings.textures += lap(&mut t);
@@ -9542,7 +9610,7 @@ impl Drawer {
             // (Slots without a texture fetch constant read no memory.)
             let memo_keys: Vec<[u32; 6]> = (0..32)
                 .filter(|n| tex_mask & (1 << n) != 0)
-                .map(|n| memo_key(self.regs.fetch_constant(n), volume_slot(tex_mask, n)))
+                .map(|n| memo_key(self.regs.fetch_constant(n), slot_kind(tex_mask, n)))
                 .collect();
             let found = constants.iter().zip(&memo_keys).all(|((c, _), k)| {
                 xenon_texture::TextureFetch::decode(*c).fetch_type != 2
@@ -11103,21 +11171,22 @@ fn fits_host(
     }
 }
 
-/// The host texture a slot fetched as 3D or stacked (`volume`) or as 2D
-/// decodes `fetch` to: its dimension and depth or array layers. A 3D
-/// texture is 3D with its depth slices. A stacked texture is a 2D array of
-/// every slice for a 3D-or-stacked fetch; a 2D fetch reads only slice 0,
-/// so for it the texture is that slice alone ([`PLANE`]), as it was before
-/// 3D and stacked fetches were bound. Guest sizes (at most 2048 x 2048 x
-/// 1024, 64 slices) fit a full WebGPU adapter's limits, not every downlevel
-/// one: [`fits_host`] checks before upload.
-// shortcut: a cube texture is face 0 alone, a 2D texture, as cube fetches
-// are not translated; upload all six faces as a cube once they are.
-fn host_shape(fetch: &xenon_texture::TextureFetch, volume: bool) -> (wgpu::TextureDimension, u32) {
+/// The host texture a slot of `kind` decodes `fetch` to: its dimension
+/// and depth or array layers. A 3D texture is 3D with its depth slices. A
+/// stacked texture is a 2D array of every slice for a 3D-or-stacked fetch,
+/// and a cube texture the six faces for a cube fetch; a 2D fetch reads
+/// only slice or face 0, so for it the texture is that layer alone
+/// ([`PLANE`]), as it was before 3D, stacked and cube fetches were bound.
+/// Guest sizes (at most 2048 x 2048 x 1024, 64 slices) fit a full WebGPU
+/// adapter's limits, not every downlevel one: [`fits_host`] checks before
+/// upload.
+fn host_shape(fetch: &xenon_texture::TextureFetch, kind: Slot) -> (wgpu::TextureDimension, u32) {
     use xenon_texture::Dimension;
-    match fetch.dimension {
-        Dimension::D3 => (wgpu::TextureDimension::D3, fetch.depth()),
-        Dimension::D2OrStacked if volume => (wgpu::TextureDimension::D2, fetch.depth()),
+    match (fetch.dimension, kind) {
+        (Dimension::D3, _) => (wgpu::TextureDimension::D3, fetch.depth()),
+        (Dimension::D2OrStacked, Slot::Volume) | (Dimension::Cube, Slot::Cube) => {
+            (wgpu::TextureDimension::D2, fetch.depth())
+        }
         _ => PLANE,
     }
 }
