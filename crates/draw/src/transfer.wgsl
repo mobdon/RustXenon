@@ -95,6 +95,9 @@ fn word_color(w: u32) -> vec4<f32> {
             return vec4<f32>(from_7e3(w & 0x3FFu), from_7e3((w >> 10u) & 0x3FFu), from_7e3((w >> 20u) & 0x3FFu), a);
         }
         case 4u: {
+            // shortcut: a 0x8000 field comes back as 0x8001 (snorm has two
+            // -1s), as k_16_16 colour clears do; write through a uint view
+            // if a game clears to it.
             return vec4<f32>(unpack2x16snorm(w), 0.0, 0.0);
         }
         default: {
