@@ -190,6 +190,21 @@ fn export_writes_half_words() {
     });
 }
 
+/// A stream above the physical range (a mirror of it) writes its
+/// physical words.
+#[test]
+fn mirrored_stream_writes_physical_memory() {
+    each_form(|d| {
+        let mut mem = memory();
+        let vs = vs_export(AluSrc::temp(0, swz("xxxx")));
+        let c = stream(0xA000_0000 | STREAM, 2, K_32_FLOAT, ENDIAN_8IN32, false);
+        let report = run_export(d, &mut mem, &vs, c, [0.0; 4], 0, 2);
+        assert!(report.unsupported.is_empty(), "{report:?}");
+        assert!(report.warnings.is_empty(), "{report:?}");
+        assert_eq!(words(&mem, 3), [f(0.0), f(1.0), SENTINEL]);
+    });
+}
+
 /// A malformed stream constant (eA.x without its 0b01 top bits) exports
 /// nothing.
 #[test]

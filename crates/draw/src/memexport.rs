@@ -107,7 +107,8 @@ fn log_words(capacity: u32) -> u32 {
 
 /// The guest writes in an export log read back (see
 /// [`xenon_shader::MEMEXPORT_HEADER_WORDS`]), in log order: the physical
-/// byte address and bytes of each entry's written bytes (its mask is whole
+/// byte address (the logged one in [`PHYSICAL_MASK`], as other guest GPU
+/// addresses are) and bytes of each entry's written bytes (its mask is whole
 /// bytes, one run of them). Also the entries the shader made past the
 /// log's capacity, which were dropped.
 pub(crate) fn log_writes(words: &[u32]) -> (Vec<(u32, Vec<u8>)>, u32) {
@@ -127,7 +128,10 @@ pub(crate) fn log_writes(words: &[u32]) -> (Vec<(u32, Vec<u8>)>, u32) {
                 .filter(|k| (mask >> (8 * k)) & 0xFF == 0xFF)
                 .collect();
             let (&first, &last) = (written.first()?, written.last()?);
-            Some((addr + first as u32, bytes[first..=last].to_vec()))
+            Some((
+                (addr & PHYSICAL_MASK) + first as u32,
+                bytes[first..=last].to_vec(),
+            ))
         })
         .collect();
     (writes, made - kept as u32)
@@ -218,10 +222,7 @@ impl Drawer {
             writes.iter().map(|w| w.0).min(),
             writes.iter().map(|w| w.0 + w.1.len() as u32).max(),
         ) {
-            let (lo, hi) = (u64::from(lo & PHYSICAL_MASK), u64::from(hi & PHYSICAL_MASK));
-            if lo < hi {
-                self.sync(mem, lo, hi)?;
-            }
+            self.sync(mem, u64::from(lo), u64::from(hi))?;
         }
         for (addr, bytes) in &writes {
             if !mem.write_bytes(*addr, bytes) {
@@ -344,6 +345,14 @@ mod tests {
                 (0x20A, vec![0xCC, 0xDD]),
             ]
         );
+    }
+
+    /// An address above the physical range (a mirror the guest maps) is
+    /// written in it, as other guest GPU addresses are read.
+    #[test]
+    fn log_writes_mask_to_physical_addresses() {
+        let words = log(1, 1, &[[0xA000_0100, 0x00BB_0000, 0x00FF_0000]]);
+        assert_eq!(log_writes(&words).0, vec![(0x102, vec![0xBB])]);
     }
 
     #[test]
