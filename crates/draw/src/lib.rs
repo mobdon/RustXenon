@@ -1647,7 +1647,9 @@ fn transferable(a: TargetFormat, b: TargetFormat) -> bool {
     // 2_10_10_10 and its 7e3 float form: one 10:10:10:2 word, which games
     // reinterpret in place (draw 7e3, resolve the raw bits as 2_10_10_10).
     // shortcut: only between the two formats, not 7e3 to 7e3 at another
-    // pitch or sample count; widen when a capture needs that resample.
+    // pitch or sample count (which changed a captured frame once); widen
+    // when a capture needs that resample: `a == b` takes the same-format
+    // copy the fixed-point formats below use.
     let ten = |f: TargetFormat| matches!(f, TargetFormat::Rgb10a2 | TargetFormat::Float7e3);
     // A fixed-point target cleared through a 4x MSAA view at half its
     // pitch (one clear rectangle for most of a light buffer) must see the
@@ -7044,12 +7046,14 @@ impl Drawer {
             ("transfer_20e4", if float20e4 { 1.0 } else { 0.0 }),
             ("transfer_bit", f64::from(bit)),
         ];
-        // transfer.wgsl's word layouts; Rgba16Float only hosts 7e3 here,
-        // and snorm16 only goes to its own format (`transferable`).
+        // transfer.wgsl's word layouts; Rgba16Float only hosts 7e3 here
+        // (`transferable`). A target to one of its own host format needs
+        // no word: the texel is copied as it is (SAME_FORMAT).
+        const SAME_FORMAT: f64 = 3.0;
         let word = |f: wgpu::TextureFormat| match f {
+            _ if src == dst => SAME_FORMAT,
             wgpu::TextureFormat::Rgb10a2Unorm => 1.0,
             wgpu::TextureFormat::Rgba16Float => 2.0,
-            wgpu::TextureFormat::Rg16Snorm | wgpu::TextureFormat::Rgba16Snorm => 3.0,
             _ => 0.0,
         };
         let color_constants = [("src_word", word(src)), ("dst_word", word(dst))];
@@ -8922,9 +8926,15 @@ impl Drawer {
                 report.warn("blending into a 16-bit snorm render target drawn without blending");
                 blends[rt] = None;
             }
-            if color[rt].is_some_and(|k| k.format.is_snorm16())
-                && formats::fixed16_output_scale(blends[rt]).is_none()
-            {
+            // shortcut: other blends whose factors read a texel (alpha
+            // blending, SrcAlpha / OneMinusSrcAlpha, as a captured shadow
+            // and blur chain draws) run on the value / 32 and take the
+            // factor 32 times too small; emulate the blend in the shader
+            // (Xenia's ROV path) if a game depends on it.
+            if color[rt].is_some_and(|k| {
+                k.format.is_snorm16()
+                    && formats::fixed16_output_scale(k.format, blends[rt]).is_none()
+            }) {
                 report.warn("16-bit fixed-point blend of texel factors drawn on values / 32");
             }
         }
@@ -11032,6 +11042,9 @@ fn decode_level(
     bc: bool,
     float32: bool,
 ) -> Result<(wgpu::TextureFormat, u32, u32, Vec<u8>), xenon_texture::Error> {
+    // shortcut: 3D and stacked textures get only this base level
+    // (xenon_texture::mip_level refuses them), so their LODs past 0 sample
+    // it; decode their mips when a title's volume or array texture has them.
     if bc && dimension == wgpu::TextureDimension::D2 {
         if let Some((format, blocks)) = bc_blocks(fetch, bytes, layers)? {
             return Ok((format, fetch.width(), fetch.height(), blocks));

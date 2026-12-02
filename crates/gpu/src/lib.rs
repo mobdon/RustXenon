@@ -18,7 +18,7 @@ pub mod xenos;
 
 pub use command::{
     zpass_sample_counts, Command, Draw, EventKind, EventWrite, IndexSource, Rect, Resolve,
-    ShaderStage, WaitRegMem, SAMPLE_COUNTS_BYTES,
+    SampleCount, ShaderStage, WaitRegMem, FAKE_SAMPLE_COUNT, SAMPLE_COUNTS_BYTES,
 };
 pub use memory::{GuestRead, SliceMemory, PHYSICAL_MASK};
 pub use recorder::{Error, Recorder, Warning};

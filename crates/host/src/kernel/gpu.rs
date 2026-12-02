@@ -1566,21 +1566,19 @@ mod tests {
     fn occlusion_queries_are_answered() {
         use xenon_gpu::pm4::build::{type0, type3};
         use xenon_gpu::pm4::{PM4_EVENT_WRITE_ZPD, PM4_MEM_WRITE};
+        use xenon_gpu::SampleCount;
         const BEGIN: u32 = 0x3020;
         const END: u32 = 0x3000;
         const ELSEWHERE: u32 = 0x3100;
-        const ZPASS_A: u32 = 16;
         const ENDIAN_8IN32: u32 = 2;
         const PENDING: u32 = 0xFFFF_FEED;
         const ZPD_INITIATOR: u32 = 0x15;
+        let zpass_a = END + SampleCount::ZPassA.bytes().start as u32;
         let sample_count_addr = |a: u32| type0(xenon_gpu::regs::RB_SAMPLE_COUNT_ADDR, &[a]);
         let words = [
             sample_count_addr(BEGIN),
             type3(PM4_EVENT_WRITE_ZPD, &[ZPD_INITIATOR]),
-            type3(
-                PM4_MEM_WRITE,
-                &[(END + ZPASS_A) | ENDIAN_8IN32, PENDING, PENDING],
-            ),
+            type3(PM4_MEM_WRITE, &[zpass_a | ENDIAN_8IN32, PENDING, PENDING]),
             sample_count_addr(END),
             type3(PM4_EVENT_WRITE_ZPD, &[ZPD_INITIATOR]),
             sample_count_addr(ELSEWHERE),
@@ -1598,10 +1596,10 @@ mod tests {
             b
         };
         assert_eq!(counts(BEGIN), [0; xenon_gpu::SAMPLE_COUNTS_BYTES]);
-        let fake = xenon_gpu::command::FAKE_SAMPLE_COUNT.to_le_bytes();
+        let fake = xenon_gpu::FAKE_SAMPLE_COUNT.to_le_bytes();
         let mut answered = [0; xenon_gpu::SAMPLE_COUNTS_BYTES];
-        answered[..4].copy_from_slice(&fake);
-        answered[ZPASS_A as usize..ZPASS_A as usize + 4].copy_from_slice(&fake);
+        answered[SampleCount::TotalA.bytes()].copy_from_slice(&fake);
+        answered[SampleCount::ZPassA.bytes()].copy_from_slice(&fake);
         assert_eq!(counts(END), answered);
     }
 

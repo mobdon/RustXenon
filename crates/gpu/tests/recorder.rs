@@ -708,24 +708,31 @@ fn event_writes_and_initiator_register() {
 /// in one word only, is zeroed.
 #[test]
 fn occlusion_query_sample_counts() {
+    use SampleCount as W;
     const PENDING: [u8; 4] = [0xFF, 0xFF, 0xFE, 0xED];
-    let marked = |words: [usize; 2]| {
+    let marked = |words: [W; 2]| {
         let mut c = [0x11; SAMPLE_COUNTS_BYTES];
         for w in words {
-            c[4 * w..4 * w + 4].copy_from_slice(&PENDING);
+            c[w.bytes()].copy_from_slice(&PENDING);
         }
         c
     };
-    let fake = command::FAKE_SAMPLE_COUNT.to_le_bytes();
+    let fake = FAKE_SAMPLE_COUNT.to_le_bytes();
     let mut answered = [0; SAMPLE_COUNTS_BYTES];
-    answered[..4].copy_from_slice(&fake);
-    answered[16..20].copy_from_slice(&fake);
-    // ZPass A and B are words 4 and 5, ZFail A and B words 2 and 3.
-    assert_eq!(zpass_sample_counts(&marked([4, 5])), answered);
-    assert_eq!(zpass_sample_counts(&marked([2, 3])), answered);
+    answered[W::TotalA.bytes()].copy_from_slice(&fake);
+    answered[W::ZPassA.bytes()].copy_from_slice(&fake);
+    assert_eq!(
+        zpass_sample_counts(&marked([W::ZPassA, W::ZPassB])),
+        answered
+    );
+    assert_eq!(
+        zpass_sample_counts(&marked([W::ZFailA, W::ZFailB])),
+        answered
+    );
     let zeros = [0; SAMPLE_COUNTS_BYTES];
     assert_eq!(zpass_sample_counts(&[0x11; SAMPLE_COUNTS_BYTES]), zeros);
-    assert_eq!(zpass_sample_counts(&marked([4, 6])), zeros);
+    let one_word = marked([W::ZPassA, W::StencilFailA]);
+    assert_eq!(zpass_sample_counts(&one_word), zeros);
 }
 
 #[test]
