@@ -2365,6 +2365,8 @@ mod tests {
 
     #[test]
     fn dialled_numbers_are_read_before_the_game_overwrites_them() {
+        // DIALLED is shared: hold off the rig tests, whose frames take it.
+        let (_, _, _l) = rig();
         // The game's record: the result lands on argument slot 0.
         fn game_hash(rt: &Runtime, c: &mut Context) {
             let rec = c.r[3] as u32;
