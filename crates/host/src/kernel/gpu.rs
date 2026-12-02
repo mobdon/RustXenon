@@ -250,6 +250,9 @@ pub struct Gpu {
     /// [`Gpu::note_opcode`]), so a packet the host skips in every frame
     /// costs one log line, not a format and a lock per packet.
     noted: u128,
+    /// Where the title asked the read pointer written back (GPU address;
+    /// none when 0), see [`Gpu::publish_rptr`].
+    pub rptr_writeback: u32,
 }
 
 enum Draw {
@@ -644,6 +647,10 @@ impl Gpu {
                 wptr
             }
         };
+        // The span is copied out, so the title may reuse its ring words now.
+        // A wait below can block on the CPU, and a CPU that waits for ring
+        // space before it clears that memory must see the space first.
+        self.publish_rptr(rt, r);
         let cmds = self.take_commands();
         for w in self.rec.warnings.drain(..) {
             capture::note("gpu", &format!("PM4 stream: {w}"));
@@ -693,6 +700,15 @@ impl Gpu {
             k.extend(cmds);
         }
         r
+    }
+
+    /// Shows the title read pointer `rptr`: in its register and, when the
+    /// title asked for one, at its write-back address.
+    pub fn publish_rptr(&self, rt: &Runtime, rptr: u32) {
+        rt.mem.write_u32(GPU_REGS + 4 * CP_RB_RPTR, rptr);
+        if self.rptr_writeback != 0 {
+            rt.mem.write_u32(gpu_to_cpu(self.rptr_writeback), rptr);
+        }
     }
 
     /// The commands recorded so far. The recorder goes on in a list the
@@ -1555,6 +1571,37 @@ mod tests {
             "{:?}",
             crate::tail()
         );
+    }
+
+    /// A ring wait on memory that the CPU clears only once it sees ring
+    /// space ends: the read pointer (register and write-back) covers the
+    /// recorded span before its commands run. It hung a start when the
+    /// command processor came up late to a full ring.
+    #[test]
+    fn read_pointer_moves_before_a_ring_wait_blocks() {
+        use xenon_gpu::pm4::{build::type3, PM4_WAIT_REG_MEM};
+        const FLAG: u32 = 0x3004;
+        const WRITEBACK: u32 = 0x3100;
+        // Memory, equal: wait until FLAG == 0.
+        let words = type3(PM4_WAIT_REG_MEM, &[0x13, FLAG, 0, !0, 0]);
+        let rt = runtime_with_ring(&words);
+        rt.mem.write_u32(gpu_to_cpu(FLAG), 1);
+        let mut g = Gpu {
+            rptr_writeback: WRITEBACK,
+            ..Gpu::default()
+        };
+        let end = words.len() as u32;
+        let mut polls = 0;
+        let r = g.run_ring(&rt, TEST_RING, TEST_RING_WORDS, 0, end, &mut |_| {
+            polls += 1;
+            assert!(polls < 100, "read pointer never moved during the wait");
+            // The CPU: clears the flag once the ring has room again.
+            let reg = rt.mem.read_u32(GPU_REGS + 4 * CP_RB_RPTR);
+            if reg == end && rt.mem.read_u32(gpu_to_cpu(WRITEBACK)) == end {
+                rt.mem.write_u32(gpu_to_cpu(FLAG), 0);
+            }
+        });
+        assert_eq!(r, end);
     }
 
     /// An occlusion query as D3D issues it: EVENT_WRITE_ZPD at its begin,

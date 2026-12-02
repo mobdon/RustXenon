@@ -422,8 +422,7 @@ fn start_vblank(rt: std::sync::Arc<Runtime>, irq: std::sync::Arc<Mutex<Context>>
 /// from the processor's loop as before) on a context of its own. Runs
 /// until the process ends.
 pub fn start(rt: std::sync::Arc<Runtime>) {
-    use super::gpu::{gpu_to_cpu, Gpu, CP_RB_RPTR, CP_RB_WPTR, STATE};
-    let _ = gpu_to_cpu;
+    use super::gpu::{Gpu, CP_RB_WPTR, STATE};
     std::thread::Builder::new()
         .name(GPU_THREAD.into())
         // It runs the title's interrupt callback (and DPCs it inserts).
@@ -592,14 +591,12 @@ pub fn start(rt: std::sync::Arc<Runtime>) {
                     let words = ring_words(log2);
                     let w = rt.mem.read_u32(GPU_REGS + 4 * CP_RB_WPTR) % words;
                     super::gpu::STATE.store(1, Ordering::Relaxed);
+                    gpu.rptr_writeback = wb;
                     if rptr != w {
                         rptr = gpu.run_ring(&rt, ring, words, rptr, w, &mut idle);
                         capture.after_ring(&rt, &mut gpu);
                     }
-                    rt.mem.write_u32(GPU_REGS + 4 * CP_RB_RPTR, rptr);
-                    if wb != 0 {
-                        rt.mem.write_u32(gpu_to_cpu(wb), rptr);
-                    }
+                    gpu.publish_rptr(&rt, rptr);
                 }
                 for (r, v) in fixed {
                     rt.mem.write_u32(GPU_REGS + 4 * r, v);
