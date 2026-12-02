@@ -171,6 +171,13 @@ pub fn bytes_needed(fetch: &TextureFetch) -> Result<usize, Error> {
     Ok(base_layout(fetch)?.total_extent)
 }
 
+/// Bytes from one array slice of the base level (a stacked slice or cube
+/// face) to the next, as [`decode_layers`] reads them: for callers that
+/// take a slice's blocks as they are (block-compressed uploads).
+pub fn slice_stride(fetch: &TextureFetch) -> Result<usize, Error> {
+    Ok(base_layout(fetch)?.slice_stride)
+}
+
 /// Decodes array slice 0 of the base level: endian swap, detile or
 /// pitch-linear copy, format conversion, swizzle. `guest_bytes` start at the
 /// base address; only slice 0's extent must be present.
@@ -853,6 +860,18 @@ mod tests {
         let fetch = TextureFetch::decode(words);
         assert_eq!(fetch.depth(), 3);
         assert_eq!(bytes_needed(&fetch).unwrap(), 2 * 4096 + 15 * 128 + 64);
+        assert_eq!(slice_stride(&fetch), Ok(4096));
+        // 16x40, pitch 64: 64 blocks * 4 bytes * 64 rows (40 tile-aligned).
+        let tall = fetch_words(
+            TextureFormat::K8_8_8_8,
+            Endian::None,
+            false,
+            16,
+            40,
+            64,
+            RGBA,
+        );
+        assert_eq!(slice_stride(&TextureFetch::decode(tall)), Ok(16384));
     }
 
     #[test]

@@ -418,58 +418,18 @@ fn textured_quad_samples_tiled_texture() {
 /// through its nearest-filtered depth. Both decode every slice.
 #[test]
 fn stacked_and_3d_textures_sample_their_slices() {
-    use xenon_shader::asm::*;
-    use xenon_shader::ucode::*;
     let Some(mut d) = drawer() else { return };
     let mut mem = memory();
-    let n = 32u32;
-    let (red, green) = ([255, 0, 0, 255], [0, 255, 0, 255]);
-    let slice_color = |z: u32| if z == 0 { red } else { green };
-    // Two tiled slices, a 4 KB page each.
-    for z in 0..2 {
-        let linear: Vec<u8> = (0..n * n).flat_map(|_| slice_color(z)).collect();
-        let tiled = tile::tile_2d(&linear, n, n, n, 4).unwrap();
-        mem.data[(TEXTURE + z * 0x1000) as usize..][..tiled.len()].copy_from_slice(&tiled);
-    }
-    let q = n as f32;
-    let verts: Vec<u32> = [(0.0, 0.0), (q, 0.0), (q, q), (0.0, q)]
-        .iter()
-        .flat_map(|&(x, y)| [f(x), f(y), f(0.0), f(x / q), f(y / q)])
-        .collect();
-    mem.write_words(VERTS, &verts);
-    let mut tf = TextureFetch::fetch_2d(1, 0, 1);
-    tf.dim = TextureDim::D3OrStacked;
-    tf.src_swizzle = 0b00_01_00; // u, v, u
-    let ps = assemble(
-        &[exec(0, 2, true)],
-        &[
-            Instr::Fetch(FetchInstr::Texture(tf)),
-            export(0, AluSrc::temp(1, SWZ_XYZW)),
-        ],
-    );
-    let swizzle_rgba = (1 << 3) | (2 << 6) | (3 << 9);
-    let clamp_xyz = (2 << 10) | (2 << 13) | (2 << 16);
-    let stacked = [
-        2 | clamp_xyz | ((n >> 5) << 22) | (1 << 31), // tiled
-        6 | (1 << 10) | TEXTURE,                      // 8_8_8_8, stacked
-        (n - 1) | ((n - 1) << 13) | (1 << 26),        // two slices
-        swizzle_rgba << 1,                            // point filters
-        0,                                            // point volume filters
-        1 << 9,                                       // 2D or stacked
-    ];
+    let n = STACK_SIZE;
+    let (red, green) = (STACK_SLICES[0], STACK_SLICES[1]);
+    let slice_color = |z: u32| STACK_SLICES[z as usize];
+    let stacked = stacked_8888(&mut mem);
+    let ps = ps_volume(1);
     let draw = |d: &mut TestDrawer, mem: &mut xenon_gpu::SliceMemory, fetch: &[u32; 6]| {
-        let mut s = Stream::default();
-        s.setup()
-            .resolve(mem, W, H, false, Some((rgba(CLEAR), 0)))
-            .shader(false, &vs_uv())
-            .shader(true, &ps)
-            .vertex_fetch(0, VERTS, 20)
-            .regs(SHADER_CONSTANT_FETCH + 6, fetch)
-            .draw_auto(PRIM_QUAD_LIST, 4);
-        let report = run(d, &s, mem);
+        let (report, img) = draw_quad(d, mem, (&vs_uv(), &ps), fetch);
         assert_eq!(report.draws, 1, "{report:?}");
         assert!(report.unsupported.is_empty(), "{report:?}");
-        d.read_render_target(COLOR_KEY, 0, 0, W, H).unwrap()
+        img
     };
     // Point volume filter: slice floor(u * 2).
     let img = draw(&mut d, &mut mem, &stacked);
@@ -509,6 +469,228 @@ fn stacked_and_3d_textures_sample_their_slices() {
         let want = slice_color(u32::from(x >= n / 2));
         assert_eq!(px(&img, W, x, 7), want, "column {x}");
     }
+
+    // Linear magnification and minification with a point volume filter:
+    // the depth slices still do not blend.
+    solid[3] |= (1 << 19) | (1 << 21);
+    let img = draw(&mut d, &mut mem, &solid);
+    for x in 0..n {
+        let want = slice_color(u32::from(x >= n / 2));
+        assert_eq!(px(&img, W, x, 7), want, "column {x}");
+    }
+    // And a linear volume filter blends them as the stacked fetch does.
+    solid[4] = 1;
+    let img = draw(&mut d, &mut mem, &solid);
+    let mid = px(&img, W, 15, 7);
+    assert!(near(mid, [135, 120, 0, 255], 1), "{mid:?}");
+}
+
+/// Size of the stacked test textures' slices.
+const STACK_SIZE: u32 = 32;
+/// The colours of [`stacked_8888`]'s two slices.
+const STACK_SLICES: [[u8; 4]; 2] = [[255, 0, 0, 255], [0, 255, 0, 255]];
+
+/// Writes two tiled 32x32 8_8_8_8 slices, [`STACK_SLICES`], a 4 KB page
+/// each, at `TEXTURE` and the `uv_quad` over them; returns their stacked
+/// fetch constant (point filters and volume filters, clamped).
+fn stacked_8888(mem: &mut xenon_gpu::SliceMemory) -> [u32; 6] {
+    let n = STACK_SIZE;
+    for (z, color) in (0..).zip(STACK_SLICES) {
+        let linear: Vec<u8> = (0..n * n).flat_map(|_| color).collect();
+        let tiled = tile::tile_2d(&linear, n, n, n, 4).unwrap();
+        mem.data[(TEXTURE + z * 0x1000) as usize..][..tiled.len()].copy_from_slice(&tiled);
+    }
+    uv_quad(mem, n);
+    let swizzle_rgba = (1 << 3) | (2 << 6) | (3 << 9);
+    let clamp_xyz = (2 << 10) | (2 << 13) | (2 << 16);
+    [
+        2 | clamp_xyz | ((n >> 5) << 22) | (1 << 31), // tiled
+        6 | (1 << 10) | TEXTURE,                      // 8_8_8_8, stacked
+        (n - 1) | ((n - 1) << 13) | (1 << 26),        // two slices
+        swizzle_rgba << 1,                            // point filters
+        0,                                            // point volume filters
+        1 << 9,                                       // 2D or stacked
+    ]
+}
+
+/// Draws the `uv_quad` with vertex and pixel shaders `vs` and `ps` and
+/// fetch constant 1 `fetch`: the report and the target's pixels.
+fn draw_quad(
+    d: &mut TestDrawer,
+    mem: &mut xenon_gpu::SliceMemory,
+    (vs, ps): (&[u32], &[u32]),
+    fetch: &[u32; 6],
+) -> (xenon_draw::Report, Vec<u8>) {
+    let mut s = Stream::default();
+    s.setup()
+        .resolve(mem, W, H, false, Some((rgba(CLEAR), 0)))
+        .shader(false, vs)
+        .shader(true, ps)
+        .vertex_fetch(0, VERTS, 20)
+        .regs(SHADER_CONSTANT_FETCH + 6, fetch)
+        .draw_auto(PRIM_QUAD_LIST, 4);
+    let report = run(d, &s, mem);
+    let img = d.read_render_target(COLOR_KEY, 0, 0, W, H).unwrap();
+    (report, img)
+}
+
+/// A 2D fetch of a stacked texture reads slice 0 and uploads that slice
+/// alone, as before stacked fetches were bound. A stacked fetch of the same
+/// fetch constant is another texture, every slice (the cache tells the two
+/// apart); the 2D fetch's stays cached.
+#[test]
+fn two_d_fetch_of_stacked_texture_uploads_slice_0() {
+    let Some(mut d) = drawer() else { return };
+    let mut mem = memory();
+    let n = STACK_SIZE;
+    let stacked = stacked_8888(&mut mem);
+    let slice = u64::from(n * n * 4);
+    let (report, img) = draw_quad(&mut d, &mut mem, (&vs_uv(), &ps_texture(1)), &stacked);
+    assert_eq!(report.draws, 1, "{report:?}");
+    assert_eq!(
+        report.timings.uploads_by_format[0],
+        (1, slice),
+        "{report:?}"
+    );
+    for (x, y) in (0..n).flat_map(|y| (0..n).map(move |x| (x, y))) {
+        assert_eq!(px(&img, W, x, y), STACK_SLICES[0], "({x}, {y})");
+    }
+
+    let (report, img) = draw_quad(&mut d, &mut mem, (&vs_uv(), &ps_volume(1)), &stacked);
+    assert_eq!(
+        report.timings.uploads_by_format[0],
+        (1, 2 * slice),
+        "{report:?}"
+    );
+    assert_eq!(px(&img, W, 3, 7), STACK_SLICES[0]);
+    assert_eq!(px(&img, W, n - 3, 7), STACK_SLICES[1]);
+
+    let (report, img) = draw_quad(&mut d, &mut mem, (&vs_uv(), &ps_texture(1)), &stacked);
+    assert_eq!(report.timings.textures_uploaded, 0, "{report:?}");
+    assert_eq!(px(&img, W, n - 3, 7), STACK_SLICES[0]);
+}
+
+/// Pixels of the 32x32 quad of `img`.
+fn quad_pixels(img: &[u8]) -> Vec<[u8; 4]> {
+    let n = STACK_SIZE;
+    (0..n * n).map(|i| px(img, W, i % n, i / n)).collect()
+}
+
+/// A 2D fetch of a stacked DXT1 texture keeps the BC upload of slice 0: the
+/// same blocks and pixels as a plain 2D texture at its address. A stacked
+/// fetch uploads both slices as one BC 2D array, each slice sampling as
+/// that plain texture at its own address does.
+#[test]
+fn stacked_dxt1_uploads_bc_blocks() {
+    let Some(mut d) = drawer() else { return };
+    if !d.bc_textures {
+        println!("skip: the adapter has no BC textures");
+        return;
+    }
+    let mut mem = memory();
+    let n = STACK_SIZE;
+    // DXT1: 8-byte 4x4 blocks; a slice of 32-block tiled rows is 8 KB.
+    let (bpb, slice_bytes) = (8, 0x2000);
+    let mut seed = 0x1234_5678u32;
+    for z in 0..2 {
+        let linear: Vec<u8> = (0..n * n / 16 * bpb)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 24) as u8
+            })
+            .collect();
+        let mut guest = tile::tile_2d(&linear, n / 4, n / 4, n / 4, bpb).unwrap();
+        endian::swap_in_place(&mut guest, xenon_texture::Endian::K8in16);
+        let at = (TEXTURE + z * slice_bytes) as usize;
+        mem.data[at..][..guest.len()].copy_from_slice(&guest);
+    }
+    uv_quad(&mut mem, n);
+    let stacked = [
+        2 | (2 << 10) | (2 << 13) | (2 << 16) | ((n >> 5) << 22) | (1 << 31), // tiled
+        18 | (1 << 6) | (1 << 10) | TEXTURE, // DXT1, k8in16, stacked
+        (n - 1) | ((n - 1) << 13) | (1 << 26), // two slices
+        ((1 << 3) | (2 << 6) | (3 << 9)) << 1, // swizzle RGBA, point filters
+        0,
+        1 << 9,
+    ];
+    // The same blocks as plain 2D textures at each slice's address.
+    let plain = |z: u32| {
+        let mut f = stacked;
+        f[1] = 18 | (1 << 6) | (TEXTURE + z * slice_bytes);
+        f[2] = (n - 1) | ((n - 1) << 13);
+        f
+    };
+    let blocks = u64::from(n * n / 16 * bpb);
+    let bc = |report: &xenon_draw::Report, bytes| {
+        assert_eq!(report.draws, 1, "{report:?}");
+        assert_eq!(
+            report.timings.uploads_by_format[1],
+            (1, bytes),
+            "{report:?}"
+        );
+    };
+    let (report, want0) = draw_quad(&mut d, &mut mem, (&vs_uv(), &ps_texture(1)), &plain(0));
+    bc(&report, blocks);
+    let (report, want1) = draw_quad(&mut d, &mut mem, (&vs_uv(), &ps_texture(1)), &plain(1));
+    bc(&report, blocks);
+    let (want0, want1) = (quad_pixels(&want0), quad_pixels(&want1));
+
+    let (report, img) = draw_quad(&mut d, &mut mem, (&vs_uv(), &ps_texture(1)), &stacked);
+    bc(&report, blocks);
+    assert_eq!(quad_pixels(&img), want0);
+
+    let (report, img) = draw_quad(&mut d, &mut mem, (&vs_uv(), &ps_volume(1)), &stacked);
+    bc(&report, 2 * blocks);
+    for (i, p) in quad_pixels(&img).into_iter().enumerate() {
+        let want = if i as u32 % n < n / 2 {
+            want0[i]
+        } else {
+            want1[i]
+        };
+        assert_eq!(p, want, "({}, {})", i as u32 % n, i as u32 / n);
+    }
+}
+
+/// A 2D fetch of a 3D texture draws zeros with a warning, as before 3D
+/// textures decoded, and decodes nothing.
+#[test]
+fn two_d_fetch_of_3d_texture_draws_zeros() {
+    let Some(mut d) = drawer() else { return };
+    let mut mem = memory();
+    let n = STACK_SIZE;
+    let mut solid = stacked_8888(&mut mem);
+    solid[1] = 6 | TEXTURE;
+    solid[2] = (n - 1) | ((n - 1) << 11) | (1 << 22);
+    solid[5] = 2 << 9;
+    let (report, img) = draw_quad(&mut d, &mut mem, (&vs_uv(), &ps_texture(1)), &solid);
+    assert_eq!(report.draws, 1, "{report:?}");
+    let warning = "3D texture fetched as 2D drawn with zeros";
+    assert!(report.warnings.iter().any(|w| w == warning), "{report:?}");
+    assert_eq!(report.timings.textures_uploaded, 0, "{report:?}");
+    for (x, y) in (0..n).flat_map(|y| (0..n).map(move |x| (x, y))) {
+        assert_eq!(px(&img, W, x, y), [0; 4], "({x}, {y})");
+    }
+}
+
+/// A slot the vertex shader fetches as 2D and the pixel shader as 3D or
+/// stacked would need two textures at one binding: the draw is skipped.
+#[test]
+fn slot_fetched_2d_and_stacked_by_the_stages_is_unsupported() {
+    let Some(mut d) = drawer() else { return };
+    let mut mem = memory();
+    let stacked = stacked_8888(&mut mem);
+    let (report, _) = draw_quad(
+        &mut d,
+        &mut mem,
+        (&vs_uv_fetching(1), &ps_volume(1)),
+        &stacked,
+    );
+    assert_eq!(report.draws, 0, "{report:?}");
+    let why = "texture slot fetched as 2D by one stage, 3D or stacked by the other";
+    assert!(
+        report.unsupported.iter().any(|u| u.contains(why)),
+        "{report:?}"
+    );
 }
 
 /// A tiled 8_8_8_8 texture with a mip page: a 32x32 red base and a 16x16

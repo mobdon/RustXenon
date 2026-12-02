@@ -700,16 +700,14 @@ fn xe_tfetch_is_3d(w5: u32) -> bool {
     return extractBits(w5, 9u, 2u) == 2u;
 }
 
-// The guest base level width, height and depth of fetch constant dwords 2
-// and 5: 11, 11 and 10 bits for a 3D texture, else 13, 13 and 6 for the
-// slices of a stacked one (xe_gpu_texture_fetch_t).
-fn xe_tfetch_size_3d(w2: u32, w5: u32) -> vec3<f32> {
-    if (xe_tfetch_is_3d(w5)) {
-        let s = vec3<u32>(extractBits(w2, 0u, 11u), extractBits(w2, 11u, 11u), extractBits(w2, 22u, 10u));
-        return vec3<f32>(s + 1u);
-    }
-    let s = vec3<u32>(extractBits(w2, 0u, 13u), extractBits(w2, 13u, 13u), extractBits(w2, 26u, 6u));
-    return vec3<f32>(s + 1u);
+// The guest base level width, height and depth of fetch constant dwords 1,
+// 2 and 5: xe_tfetch_size's width and height, and a 3D texture's depth
+// (10 bits), else a stacked one's slices (6 bits), 1 when dword 1's stacked
+// bit is clear, as the drawer uploads it (xe_gpu_texture_fetch_t).
+fn xe_tfetch_size_3d(w1: u32, w2: u32, w5: u32) -> vec3<f32> {
+    let stack = select(0u, extractBits(w2, 26u, 6u), extractBits(w1, 10u, 1u) == 1u);
+    let depth = select(stack, extractBits(w2, 22u, 10u), xe_tfetch_is_3d(w5));
+    return vec3<f32>(xe_tfetch_size(w2, w5), f32(depth + 1u));
 }
 
 // The two slices of a stacked texture a fetch at normalized depth z blends,
@@ -1813,12 +1811,17 @@ impl Gen {
     }
 
     /// Writes `size`, the guest width, height and depth, and `uvw`, the
-    /// normalized coordinates of a 3D-or-stacked fetch. The drawer holds
-    /// these textures at their guest size, so offsets are in guest texels.
+    /// normalized coordinates of a 3D-or-stacked fetch, with offsets in
+    /// guest texels.
+    // shortcut: a 2D texture this fetches that the drawer holds at the
+    // drawing scale (a kept resolve; stacked and 3D ones never are) steps
+    // its offsets by `scale` host texels, where plane_coord steps one; size
+    // them with xe_host_texels if a title offsets such a fetch.
     fn volume_coord(&mut self, t: &TextureFetch) {
         let n = t.slot;
         self.line(&format!(
-            "let size = xe_tfetch_size_3d({}, {});",
+            "let size = xe_tfetch_size_3d({}, {}, {});",
+            fetch_dword(n * 6 + 1),
             fetch_dword(n * 6 + 2),
             fetch_dword(n * 6 + 5)
         ));
@@ -1856,7 +1859,15 @@ impl Gen {
             "if (xe_tfetch_is_3d({})) {{",
             fetch_dword(n * 6 + 5)
         ));
-        let solid = sample(&format!("tex3d{n}"), "uvw", "", "size");
+        // The sampler's filter blends depth slices too: a point volume
+        // filter reads the centre of the slice the coordinate is in.
+        let centre = "(floor(uvw.z * size.z) + 0.5) / size.z";
+        self.line(&match linear.as_str() {
+            "true" => "let uvw_3d = uvw;".to_string(),
+            "false" => format!("let uvw_3d = vec3<f32>(uvw.xy, {centre});"),
+            l => format!("let uvw_3d = vec3<f32>(uvw.xy, select({centre}, uvw.z, {l}));"),
+        });
+        let solid = sample(&format!("tex3d{n}"), "uvw_3d", "", "size");
         self.line(&format!("tv = {solid};"));
         self.line("} else {");
         self.line(&format!(
@@ -1866,11 +1877,17 @@ impl Gen {
             let coords = format!("uvw.xy, i32(layers.{layer})");
             sample(&format!("tex{n}"), &coords, ".xy", "size.xy")
         };
-        self.line(&format!(
-            "tv = mix({}, {}, layers.z);",
-            slice('x'),
-            slice('y')
-        ));
+        // A point volume filter in the instruction reads one slice: the
+        // second sample would only be mixed in at weight 0.
+        if t.vol_mag_filter != FILTER_FROM_FETCH_CONSTANT && t.vol_mag_filter != FILTER_LINEAR {
+            self.line(&format!("tv = {};", slice('x')));
+        } else {
+            self.line(&format!(
+                "tv = mix({}, {}, layers.z);",
+                slice('x'),
+                slice('y')
+            ));
+        }
         self.line("}");
     }
 
