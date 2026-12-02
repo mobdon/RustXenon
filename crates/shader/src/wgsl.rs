@@ -136,6 +136,10 @@ pub struct ShaderInfo {
     /// The program writes the point size / edge flag / kill-vertex export,
     /// which is dropped.
     pub point_size_export_ignored: bool,
+    /// Vertex stage: the program exports to memory (eA / eM0..4). A module
+    /// from [`translate`] drops those exports; the one from
+    /// [`translate_memory_export`] performs them.
+    pub memory_export: bool,
     /// The pixel program can discard.
     pub kills: bool,
 }
@@ -253,6 +257,32 @@ pub const DEPTH_STORE: &str = "    out.depth = clamp(o_depth.x, 0.0, 1.0);\n";
 /// figures are for one pass only: several runaway draws in one submission
 /// can still pass 2 s.
 pub const WATCHDOG_STEPS: u32 = 4096;
+
+/// Export register eA, the memory export address (stream constant plus
+/// element index).
+const EXPORT_ADDRESS: u32 = 32;
+/// Export registers eM0..eM4, the memory export data.
+const EXPORT_DATA_FIRST: u32 = 33;
+const EXPORT_DATA_LAST: u32 = 37;
+/// The `alloc` type of `alloc export` (Xenia ucode.h AllocType::kMemory).
+const ALLOC_MEMORY: u32 = 3;
+
+/// Entry point of a [`translate_memory_export`] module.
+pub const MEMEXPORT_ENTRY: &str = "cs_main";
+/// Invocations per workgroup of a [`translate_memory_export`] module.
+pub const MEMEXPORT_WORKGROUP: u32 = 64;
+/// Words before the first entry of the memory export log: word 0 counts
+/// the entries the shader made (atomically; those past the capacity are
+/// dropped, so a count above it means some were lost), word 1 is the
+/// draw's index count, word 2 the quad of its record ([`Group0::Record`];
+/// unused otherwise) and word 3 the log's capacity in entries. The drawer
+/// writes words 1..4 and zeroes word 0 before the dispatch.
+pub const MEMEXPORT_HEADER_WORDS: u32 = 4;
+/// Words per log entry: the guest physical byte address of a dword (a
+/// multiple of 4), the value whose little-endian bytes are the guest's,
+/// and the mask of the value's bits written (narrower formats write part
+/// of a dword).
+pub const MEMEXPORT_ENTRY_WORDS: u32 = 3;
 
 /// Most passes of one loop: the loop count is 8 bits.
 const MAX_LOOP_PASSES: u64 = 255;
@@ -589,7 +619,7 @@ fn xe_guest(i: u32) -> u32 {
 }
 ";
 
-const GUEST_PRELUDE: &str = "
+const SWAP32_PRELUDE: &str = "
 // Xenos endian modes: 0 none, 1 8in16, 2 8in32, 3 16in32.
 fn swap32(v: u32, e: u32) -> u32 {
     var x = v;
@@ -601,7 +631,251 @@ fn swap32(v: u32, e: u32) -> u32 {
     }
     return x;
 }
+";
 
+/// The export log and the memory export state of a
+/// [`translate_memory_export`] module, and the export itself
+/// (`xe_mx_flush`). Format numbers are Xenia's ColorFormat, packing follows
+/// dxbc_shader_translator_memexport.cc.
+const MEMEXPORT_PRELUDE: &str = "
+@group(2) @binding(0) var<storage, read_write> xe_mx: array<atomic<u32>>;
+
+// eA as written, eM0..4, and which eM were written since the last flush.
+var<private> xe_ea: vec4<f32>;
+var<private> xe_em: array<vec4<f32>, 5>;
+var<private> xe_em_written: u32;
+
+// Logs the `mask` bits of `value` for the dword at byte `addr`.
+fn xe_mx_store(addr: u32, value: u32, mask: u32) {
+    let e = atomicAdd(&xe_mx[0], 1u);
+    if (e >= atomicLoad(&xe_mx[3])) {
+        return;
+    }
+    let w = 4u + 3u * e;
+    atomicStore(&xe_mx[w], addr);
+    atomicStore(&xe_mx[w + 1u], value & mask);
+    atomicStore(&xe_mx[w + 2u], mask);
+}
+
+// The components with a width as integers of that width (two's complement
+// in the low bits when signed): NaN as 0, normalized values clamped and
+// scaled (not 1-bit unorm or 2-bit snorm ones), integers clamped, then
+// rounded half away from zero.
+fn xe_mx_fixed(v: vec4<f32>, widths: vec4<u32>, signed: bool, integer: bool) -> vec4<u32> {
+    var r = vec4<u32>(0u);
+    for (var i = 0u; i < 4u; i++) {
+        let w = widths[i];
+        if (w == 0u) {
+            continue;
+        }
+        var x = select(v[i], 0.0, v[i] != v[i]);
+        if (signed) {
+            let top = f32((1u << (w - 1u)) - 1u);
+            if (integer) {
+                x = clamp(x, -1.0 - top, top);
+            } else {
+                x = clamp(x, -1.0, 1.0);
+                if (w > 2u) {
+                    x = x * top;
+                }
+            }
+            r[i] = bitcast<u32>(i32(x + select(0.5, -0.5, x < 0.0)));
+        } else {
+            let top = f32((1u << w) - 1u);
+            if (integer) {
+                x = clamp(x, 0.0, top);
+            } else {
+                x = saturate(x);
+                if (w > 1u) {
+                    x = x * top;
+                }
+            }
+            r[i] = u32(x + 0.5);
+        }
+    }
+    return r;
+}
+
+// The components packed from bit 0 up, each `widths` bits wide.
+fn xe_mx_bits(c: vec4<u32>, widths: vec4<u32>) -> u32 {
+    var x = 0u;
+    var at = 0u;
+    for (var i = 0u; i < 4u; i++) {
+        x = insertBits(x, c[i], at, widths[i]);
+        at += widths[i];
+    }
+    return x;
+}
+
+// IEEE half of `f`, rounded to nearest even (inf past the half range, NaN
+// kept). By hand: pack2x16float needs an optional capability in naga.
+fn xe_f16(f: f32) -> u32 {
+    let b = bitcast<u32>(f);
+    let sign = (b >> 16u) & 0x8000u;
+    let a = b & 0x7FFFFFFFu;
+    if (a > 0x7F800000u) {
+        return sign | 0x7E00u;
+    }
+    // 65520 and up round to infinity.
+    if (a >= 0x477FF000u) {
+        return sign | 0x7C00u;
+    }
+    // Below 2^-14 the half is denormal: its mantissa counts 2^-24 steps.
+    if (a < 0x38800000u) {
+        return sign | u32(round(abs(f) * 16777216.0));
+    }
+    let e = a - 0x38000000u;
+    return sign | ((e + 0xFFFu + ((e >> 13u) & 1u)) >> 13u);
+}
+
+// An element packed to its words and the log2 of its bytes; 0xFFFFFFFF
+// for a format memory export cannot write.
+struct XeMxPacked {
+    words: vec4<u32>,
+    size_log2: u32,
+}
+
+fn xe_mx_pack(v: vec4<f32>, format: u32, signed: bool, integer: bool) -> XeMxPacked {
+    var widths = vec4<u32>(0u);
+    var size_log2 = 2u;
+    switch format {
+        case 2u, 8u, 9u: {
+            widths = vec4<u32>(8u, 0u, 0u, 0u);
+            size_log2 = 0u;
+        }
+        case 3u: {
+            widths = vec4<u32>(5u, 5u, 5u, 1u);
+            size_log2 = 1u;
+        }
+        case 4u: {
+            widths = vec4<u32>(5u, 6u, 5u, 0u);
+            size_log2 = 1u;
+        }
+        case 5u: {
+            widths = vec4<u32>(5u, 5u, 6u, 0u);
+            size_log2 = 1u;
+        }
+        case 6u, 14u, 50u: {
+            widths = vec4<u32>(8u, 8u, 8u, 8u);
+        }
+        case 7u, 54u: {
+            widths = vec4<u32>(10u, 10u, 10u, 2u);
+        }
+        case 10u: {
+            widths = vec4<u32>(8u, 8u, 0u, 0u);
+            size_log2 = 1u;
+        }
+        case 15u: {
+            widths = vec4<u32>(4u, 4u, 4u, 4u);
+            size_log2 = 1u;
+        }
+        case 16u, 55u: {
+            widths = vec4<u32>(11u, 11u, 10u, 0u);
+        }
+        case 17u, 56u: {
+            widths = vec4<u32>(10u, 11u, 11u, 0u);
+        }
+        case 24u: {
+            widths = vec4<u32>(16u, 0u, 0u, 0u);
+            size_log2 = 1u;
+        }
+        case 25u: {
+            widths = vec4<u32>(16u, 16u, 0u, 0u);
+        }
+        case 26u: {
+            let c = xe_mx_fixed(v, vec4<u32>(16u), signed, integer);
+            let words = vec4<u32>(insertBits(c.x, c.y, 16u, 16u), insertBits(c.z, c.w, 16u, 16u), 0u, 0u);
+            return XeMxPacked(words, 3u);
+        }
+        case 30u: {
+            return XeMxPacked(vec4<u32>(xe_f16(v.x), 0u, 0u, 0u), 1u);
+        }
+        case 31u: {
+            return XeMxPacked(vec4<u32>(xe_f16(v.x) | (xe_f16(v.y) << 16u), 0u, 0u, 0u), 2u);
+        }
+        case 32u: {
+            let words = vec2<u32>(xe_f16(v.x) | (xe_f16(v.y) << 16u), xe_f16(v.z) | (xe_f16(v.w) << 16u));
+            return XeMxPacked(vec4<u32>(words, 0u, 0u), 3u);
+        }
+        case 36u: {
+            return XeMxPacked(bitcast<vec4<u32>>(v), 2u);
+        }
+        case 37u: {
+            return XeMxPacked(bitcast<vec4<u32>>(v), 3u);
+        }
+        case 38u: {
+            return XeMxPacked(bitcast<vec4<u32>>(v), 4u);
+        }
+        default: {
+            return XeMxPacked(vec4<u32>(0u), 0xFFFFFFFFu);
+        }
+    }
+    let c = xe_mx_fixed(v, widths, signed, integer);
+    return XeMxPacked(vec4<u32>(xe_mx_bits(c, widths), 0u, 0u, 0u), size_log2);
+}
+
+// Exports the eM written since the last flush to the stream eA names.
+fn xe_mx_flush() {
+    let written = xe_em_written;
+    let em = xe_em;
+    xe_em_written = 0u;
+    xe_em = array<vec4<f32>, 5>();
+    if (written == 0u) {
+        return;
+    }
+    // x: the base dword address under 0b01; y, z, w: integers added to 2^23.
+    let ea = bitcast<vec4<u32>>(xe_ea);
+    if (any((ea >> vec4<u32>(30u, 23u, 23u, 23u)) != vec4<u32>(1u, 0x96u, 0x96u, 0x96u))) {
+        return;
+    }
+    let base = ea.x << 2u;
+    let index = ea.y & 0x7FFFFFu;
+    let count = ea.w & 0x7FFFFFu;
+    let endian = extractBits(ea.z, 0u, 3u);
+    let format = extractBits(ea.z, 8u, 6u);
+    let signed = extractBits(ea.z, 16u, 1u) == 1u;
+    let integer = extractBits(ea.z, 17u, 1u) == 1u;
+    let swap_rb = extractBits(ea.z, 19u, 1u) == 1u;
+    for (var i = 0u; i < 5u; i++) {
+        if ((written & (1u << i)) == 0u || index + i >= count) {
+            continue;
+        }
+        var v = em[i];
+        if (swap_rb) {
+            v = v.zyxw;
+        }
+        let p = xe_mx_pack(v, format, signed, integer);
+        if (p.size_log2 > 4u) {
+            return;
+        }
+        // 8in64 and 8in128 swap the dwords, then the bytes as 8in32.
+        var words = p.words;
+        var e = endian;
+        if (e == 4u) {
+            words = words.yxwz;
+            e = 2u;
+        } else if (e == 5u) {
+            words = words.wzyx;
+            e = 2u;
+        }
+        for (var k = 0u; k < 4u; k++) {
+            words[k] = swap32(words[k], e);
+        }
+        let addr = base + ((index + i) << p.size_log2);
+        if (p.size_log2 < 2u) {
+            let shift = (addr & 3u) * 8u;
+            let mask = ((1u << (8u << p.size_log2)) - 1u) << shift;
+            xe_mx_store(addr & ~3u, words.x << shift, mask);
+        } else {
+            for (var k = 0u; k < (1u << (p.size_log2 - 2u)); k++) {
+                xe_mx_store(addr + 4u * k, words[k], 0xFFFFFFFFu);
+            }
+        }
+    }
+}
+";
+
+const GUEST_PRELUDE: &str = "
 // Console half float: exponent 31 is an ordinary exponent (no inf or NaN).
 // Done by hand because unpack2x16float needs an optional capability in naga.
 fn half(h: u32) -> f32 {
@@ -741,6 +1015,45 @@ pub fn translate_with(
     param_gen: Option<ParamGen>,
     group0: Group0,
 ) -> Result<Translated, Error> {
+    translate_as(words, stage, param_gen, group0, false)
+}
+
+/// The memory export module of a vertex program whose
+/// [`ShaderInfo::memory_export`] is set: the program run as a compute
+/// shader, entry [`MEMEXPORT_ENTRY`] with [`MEMEXPORT_WORKGROUP`]
+/// invocations per workgroup, one invocation per index of the draw, that
+/// only performs its memory exports. Group 0 and 1 are those of the vertex
+/// module (`group0`), with the draw's host indices (u32, a strip restart
+/// as `0xFFFFFFFF`) where a rectangle list's are: `@group(0) @binding(3)`
+/// in [`Group0::Dynamic`], the record's rectangle indices word in
+/// [`Group0::Record`]. `@group(2) @binding(0)` is the export log
+/// `xe_mx: array<atomic<u32>>`, laid out as [`MEMEXPORT_HEADER_WORDS`] says.
+///
+/// An export follows Xenia's memexport (xenos.h xe_gpu_memexport_stream_t
+/// and dxbc_shader_translator_memexport.cc): eA is the stream constant with
+/// the element index added to y; an alloc instruction, and the end of the
+/// program, writes each eM written since, eM`i` to element index + `i`,
+/// unless eA is malformed or the element is past the stream's count. The
+/// value is packed to the stream's colour format (red and blue swapped if
+/// asked, NaN as 0, normalized values clamped, scaled and rounded as
+/// Direct3D does), then endian-swapped.
+pub fn translate_memory_export(words: &[u32], group0: Group0) -> Result<Translated, Error> {
+    let t = translate_as(words, ShaderStage::Vertex, None, group0, true)?;
+    if !t.info.memory_export {
+        return Err(Error::Malformed(
+            "memory export module of a program that exports no memory".into(),
+        ));
+    }
+    Ok(t)
+}
+
+fn translate_as(
+    words: &[u32],
+    stage: ShaderStage,
+    param_gen: Option<ParamGen>,
+    group0: Group0,
+    memexport: bool,
+) -> Result<Translated, Error> {
     let prog = Program::parse(words)?;
     let param_gen = param_gen.filter(|p| stage == ShaderStage::Pixel && p.register < 16);
     let mut g = Gen {
@@ -756,6 +1069,9 @@ pub fn translate_with(
         float_min_max: None,
         param_gen,
         group0,
+        size_prelude: false,
+        volume_prelude: false,
+        memexport,
     };
     g.info.interpolators_read = prog.interpolators_read(stage);
     if let Some(p) = param_gen {
@@ -964,6 +1280,14 @@ struct Gen {
     float_min_max: Option<(u32, u32)>,
     param_gen: Option<ParamGen>,
     group0: Group0,
+    /// A getWeights reads a fetch constant's size: the size helpers are
+    /// declared without a texture binding.
+    size_prelude: bool,
+    /// As `size_prelude`, for a 3D-or-stacked size.
+    volume_prelude: bool,
+    /// The memory export module ([`translate_memory_export`]): exports to
+    /// eA / eM are kept and flushed to `xe_mx`.
+    memexport: bool,
 }
 
 fn comp(c: u32) -> char {
@@ -1028,6 +1352,15 @@ impl Gen {
         let _ = writeln!(self.body, "        case {k}u: {{");
         self.line(&format!("pc = {}u;", k + 1));
         match *cf {
+            CfInstr::Alloc { alloc_type, .. } if self.memexport => {
+                // An alloc ends the open memory export (Xenia's
+                // ProcessAllocInstruction); `alloc export` starts one with
+                // no address yet.
+                self.line("xe_mx_flush();");
+                if alloc_type == ALLOC_MEMORY {
+                    self.line("xe_ea = vec4<f32>(0.0);");
+                }
+            }
             CfInstr::Nop | CfInstr::Alloc { .. } | CfInstr::MarkVsFetchDone => {}
             CfInstr::Exec(e) => {
                 let cond = match e.cond {
@@ -1199,7 +1532,19 @@ impl Gen {
 
     fn export_target(&mut self, reg: u32) -> Result<Option<String>, Error> {
         match (self.stage, reg) {
-            (_, 32..=37) => Self::unsupported(format!("memory export (eA/eM{reg})")),
+            (ShaderStage::Vertex, EXPORT_ADDRESS..=EXPORT_DATA_LAST) => {
+                self.info.memory_export = true;
+                Ok(self.memexport.then(|| match reg {
+                    EXPORT_ADDRESS => "xe_ea".to_string(),
+                    _ => format!("xe_em[{}]", reg - EXPORT_DATA_FIRST),
+                }))
+            }
+            // shortcut: memory export from a pixel shader needs one export
+            // per guest pixel at a drawing scale above 1 (as Xenia picks one
+            // host pixel); translate it when a title exports from pixels.
+            (ShaderStage::Pixel, EXPORT_ADDRESS..=EXPORT_DATA_LAST) => {
+                Self::unsupported(format!("memory export (eA/eM{reg}) from a pixel shader"))
+            }
             (ShaderStage::Vertex, 0..=15) => {
                 self.info.interpolators_written |= 1 << reg;
                 Ok(Some(format!("o_interp[{reg}]")))
@@ -1507,6 +1852,12 @@ impl Gen {
                 }
             }
         }
+        // An eM written (even partly) is exported at the next flush.
+        let data = EXPORT_DATA_FIRST..=EXPORT_DATA_LAST;
+        if self.memexport && export && data.contains(&a.vector_dest) && writes_any {
+            let bit = 1 << (a.vector_dest - EXPORT_DATA_FIRST);
+            self.line(&format!("xe_em_written |= {bit}u;"));
+        }
         self.line("}");
         Ok(())
     }
@@ -1647,6 +1998,69 @@ impl Gen {
         Ok(())
     }
 
+    /// getWeights: the bilinear weights a fetch at the coordinates would
+    /// blend with, as Xenia's translators compute them: each coordinate in
+    /// guest texels (unnormalized ones already are), plus the instruction
+    /// offset, less half a texel, fractional part. Like Xenia it ignores the
+    /// LOD and the filters: w (the mip weight) is 0 and the weights are those
+    /// of the base level. The fetch samples nothing, so the slot is not bound.
+    fn texture_weights(&mut self, t: &TextureFetch) -> Result<(), Error> {
+        let n = t.slot;
+        let (count, size) = match t.dim {
+            TextureDim::D1 | TextureDim::D2 => {
+                self.size_prelude = true;
+                let size = format!(
+                    "xe_tfetch_size({}, {})",
+                    fetch_dword(n * 6 + 2),
+                    fetch_dword(n * 6 + 5)
+                );
+                if t.dim == TextureDim::D1 {
+                    (1, format!("{size}.x"))
+                } else {
+                    (2, size)
+                }
+            }
+            TextureDim::D3OrStacked => {
+                self.size_prelude = true;
+                self.volume_prelude = true;
+                let size = format!(
+                    "xe_tfetch_size_3d({}, {}, {})",
+                    fetch_dword(n * 6 + 1),
+                    fetch_dword(n * 6 + 2),
+                    fetch_dword(n * 6 + 5)
+                );
+                (3, size)
+            }
+            // shortcut: cube weights need the face coordinates the cube
+            // fetch work defines; add them with cube fetches.
+            TextureDim::Cube => return Self::unsupported("getWeights of a cube texture"),
+        };
+        if let Some(v) = t.predicate {
+            self.line(&format!("if (p0 == {v}) {{"));
+        } else {
+            self.line("{");
+        }
+        let mut texels = Self::fetch_coord(t, count);
+        if !t.unnormalized {
+            texels = format!("({texels}) * {size}");
+        }
+        // Offsets are in half texels; the half texel off makes the fraction
+        // the linear filter's weight of the second texel.
+        let shift: Vec<String> = (0..count as usize)
+            .map(|c| flit(t.offset[c] as f32 * 0.5 - 0.5))
+            .collect();
+        let w = if count == 1 {
+            format!("fract({texels} + {})", shift[0])
+        } else {
+            format!("fract({texels} + vec{count}<f32>({}))", shift.join(", "))
+        };
+        let pad = ["0.0"].repeat(4 - count as usize).join(", ");
+        self.line(&format!("let v = vec4<f32>({w}, {pad});"));
+        self.fetch_store(t.dest, t.dest_relative, t.dest_swizzle);
+        self.line("}");
+        Ok(())
+    }
+
     fn tfetch(&mut self, t: &TextureFetch) -> Result<(), Error> {
         match t.op {
             TextureOp::Fetch => {}
@@ -1654,6 +2068,7 @@ impl Gen {
             | TextureOp::SetGradientsHorz
             | TextureOp::SetGradientsVert
             | TextureOp::GetGradients => return self.texture_register_op(t),
+            TextureOp::GetWeights => return self.texture_weights(t),
             _ => return Self::unsupported(format!("texture instruction {:?}", t.op)),
         }
         let volume = match t.dim {
@@ -1961,14 +2376,25 @@ fn cnst(i: i32) -> vec4<f32> {
 ",
             );
         }
+        if self.info.uses_vertex_fetch || self.memexport {
+            s.push_str(SWAP32_PRELUDE);
+        }
         if self.info.uses_vertex_fetch {
             s.push_str(if record { RECORD_GUEST } else { DYNAMIC_GUEST });
             s.push_str(GUEST_PRELUDE);
         }
-        if self.info.textures_used != 0 {
+        if self.memexport {
+            s.push_str(MEMEXPORT_PRELUDE);
+            s.push_str(if record {
+                "\nfn xe_index(i: u32) -> u32 {\n    return xe_words[xe_rec[0].w + i];\n}\n"
+            } else {
+                "\n@group(0) @binding(3) var<storage, read> xe_indices: array<u32>;\n\nfn xe_index(i: u32) -> u32 {\n    return xe_indices[i];\n}\n"
+            });
+        }
+        if self.info.textures_used != 0 || self.size_prelude {
             s.push_str(TFETCH_PRELUDE);
         }
-        if self.info.textures_3d_or_stacked != 0 {
+        if self.info.textures_3d_or_stacked != 0 || self.volume_prelude {
             s.push_str(VOLUME_TFETCH_PRELUDE);
         }
         for n in 0..32 {
@@ -1996,6 +2422,30 @@ fn cnst(i: i32) -> vec4<f32> {
         }
         s.push('\n');
         let (entry, ret) = match self.stage {
+            ShaderStage::Vertex if self.memexport => {
+                // The exports are all it does: the outputs go nowhere.
+                s.push_str("var<private> o_pos: vec4<f32>;\nvar<private> o_interp: array<vec4<f32>, 16>;\n\n");
+                let mut entry = format!(
+                    "@compute @workgroup_size({MEMEXPORT_WORKGROUP})
+fn {MEMEXPORT_ENTRY}(@builtin(global_invocation_id) xe_id: vec3<u32>) {{
+    if (xe_id.x >= atomicLoad(&xe_mx[1])) {{
+        return;
+    }}
+"
+                );
+                if record {
+                    entry.push_str("    xe_rec_load(atomicLoad(&xe_mx[2]));\n");
+                }
+                entry.push_str(
+                    "    let vertex_index = xe_index(xe_id.x);
+    if (vertex_index == 0xFFFFFFFFu) {
+        return;
+    }
+    r[0].x = f32((vertex_index + xe_vertex_base()) & 0xFFFFFFu);
+",
+                );
+                (entry, "    xe_mx_flush();\n".to_string())
+            }
             ShaderStage::Vertex => {
                 s.push_str("var<private> o_pos: vec4<f32>;\nvar<private> o_interp: array<vec4<f32>, 16>;\n\n");
                 s.push_str("struct VsOut {\n    @builtin(position) pos: vec4<f32>,\n");
@@ -2208,6 +2658,14 @@ fn vertex_format_decode(f: &VertexFetch) -> Result<(u32, Vec<String>), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The drawer reads the export log by the published layout constants;
+    /// the prelude writes entries at hand-written word offsets.
+    #[test]
+    fn memexport_log_matches_the_prelude_layout() {
+        let at = format!("let w = {MEMEXPORT_HEADER_WORDS}u + {MEMEXPORT_ENTRY_WORDS}u * e;");
+        assert!(MEMEXPORT_PRELUDE.contains(&at));
+    }
 
     /// The record form reads `Consts` members at hand-written quads; they
     /// must be where the dynamic form's uniform struct puts them.

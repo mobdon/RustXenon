@@ -109,9 +109,12 @@
 //! `Consts`, rectangle indices) and (vertex float constants, pixel float
 //! constants, 0, 0). `Consts` is then read as quads in the layout above.
 //!
-//! Memory export fails with [`Error::Unsupported`]; the
-//! point size / kill-vertex export is dropped and reported in
-//! [`ShaderInfo::point_size_export_ignored`].
+//! A vertex program's memory export (eA / eM0..4) is dropped from the
+//! vertex module and reported in [`ShaderInfo::memory_export`]; the drawer
+//! runs it from the module [`translate_memory_export`] makes, a compute
+//! shader with its own binding contract. A pixel program's fails with
+//! [`Error::Unsupported`]. The point size / kill-vertex export is dropped
+//! and reported in [`ShaderInfo::point_size_export_ignored`].
 //!
 //! # Execution model
 //!
@@ -137,9 +140,10 @@ pub mod ucode;
 mod wgsl;
 
 pub use wgsl::{
-    translate, translate_with, watchdog_steps, Error, Group0, ParamGen, ParamGenPrimitive,
-    ShaderInfo, ShaderStage, Translated, VertexFetchReach, DEPTH_MEMBER, DEPTH_STORE,
-    DYNAMIC_VS_ENTRY, PIXEL_FLOAT_CONSTS_BINDING, PIXEL_FLOAT_CONST_BASE, RECORD_ADDRESS_QUAD,
+    translate, translate_memory_export, translate_with, watchdog_steps, Error, Group0, ParamGen,
+    ParamGenPrimitive, ShaderInfo, ShaderStage, Translated, VertexFetchReach, DEPTH_MEMBER,
+    DEPTH_STORE, DYNAMIC_VS_ENTRY, MEMEXPORT_ENTRY, MEMEXPORT_ENTRY_WORDS, MEMEXPORT_HEADER_WORDS,
+    MEMEXPORT_WORKGROUP, PIXEL_FLOAT_CONSTS_BINDING, PIXEL_FLOAT_CONST_BASE, RECORD_ADDRESS_QUAD,
     RECORD_LOCATION, RECORD_VS_ENTRY, TEMP_REGISTERS, TEXTURE_3D_BINDING,
     VERTEX_FLOAT_CONSTS_BINDING, WATCHDOG_STEPS,
 };

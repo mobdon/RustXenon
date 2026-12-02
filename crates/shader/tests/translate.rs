@@ -7,8 +7,8 @@ use common::{has, ok, Lcg};
 use xenon_shader::asm::*;
 use xenon_shader::ucode::*;
 use xenon_shader::{
-    translate, translate_with, watchdog_steps, Error, Group0, ParamGen, ParamGenPrimitive,
-    ShaderStage, VertexFetchReach, WATCHDOG_STEPS,
+    translate, translate_memory_export, translate_with, watchdog_steps, Error, Group0, ParamGen,
+    ParamGenPrimitive, ShaderStage, VertexFetchReach, WATCHDOG_STEPS,
 };
 
 use ShaderStage::{Pixel, Vertex};
@@ -1047,10 +1047,10 @@ fn unsupported_features_are_errors() {
         Err(Error::Unsupported(m)) => m,
         other => panic!("expected Unsupported, got {other:?}"),
     };
-    // Memory export.
+    // Memory export from a pixel shader.
     let m = unsupported(
         assemble(&[exec(0, 1, true)], &[alu(export(32, r(0)))]),
-        Vertex,
+        Pixel,
     );
     assert!(m.contains("memory export"), "{m}");
     // 1D and cube fetches and the texture ops still unsupported.
@@ -1071,11 +1071,7 @@ fn unsupported_features_are_errors() {
         Pixel,
     );
     assert!(m.contains("slot 0"), "{m}");
-    for op in [
-        TextureOp::GetBorderColorFrac,
-        TextureOp::GetComputedLod,
-        TextureOp::GetWeights,
-    ] {
+    for op in [TextureOp::GetBorderColorFrac, TextureOp::GetComputedLod] {
         let mut tf = TextureFetch::fetch_2d(0, 0, 0);
         tf.op = op;
         let m = unsupported(assemble(&[exec(0, 1, true)], &[tfetch(tf)]), Pixel);
@@ -1856,4 +1852,125 @@ fn record_group0_takes_the_record_on_entry() {
     has(&ps, "    xe_rec_load(input.xe_rec_at);\n");
     has(&ps, "xe_quads[xe_rec[1].y + i]");
     has(&ps, "xe_fc(FC3)");
+}
+
+/// A getWeights of `dim` with `unnormalized` coordinates and offsets.
+fn weights(dim: TextureDim, unnormalized: bool, offset: [i32; 3]) -> xenon_shader::Translated {
+    let mut tf = TextureFetch::fetch_2d(0, 1, 5);
+    tf.op = TextureOp::GetWeights;
+    tf.dim = dim;
+    tf.unnormalized = unnormalized;
+    tf.offset = offset;
+    // x, y, z: two bits per component.
+    tf.src_swizzle = 0b10_01_00;
+    ok(&assemble(&[exec(0, 1, true)], &[tfetch(tf)]), Pixel)
+}
+
+/// getWeights is the fraction of the coordinates in guest texels less half
+/// a texel (Xenia's translators), with no texture bound.
+#[test]
+fn get_weights_is_the_texel_fraction() {
+    let t = weights(TextureDim::D2, false, [0; 3]);
+    assert_eq!(t.info.textures_used, 0);
+    has(&t, "xe_tfetch_size(");
+    has(&t, "fract((r[1].xy) * xe_tfetch_size(");
+    has(&t, "vec2<f32>(-0.5f, -0.5f))");
+    has(&t, ", 0.0, 0.0);");
+
+    // Unnormalized coordinates are texels already; offsets are half texels.
+    let t = weights(TextureDim::D2, true, [2, -1, 0]);
+    has(&t, "fract(r[1].xy + vec2<f32>(0.5f, -1.0f))");
+
+    let t = weights(TextureDim::D1, false, [0; 3]);
+    has(&t, "fract((r[1].x) * xe_tfetch_size(");
+    has(&t, ".x + -0.5f), 0.0, 0.0, 0.0);");
+
+    let t = weights(TextureDim::D3OrStacked, false, [0, 0, 1]);
+    assert_eq!(t.info.textures_3d_or_stacked, 0);
+    has(&t, "fract((r[1].xyz) * xe_tfetch_size_3d(");
+    has(&t, "vec3<f32>(-0.5f, -0.5f, 0.0f))");
+
+    // Vertex shaders too: no derivatives needed.
+    let mut tf = TextureFetch::fetch_2d(0, 1, 5);
+    tf.op = TextureOp::GetWeights;
+    ok(&assemble(&[exec(0, 1, true)], &[tfetch(tf)]), Vertex);
+}
+
+/// `alloc export`, then `mad eA, r0.xxxx, c1, c0` and eM0 = r1, eM1 = r2
+/// (predicated), and an export of position.
+fn memexport_program() -> Vec<u32> {
+    let alloc = CfInstr::Alloc {
+        size: 0,
+        alloc_type: 3,
+        unserialized: false,
+    };
+    let ea = AluInstr::vector(
+        VectorOp::Mad,
+        32,
+        mask("xyzw"),
+        &[
+            AluSrc::temp(0, swz("xxxx")),
+            AluSrc::constant(1, SWZ_XYZW),
+            AluSrc::constant(0, SWZ_XYZW),
+        ],
+    )
+    .exported(32);
+    assemble(
+        &[alloc, exec(0, 4, false), alloc, exec(4, 1, true)],
+        &[
+            alu(ea),
+            alu(export(33, r(1))),
+            alu(export(34, r(2)).predicated(true)),
+            alu(export(62, r(0))),
+            alu(export(33, r(3))),
+        ],
+    )
+}
+
+/// The vertex module drops memory exports; the memory export module keeps
+/// them, flushing at each alloc and at the end, in both group 0 forms.
+#[test]
+fn memory_export_module() {
+    let words = memexport_program();
+    let t = ok(&words, Vertex);
+    assert!(t.info.memory_export);
+    assert!(t.info.writes_position);
+    for name in ["xe_mx", "xe_ea", "xe_em"] {
+        assert!(!t.wgsl.contains(name), "{name} in:\n{}", t.wgsl);
+    }
+    for group0 in [Group0::Dynamic, Group0::Record] {
+        let m = translate_memory_export(&words, group0).expect("memory export module");
+        common::validate(&m.wgsl);
+        assert!(m.info.memory_export);
+        let m = |needle: &str| {
+            assert!(
+                m.wgsl.contains(needle),
+                "missing `{needle}` in:\n{}",
+                m.wgsl
+            )
+        };
+        m(&format!(
+            "@compute @workgroup_size({})\nfn {}(",
+            xenon_shader::MEMEXPORT_WORKGROUP,
+            xenon_shader::MEMEXPORT_ENTRY
+        ));
+        m("@group(2) @binding(0) var<storage, read_write> xe_mx: array<atomic<u32>>;");
+        m("xe_ea.x = vr.x;");
+        m("xe_em[0].x = vr.x;");
+        m("xe_em[1].x = vr.x;");
+        m("xe_em_written |= 1u;");
+        m("xe_em_written |= 2u;");
+        m("xe_mx_flush();\n            xe_ea = vec4<f32>(0.0);");
+        m("    xe_mx_flush();\n}");
+        m(match group0 {
+            Group0::Dynamic => "@group(0) @binding(3) var<storage, read> xe_indices: array<u32>;",
+            Group0::Record => "xe_rec_load(atomicLoad(&xe_mx[2]));",
+        });
+    }
+    // A program without memory export has no export module.
+    let plain = assemble(&[exec(0, 1, true)], &[alu(export(62, r(0)))]);
+    assert!(matches!(
+        translate_memory_export(&plain, Group0::Dynamic),
+        Err(Error::Malformed(_))
+    ));
 }
