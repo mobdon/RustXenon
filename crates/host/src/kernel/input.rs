@@ -22,14 +22,23 @@ const KEYS: [u16; 14] = [
 const HOLD_MS: u64 = 150;
 /// Script-only bits for the triggers (`lt`, `rt`), which XInput reports as
 /// bytes, not buttons: two button bits XInput leaves unused.
-const SCRIPT_LT: u16 = 0x0400;
-const SCRIPT_RT: u16 = 0x0800;
+const SCRIPT_LT: u32 = 0x0400;
+const SCRIPT_RT: u32 = 0x0800;
+/// Script-only bits above the 16 button bits: a stick pushed fully one way.
+const STICKS: [(&str, u32); 6] = [
+    ("lsleft", 1 << 16),
+    ("lsright", 1 << 17),
+    ("lsup", 1 << 18),
+    ("lsdown", 1 << 19),
+    ("rsleft", 1 << 20),
+    ("rsright", 1 << 21),
+];
 const ERROR_EMPTY: u32 = 0x10D2;
 
 pub enum Script {
     Unplugged,
     /// (start ms, buttons), sorted.
-    Presses(Vec<(u64, u16)>),
+    Presses(Vec<(u64, u32)>),
     /// Start, then A, every four seconds from five seconds.
     Default,
     /// The window's controller and keyboard.
@@ -57,7 +66,8 @@ static LAST_STATE: Mutex<(Pad, u32)> = Mutex::new((
 ));
 
 /// Parses `--press` text: `5000:start,6500:a+b`. `lt` and `rt` pull a
-/// trigger fully.
+/// trigger fully; `lsleft`, `lsright`, `lsup`, `lsdown`, `rsleft` and
+/// `rsright` push a stick fully one way.
 pub fn parse(text: &str) -> Result<Script, String> {
     let mut v = Vec::new();
     for item in text.split(',').filter(|s| !s.trim().is_empty()) {
@@ -75,11 +85,15 @@ pub fn parse(text: &str) -> Result<Script, String> {
                 "lt" => SCRIPT_LT,
                 "rt" => SCRIPT_RT,
                 _ => {
-                    BUTTONS
-                        .iter()
-                        .find(|x| x.0 == name)
-                        .ok_or_else(|| format!("unknown button {name:?}"))?
-                        .1
+                    if let Some(s) = STICKS.iter().find(|x| x.0 == name) {
+                        s.1
+                    } else {
+                        BUTTONS
+                            .iter()
+                            .find(|x| x.0 == name)
+                            .ok_or_else(|| format!("unknown button {name:?}"))?
+                            .1 as u32
+                    }
                 }
             };
         }
@@ -98,10 +112,10 @@ fn script() -> &'static Script {
 }
 
 /// Buttons held at `ms` since start, or None when unplugged.
-pub fn buttons_at(s: &Script, ms: u64) -> Option<u16> {
+pub fn buttons_at(s: &Script, ms: u64) -> Option<u32> {
     match s {
         Script::Unplugged => None,
-        Script::Live => Some(WINDOW.get().map_or(0, |w| w.pad().buttons)),
+        Script::Live => Some(WINDOW.get().map_or(0, |w| w.pad().buttons as u32)),
         Script::Presses(v) => Some(
             v.iter()
                 .filter(|(t, _)| ms >= *t && ms < t + HOLD_MS)
@@ -144,12 +158,18 @@ pub fn held_buttons() -> u16 {
 
 /// The pad a script's bits stand for: its buttons, and a trigger fully
 /// pulled for each trigger bit.
-fn scripted_pad(bits: u16) -> Pad {
+fn scripted_pad(bits: u32) -> Pad {
     let pulled = |bit| if bits & bit != 0 { 255 } else { 0 };
+    let axis = |neg: u32, pos: u32| -> i16 {
+        (if bits & pos != 0 { 32767 } else { 0 }) - (if bits & neg != 0 { 32767 } else { 0 })
+    };
     Pad {
-        buttons: bits & !(SCRIPT_LT | SCRIPT_RT),
+        buttons: (bits & 0xFFFF) as u16 & !((SCRIPT_LT | SCRIPT_RT) as u16),
         lt: pulled(SCRIPT_LT),
         rt: pulled(SCRIPT_RT),
+        lx: axis(1 << 16, 1 << 17),
+        ly: axis(1 << 19, 1 << 18),
+        rx: axis(1 << 20, 1 << 21),
         ..Pad::default()
     }
 }
@@ -263,6 +283,18 @@ mod tests {
         let pad = scripted_pad(buttons_at(&t, 510).unwrap());
         assert_eq!((pad.buttons, pad.lt, pad.rt), (0, 255, 0));
         assert!(parse("start").is_err());
+        let st = parse("0:lsleft+lsup+rt").unwrap();
+        let pad = scripted_pad(buttons_at(&st, 10).unwrap());
+        assert_eq!(
+            (pad.buttons, pad.lx, pad.ly, pad.rt),
+            (0, -32767, 32767, 255)
+        );
+        let st = parse("0:lsright+lsdown+rsleft+a,0:lsleft").unwrap();
+        let pad = scripted_pad(buttons_at(&st, 10).unwrap());
+        assert_eq!(
+            (pad.buttons, pad.lx, pad.ly, pad.rx),
+            (0x1000, 0, -32767, -32767)
+        );
         assert_eq!(buttons_at(&Script::Unplugged, 0), None);
         assert_eq!(buttons_at(&Script::Default, 5000), Some(0x10));
         assert_eq!(buttons_at(&Script::Default, 6600), Some(0x1000));

@@ -10473,12 +10473,17 @@ impl Drawer {
         // Kept for every resolve at a scale above 1: a later draw samples
         // the drawn pixels instead of their mean (see kept_texture), and a
         // swap may show them (sharp_front).
-        if s > 1 {
+        let scaled = if s > 1 {
             let format = (entry == 0).then_some(r.dest_format);
             let at = (rect, pitch, dest_bytes, format);
-            self.resolve_scaled(params, at, (tex, entry), pipeline, i, (lo, hi))?;
-        }
+            self.resolve_scaled(params, at, (tex, entry), pipeline, i, (lo, hi))
+        } else {
+            Ok(())
+        };
+        // The resolve is recorded and kept views are marked stale, so the
+        // memos of those bytes go even when the scaled copy failed.
         self.forget_guest(lo, hi);
+        scaled?;
         self.timings.resolve_cpu += lap(&mut t);
         Ok(())
     }
